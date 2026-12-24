@@ -42,18 +42,19 @@ def main(argv=None):
         print(format_agent_pulse(latest) if args.agent else json.dumps(payload, ensure_ascii=False))
         return 0
 
-    if args.model == "codex":
+    if args.cmd not in ("desk", "run", "tick") or args.model == "echo":
+        model = EchoModel()
+    elif args.model == "codex":
         from .codex import CodexModel, LoginRequired
         model = CodexModel()
-        if args.cmd in ("desk", "run", "tick"):
-            try:
-                model.check_login()
-            except FileNotFoundError:
-                parser.error("Install @openai/codex and run codex login")
-            except (LoginRequired, OSError, subprocess.TimeoutExpired) as error:
-                parser.error(str(error))
+        try:
+            model.check_login()
+        except FileNotFoundError:
+            parser.error("Install @openai/codex and run codex login")
+        except (LoginRequired, OSError, subprocess.TimeoutExpired) as error:
+            parser.error(str(error))
     else:
-        model = EchoModel() if args.model == "echo" else OpenAICompatModel()
+        model = OpenAICompatModel()
     kernel = Kernel(args.body, model, evolve=args.evolve)
     if args.cmd == "init":
         kernel.init()

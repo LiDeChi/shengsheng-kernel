@@ -1,8 +1,4 @@
-"""The mind's side of Freestyle's paired-desk protocol (POST /environment/desk on loopback).
-
-Freestyle owns observations and the surface; the kernel owns rules, ledger and history.
-Every turn is an ordinary wake, so it is metered and replayable like any other.
-"""
+"""Freestyle desk protocol on loopback. Every turn is a metered, replayable wake."""
 
 import hmac
 import json
@@ -138,21 +134,12 @@ class Desk:
     def state(self, project):
         version, params = self._channels()
         desk = self._desk_state()
-        return {
-            "mindId": self.mind_id,
-            "projectId": project,
-            "model": self.kernel.model.name,
-            "version": int(version),
-            "rules": {name: params["channels"][name] for name in CHANNELS},
-            "pending": None,
-            "paused": desk["paused"],
-            "canUndo": bool(desk["undo"]) and isinstance(desk["undo"][-1], dict),
-            "log": desk["log"][-20:][::-1],
-            "share": desk["share"] and project == "proj-default",
-            "traces": self.recent.get(project, []),
-            "sharedIds": [],
-            "lastShared": desk["signals"][-4:] if desk["share"] and project == "proj-default" else [],
-        }
+        share = desk["share"] and project == "proj-default"
+        return dict(mindId=self.mind_id, projectId=project, model=self.kernel.model.name,
+                    version=int(version), rules=params["channels"], pending=None, paused=desk["paused"],
+                    canUndo=bool(desk["undo"]) and isinstance(desk["undo"][-1], dict),
+                    log=desk["log"][-20:][::-1], traces=self.recent.get(project, []),
+                    share=share, sharedIds=[], lastShared=desk["signals"][-4:] if share else [])
 
     def _check(self, body):
         if body.get("mindId") != self.mind_id:
@@ -284,6 +271,12 @@ class Desk:
             if (current.get("project"), current.get("request")) == (project, request):
                 raise DeskError(409, "BUSY" if current["digest"] == digest else "REQUEST_CONFLICT")
             self.kernel.preempt()
+        if self.kernel.evolve and observation["surfaceTools"]:
+            def compact(schema):
+                if isinstance(schema.get("description"), str):
+                    del schema["description"]
+                return schema
+            observation["surfaceTools"] = json.loads(canonical(observation["surfaceTools"]), object_hook=compact)
         self.body.write_json(OBSERVATION, observation, DESK)
         try:
             call_id = self.kernel._wake([{"trigger": "desk", "kind": "desk_turn", "project": project,
@@ -396,9 +389,6 @@ def make_server(kernel, port=0):
                 op, project = body["op"], body["projectId"]
                 if not isinstance(project, str) or op not in ("state", "turn", "control", "signal", "pulse"):
                     raise ValueError
-            except (ValueError, KeyError, TypeError):
-                return self._json(400, {"error": "INVALID_REQUEST"})
-            try:
                 owner = body.get("owner")
                 if not isinstance(owner, str) or not owner or not re.fullmatch(r"[\w.-]{1,120}", project) or project == "all":
                     raise DeskError(400, "INVALID_REQUEST")
