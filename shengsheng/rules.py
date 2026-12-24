@@ -2,7 +2,7 @@
 
 import json
 
-from .body import BodyError
+from .body import KERNEL, BodyError
 
 HEAD = "rules/HEAD"
 STATE = "rules/state.json"
@@ -112,10 +112,10 @@ class Rules:
         validate(assembly, params)
         prev = self.head(actor) if self.body.exists(HEAD) else None
         version = f"{len(self.body.glob('rules/versions/*/assembly.json')) + 1:04d}"
-        self.body.write_json(f"rules/versions/{version}/assembly.json", assembly, actor)
-        self.body.write_json(f"rules/versions/{version}/params.json", params, actor)
-        self.body.write(HEAD, version.encode(), actor)
-        self.body.write_json(STATE, {"prev": prev, "probation": probation if prev else 0}, actor)
+        self.body.write_json(f"rules/versions/{version}/assembly.json", assembly, KERNEL)
+        self.body.write_json(f"rules/versions/{version}/params.json", params, KERNEL)
+        self.body.write(HEAD, version.encode(), KERNEL)
+        self.body.write_json(STATE, {"prev": prev, "probation": probation if prev else 0}, KERNEL)
         self.events.append("rule_change", {"version": version, "prev": prev}, actor)
         return version
 
@@ -128,8 +128,8 @@ class Rules:
         if not self.body.exists(f"rules/versions/{version}/assembly.json"):
             raise BodyError(f"no rule version {version}")
         current = self.head(actor)
-        self.body.write(HEAD, version.encode(), actor)
-        self.body.write_json(STATE, {"prev": None, "probation": 0}, actor)
+        self.body.write(HEAD, version.encode(), KERNEL)
+        self.body.write_json(STATE, {"prev": None, "probation": 0}, KERNEL)
         self.events.append("rule_rollback", {"from": current, "to": version, "reason": reason}, actor)
         return version
 
@@ -138,8 +138,8 @@ class Rules:
         if not state["prev"]:
             raise BodyError("no previous rule version to roll back to")
         bad = self.head(actor)
-        self.body.write(HEAD, state["prev"].encode(), actor)
-        self.body.write_json(STATE, {"prev": None, "probation": 0}, actor)
+        self.body.write(HEAD, state["prev"].encode(), KERNEL)
+        self.body.write_json(STATE, {"prev": None, "probation": 0}, KERNEL)
         self.events.append("rule_rollback", {"from": bad, "to": state["prev"], "reason": reason}, actor)
         return state["prev"]
 
@@ -149,4 +149,4 @@ class Rules:
             state["probation"] -= 1
             if state["probation"] == 0:
                 state["prev"] = None
-            self.body.write_json(STATE, state, actor)
+            self.body.write_json(STATE, state, KERNEL)
