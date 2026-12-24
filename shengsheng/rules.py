@@ -14,6 +14,7 @@ SOURCES = {
     "json_field": {"path", "field"},
     "channels": {"path", "rules"},
 }
+CHANNELS = ("history", "memory", "workspace", "environment", "interactions", "component", "tools")
 CHANNEL_FIELDS = {
     "capture": ("on", "off"),
     "delivery": ("full", "brief", "count", "off"),
@@ -57,6 +58,11 @@ def validate_channel(rule):
 def validate(assembly, params):
     if not isinstance(params, dict):
         raise RuleError("params must be an object")
+    if "channels" in params:
+        if not isinstance(params["channels"], dict) or set(params["channels"]) != set(CHANNELS):
+            raise RuleError("desk settings need all seven channels")
+        for rule in params["channels"].values():
+            validate_channel(rule)
     steps = assembly.get("steps") if isinstance(assembly, dict) else None
     if not isinstance(steps, list) or not steps:
         raise RuleError("assembly needs a non-empty steps list")

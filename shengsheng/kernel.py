@@ -7,7 +7,7 @@ from pathlib import Path
 from .assembler import LiveView, assemble, context_hash
 from .body import DESIGNER, Body, BodyError, canonical
 from .events import EventLog
-from .rules import Rules
+from .rules import CHANNELS, Rules
 
 KERNEL = "kernel"
 MIND = "mind"
@@ -18,7 +18,6 @@ GUARD = "meta/guard.json"
 # A file watcher on a directory the kernel itself writes would wake the kernel on its own output.
 KERNEL_DIRS = {"log", "ledger", "calls", "blobs", "wake", "outbox", "rules", "meta", "desk"}
 OBSERVATION = "desk/current.json"
-CHANNELS = ("history", "memory", "workspace", "environment", "interactions", "component", "tools")
 
 DEFAULT_GUARD = {
     "budget": {"window_s": 86400, "max_model_calls": 200, "max_tokens": 2000000},
@@ -154,7 +153,6 @@ class Kernel:
         return version, view, messages, segments
 
     def wake(self, reasons):
-        """Returns the call id, or None if the fuse tripped or the model failed (the log says which)."""
         trigger = {"reasons": reasons}
         self.events.append("wake", trigger, KERNEL)
         tripped = self._fuse()

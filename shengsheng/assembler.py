@@ -133,11 +133,14 @@ def _channel(name, rule, items):
             text = text[:80]
         elif rule["delivery"] == "count":
             text = ""
-        if row["chars"] + len(text) > rule["budget"]:
+        charge = len(text) + int(bool(lines))
+        if rule["delivery"] == "count":
+            charge = len(f"{row['delivered'] + 1} 条") - row["chars"]
+        if row["chars"] + charge > rule["budget"]:
             row["truncated"] = True
             row["items"].append([index, "超出预算", 0, score])
             continue
-        row["chars"] += len(text)
+        row["chars"] += charge
         row["delivered"] += 1
         row["items"].append([index, "入选", len(text), score])
         lines.append(text)

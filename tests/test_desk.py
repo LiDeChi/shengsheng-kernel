@@ -6,6 +6,8 @@ import tempfile
 import threading
 import unittest
 
+from shengsheng.assembler import _channel
+from shengsheng.rules import RuleError
 from shengsheng.desk import make_server, write_link
 from shengsheng.kernel import Kernel
 from shengsheng.models import EchoModel
@@ -150,6 +152,22 @@ class DeskTest(unittest.TestCase):
         self.assertEqual(self.turn(state, user=parts)[0], 200)
         self.assertEqual(self.model.last[-1]["content"], parts)
         self.assertEqual(replay_all(self.kernel)["failed"], [])
+
+    def test_undo_preserves_later_param_and_validates_channels(self):
+        state = self.state()
+        with self.assertRaises(RuleError):
+            self.kernel.rules.set_param("channels", {"history": state["rules"]["history"]}, "user")
+        rule = {**state["rules"]["history"], "budget": 2}
+        text, row = _channel("history", rule, ["a", "b"])
+        self.assertEqual((text, row["chars"]), ("a", 1))
+        self.post({"op": "control", "action": "capture", "channel": "history", "value": "off",
+                   "version": 1, "mindId": state["mindId"]})
+        version = self.kernel.rules.set_param("recent_events_n", 5, "user")
+        status, result = self.post({"op": "control", "action": "undo", "version": int(version),
+                                    "mindId": state["mindId"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(result["rules"]["history"]["capture"], "on")
+        self.assertEqual(self.server.desk._channels()[1]["recent_events_n"], 5)
 
     def test_link_file_is_private(self):
         path = os.path.join(self.tmp.name, "link.json")

@@ -53,6 +53,10 @@ class Desk:
         self.kernel = kernel
         self.body = kernel.body
         self.lock = threading.Lock()
+        self.receipts = {}
+        self.recent = {}
+        for path in self.body.glob("calls/*.json"):
+            self._index(self.body.read_json(path, DESK))
         version, params = self._channels()
         if "channels" not in params:
             old, _ = kernel.rules.load(version, DESK)
@@ -78,18 +82,15 @@ class Desk:
         _, params = self.kernel.rules.load(version, DESK)
         return version, params
 
-    def _traces(self, project):
-        traces = []
-        for rel in reversed(self.body.glob("calls/*.json")):
-            call = self.body.read_json(rel, DESK)
-            reason = next((r for r in call["trigger"]["reasons"] if r.get("kind") == "desk_turn"), None)
-            if not reason or reason["project"] != project:
+    def _index(self, call):
+        for reason in call["trigger"]["reasons"]:
+            if reason.get("kind") != "desk_turn":
                 continue
-            traces.append({"at": int(call["ts"] * 1000), "phase": "回合", "requestId": reason["request"],
-                           "actions": [f"调用 {call['call_id']} 可重放"], "manifest": manifest(call)})
-            if len(traces) == 8:
-                break
-        return traces
+            project, request = reason["project"], reason["request"]
+            self.receipts[project, request] = (reason["digest"], call["call_id"], int(call["rules_version"]))
+            trace = {"at": int(call["ts"] * 1000), "phase": "回合", "requestId": request,
+                     "actions": [f"调用 {call['call_id']} 可重放"], "manifest": manifest(call)}
+            self.recent[project] = [trace, *self.recent.get(project, [])[:7]]
 
     def state(self, project):
         version, params = self._channels()
@@ -105,7 +106,7 @@ class Desk:
             "canUndo": bool(desk["undo"]),
             "log": desk["log"][-20:][::-1],
             "share": desk["share"] and project == "proj-default",
-            "traces": self._traces(project),
+            "traces": self.recent.get(project, []),
             "sharedIds": [],
             "lastShared": desk["signals"][-4:] if desk["share"] and project == "proj-default" else [],
         }
@@ -128,16 +129,27 @@ class Desk:
             if before != value:
                 channels = {**params["channels"], channel: {**params["channels"][channel], "capture": value}}
                 new = self.kernel.rules.set_param("channels", channels, "user")
-                desk["undo"].append(version)
+                desk["undo"].append({"previous": version, "adopted": new, "channel": channel, "before": before, "after": value})
                 desk["log"].append({"at": int(self.body.clock() * 1000), "version": int(new), "status": "已采用",
                                     "channel": channel, "field": "capture", "before": before, "after": value,
                                     "risk": "用户操作", "cost": 0, "evidence": "来源", "reason": "用户在上下文面板中切换"})
         elif action == "undo":
             if not desk["undo"]:
                 raise DeskError(409, "DESK_BLOCKED")
-            self.kernel.rules.checkout(desk["undo"].pop(), "user", "desk undo")
+            entry = desk["undo"].pop()
+            if not isinstance(entry, dict):
+                raise DeskError(409, "DESK_BLOCKED")
+            channel = entry["channel"]
+            rule = params["channels"][channel]
+            if rule["capture"] != entry["after"]:
+                raise DeskError(409, "DESK_BLOCKED")
+            if version == entry["adopted"]:
+                self.kernel.rules.checkout(entry["previous"], "user", "desk undo")
+            else:
+                params["channels"][channel]["capture"] = entry["before"]
+                self.kernel.rules.set_param("channels", params["channels"], "user")
             for change in reversed(desk["log"]):
-                if change["version"] == int(version):
+                if change["version"] == int(entry["adopted"]):
                     change["status"] = "已撤销"
                     break
         elif action in ("pause", "resume"):
@@ -195,13 +207,12 @@ class Desk:
         if "workspace" not in sources:
             observation.update(desk=[], free=False)
         digest = sha256(canonical(observation))
-        for rel in reversed(self.body.glob("calls/*.json")):
-            previous = self.body.read_json(rel, DESK)
-            for reason in previous["trigger"]["reasons"]:
-                if reason.get("project") == project and reason.get("request") == request:
-                    if reason.get("digest") != digest or int(previous["rules_version"]) != body["version"]:
-                        raise DeskError(409, "REQUEST_CONFLICT")
-                    return self._payload(previous, project)
+        receipt = self.receipts.get((project, request))
+        if receipt:
+            previous_digest, call_id, version = receipt
+            if previous_digest != digest or version != body["version"]:
+                raise DeskError(409, "REQUEST_CONFLICT")
+            return self._payload(self.body.read_json(f"calls/{call_id}.json", DESK), project)
         self.body.write_json(OBSERVATION, observation, DESK)
         try:
             call_id = self.kernel.wake([{"trigger": "desk", "kind": "desk_turn", "project": project,
@@ -213,6 +224,7 @@ class Desk:
             raise DeskError(409 if last == "fuse_tripped" else 502,
                             "BUDGET_EXHAUSTED" if last == "fuse_tripped" else "DESK_MODEL_UNAVAILABLE")
         call = self.body.read_json(f"calls/{call_id}.json", DESK)
+        self._index(call)
         return self._payload(call, project)
 
     def _payload(self, call, project):
@@ -245,6 +257,29 @@ def manifest(call):
         "rows": rows,
         "shared": [],
     }
+
+
+class DeskServer(ThreadingHTTPServer):
+    def __init__(self, *args):
+        self.slots = threading.BoundedSemaphore(16)
+        super().__init__(*args)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            request.settimeout(10)
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
 
 def make_server(kernel, port=0):
@@ -313,7 +348,7 @@ def make_server(kernel, port=0):
             finally:
                 desk.lock.release()
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = DeskServer(("127.0.0.1", port), Handler)
     server.desk, server.token = desk, token
     return server
 
