@@ -73,6 +73,15 @@ def _log_tail(step, view):
     if view.trigger.get("history_from_wakes"):
         events = [e for e in events if e["type"] != "user_message"]
     types = step.get("types")
+    if types and "user_message" in types and view.trigger.get("project_inbox"):
+        projected = []
+        for event in events:
+            if event["type"] == "wake":
+                for reason in event["data"]["reasons"]:
+                    if reason.get("kind") == "inbox" and "text" in reason:
+                        projected.append({**event, "type": "user_message", "data": reason})
+            projected.append(event)
+        events = projected
     if types:
         events = [e for e in events if e["type"] in types]
     events = events[-step["n"]:] if step["n"] else []

@@ -176,6 +176,7 @@ class Kernel:
         trigger = {"reasons": reasons, "history_from_wakes": True}
         if any(r.get("kind") == "inbox" for r in reasons):
             trigger["history_chars"] = 4096
+        trigger["project_inbox"] = True
         self.events.append("wake", trigger, KERNEL)
         tripped = self._fuse()
         if tripped:

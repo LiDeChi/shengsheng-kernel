@@ -82,6 +82,14 @@ class KernelTest(unittest.TestCase):
         second = replay_call(self.kernel, self.kernel.tick())
         self.assertIn("later", str(second["messages"]))
 
+    def test_inbox_filtered_history(self):
+        steps = [{"id": "messages", "source": "log_tail", "types": ["user_message"], "n": 3}]
+        self.kernel.rules.commit({"steps": steps}, {}, DESIGNER)
+        call = self.talk("hello")
+        result = replay_call(self.kernel, call)
+        self.assertTrue(result["derived_ok"])
+        self.assertIn("hello", result["messages"][0]["content"])
+
     def test_asleep_makes_no_model_calls(self):
         for _ in range(50):
             self.assertIsNone(self.kernel.tick())
