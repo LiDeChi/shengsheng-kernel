@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -12,7 +13,7 @@ from .replay import replay_all, replay_call
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="shengsheng")
     parser.add_argument("--body", default=os.environ.get("SHENGSHENG_BODY", "./body"))
-    parser.add_argument("--model", choices=["echo", "openai"],
+    parser.add_argument("--model", choices=["echo", "openai", "codex"],
                         default="openai" if os.environ.get("SHENGSHENG_API_KEY") else "echo")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="create a new body")
@@ -32,7 +33,19 @@ def main(argv=None):
     desk.add_argument("--port", type=int, default=0)
     args = parser.parse_args(argv)
 
-    kernel = Kernel(args.body, EchoModel() if args.model == "echo" else OpenAICompatModel())
+    if args.model == "codex":
+        from .codex import CodexModel, LoginRequired
+        model = CodexModel()
+        if args.cmd in ("desk", "run", "tick"):
+            try:
+                model.check_login()
+            except FileNotFoundError:
+                parser.error("Install @openai/codex and run codex login")
+            except (LoginRequired, OSError, subprocess.TimeoutExpired) as error:
+                parser.error(str(error))
+    else:
+        model = EchoModel() if args.model == "echo" else OpenAICompatModel()
+    kernel = Kernel(args.body, model)
     if args.cmd == "init":
         kernel.init()
         print(f"initialised {kernel.body.root}")

@@ -26,6 +26,18 @@ python3 -m shengsheng --body ./body set-param recent_events_n 5
 
 默认使用不需要密钥的确定性模型 `echo`。设置 `SHENGSHENG_API_KEY`、`SHENGSHENG_MODEL`（可选 `SHENGSHENG_BASE_URL`）后使用 OpenAI 兼容接口。
 
+## 用 ChatGPT 订阅驱动本机工作台
+
+安装官方 Codex CLI（命令行选项按 0.180.0 验证），执行 `codex login` 并选择 ChatGPT 登录。确认 `codex login status` 显示 `Logged in using ChatGPT`。按下一节初始化和配对，把内核启动命令替换成：
+
+```sh
+python3 -m shengsheng --model codex desk --link "$HOME/.shengsheng/freestyle.json"
+```
+
+每次唤醒启动一个临时只读 Codex 会话，使用账号可用的默认模型和 Codex 额度。仅支持文本。输入包括组装后的消息和本轮 Freestyle 工具定义，发送给 OpenAI。工具请求由 Freestyle 处理。登录由官方客户端管理，API 密钥登录会被拒绝。
+
+重放校验内核交给 CLI 的文本。Codex 内部指令和推理过程由客户端管理。账本按一次 CLI 回合计一次调用，令牌数来自回合用量，订阅剩余额度以官方页面为准。
+
 ## 连接 Freestyle
 
 两个终端分别在各自仓库根目录运行。首次使用先在内核仓库执行 `python3 -m shengsheng init`。同一份 body 同时只启动一个内核进程。配对文件放在用户私有目录中，避免进入代码库。
@@ -56,4 +68,4 @@ python3 -m unittest discover -s tests -t .
 - 心智还不能自己调用改规则、改触发器的接口（P2）。
 - 没有做梦、子代理、采集程序。
 - 单进程使用，没有文件锁。
-- OpenAI 兼容后端尚未对真实接口验证。
+- OpenAI 兼容接口已用本机 Qwen 验证。
