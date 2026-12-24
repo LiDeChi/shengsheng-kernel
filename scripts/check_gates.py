@@ -20,7 +20,7 @@ SCOPES = {
     "W1-B": (160, "pyproject.toml shengsheng/sandbox.py shengsheng/assembler.py shengsheng/replay.py tests/test_sandbox_replay.py"),
     "W1-E": (260, ""),
     "W1-F": (180, "shengsheng/pulse.py scripts/check_gates.py tests/test_pulse.py"),
-    "W2-C": (160, "shengsheng/kernel.py shengsheng/rules.py shengsheng/desk.py shengsheng/__main__.py tests/test_forward_veto.py"),
+    "W2-C": (160, "shengsheng/kernel.py shengsheng/rules.py shengsheng/desk.py shengsheng/__main__.py tests/test_forward_veto.py shengsheng/pulse.py tests/test_kernel.py"),
     # The composer and packed HTML are limited to removing legacy pairing references.
     "W2-D": (None, "work/pangye-desk-harness.js work/pangye-ai.js work/pangye-server.py work/pangye-pulse.js qa/ui_coherence.mjs work/ui/02-composer.js outputs/pangye.html"),
 }
@@ -59,6 +59,17 @@ def scan(ticket, base, head, eval_loc=None, rework_rounds=0):
         if original.count(call) == 3 and sources.get(fixture) == original.replace(call, call[:-1] + ', origin="env")'):
             allowed.add(fixture)
     outside = sorted(p for p in changed - allowed if not (ticket == "W1-E" and p.startswith("evals/")))
+    if ticket == "W2-C" and "tests/test_kernel.py" in changed:
+        def other_tests(source, names):
+            lines = source.splitlines(keepends=True)
+            for node in ast.walk(ast.parse(source)):
+                if isinstance(node, ast.FunctionDef) and node.name in names:
+                    lines[node.lineno - 1:node.end_lineno] = [""] * (node.end_lineno - node.lineno + 1)
+            return "".join(lines)
+        old = {"test_watchdog_rolls_back_a_rule_that_breaks_assembly", "test_probation_ends_after_surviving_wakes"}
+        new = {"test_assembly_fault_records_pain_without_rollback", "test_rescue_wake_and_forward_repair_replay"}
+        if other_tests(git("show", f"{base}:tests/test_kernel.py"), old) != other_tests(sources["tests/test_kernel.py"], new):
+            outside.append("tests/test_kernel.py")
 
     def matches(paths, pattern):
         return [f"{p}:{n}" for p in sorted(paths) for n, line in enumerate(sources[p].splitlines(), 1)
