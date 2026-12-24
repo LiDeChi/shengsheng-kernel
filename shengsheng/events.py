@@ -2,7 +2,7 @@
 
 import json
 
-from .body import canonical, count_lines, resolve_origin, sha256
+from .body import KERNEL, canonical, count_lines, resolve_origin, sha256
 
 LOG = "log/events.jsonl"
 GENESIS = "0" * 64
@@ -26,7 +26,7 @@ class EventLog:
         event = {"seq": self._seq + 1, "ts": self.body.clock(), "type": kind,
                  "data": data, "prev": self._last, "origin": origin}
         event["hash"] = sha256(canonical(event))
-        self.body.append(LOG, canonical(event) + b"\n", actor, origin)
+        self.body.append(LOG, canonical(event) + b"\n", KERNEL)
         self._seq += 1
         self._last = event["hash"]
         return event

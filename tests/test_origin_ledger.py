@@ -3,7 +3,9 @@ import unittest
 
 from shengsheng.body import Body, BodyError
 from shengsheng.contracts import PROTECTED_DIRS
-from shengsheng.events import EventLog
+from shengsheng.events import LOG, EventLog
+from shengsheng.kernel import Kernel
+from shengsheng.models import EchoModel
 
 
 class OriginLedgerTests(unittest.TestCase):
@@ -23,7 +25,9 @@ class OriginLedgerTests(unittest.TestCase):
             with self.assertRaises(BodyError):
                 log.append("signal", {}, actor, origin="human")
         with self.assertRaises(BodyError):
-            log.append("signal", {}, "mind")
+            self.body.append(LOG, b"{}", "mind")
+        self.assertEqual(log.append("signal", {}, "mind")["origin"], "self")
+        self.assertEqual(self.body.ledger_rows()[-1]["origin"], "env")
         self.assertEqual(log.append("signal", {}, "user")["origin"], "human")
         self.assertTrue(log.verify("kernel"))
 
@@ -46,6 +50,19 @@ class OriginLedgerTests(unittest.TestCase):
         reopened = Body(self.body.root)
         self.assertFalse(reopened.exists("data/x.tmp"))
         self.assertEqual(reopened.read("data/x", "kernel"), b"ok")
+
+    def test_kernel_accounting(self):
+        kernel = Kernel(self.body.root, EchoModel())
+        kernel.init()
+        kernel.rules.set_param("recent_events_n", 3, "mind")
+        kernel.say("hello")
+        kernel.tick()
+        events = kernel.events.read("kernel")
+        self.assertEqual(events[-1]["origin"], "self")
+        self.assertEqual(events[1]["origin"], "self")
+        model, = kernel.body.window(60, "model")
+        self.assertGreater(model["wall_ms"], 0)
+        self.assertGreaterEqual(model["cpu_ms"], 0)
 
     def test_ledger(self):
         body = self.body

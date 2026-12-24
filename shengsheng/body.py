@@ -11,6 +11,7 @@ from .contracts import ACTOR_DEFAULT_ORIGIN, ORIGINS, PROTECTED_DIRS
 
 LEDGER = "ledger/costs.jsonl"
 DESIGNER = "designer"
+KERNEL = "kernel"
 READ_ONLY = ("meta/",)
 IMMUTABLE = ("rules/versions/", "blobs/", "calls/")
 
@@ -110,7 +111,7 @@ class Body:
         norm = path.relative_to(self.root).as_posix()
         if origin == "self" and norm.partition("/")[0] in PROTECTED_DIRS:
             raise BodyError(f"{norm} is protected from self writes")
-        if norm == "sys/pain.jsonl" and (actor != "kernel" or op != "append"):
+        if norm == "sys/pain.jsonl" and (actor != KERNEL or op != "append"):
             raise BodyError("only the kernel can append pain records")
         if norm == LEDGER:
             raise BodyError("the ledger is written only by metering")
