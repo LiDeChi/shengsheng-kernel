@@ -114,7 +114,7 @@ class DeskTest(unittest.TestCase):
         self.assertEqual((rows["interactions"]["delivered"], rows["interactions"]["reason"]), (0, "停采"))
         legacy = self.kernel.body.read_json("desk/state.json", "test")
         legacy["undo"] = ["0001"]
-        self.kernel.body.write_json("desk/state.json", legacy, "test")
+        self.kernel.body.write_json("desk/state.json", legacy, "test", origin="env")
         status, s3 = self.post({"op": "control", "action": "undo", "mindId": s2["mindId"], "version": 2})
         self.assertEqual((status, s3["version"], s3["canUndo"]), (200, 1, False))
         self.assertEqual(replay_all(self.kernel)["failed"], [])
@@ -128,7 +128,7 @@ class DeskTest(unittest.TestCase):
         self.post({**control, "action": "capture", "channel": "interactions", "value": "off", "version": 1})
         legacy = self.kernel.body.read_json("desk/state.json", "test")
         legacy["undo"] = ["0001"]
-        self.kernel.body.write_json("desk/state.json", legacy, "test")
+        self.kernel.body.write_json("desk/state.json", legacy, "test", origin="env")
         status, state = self.post({**control, "action": "undo", "version": 4})
         self.assertEqual(status, 200)
         self.assertEqual(state["rules"]["interactions"]["capture"], "on")
@@ -143,7 +143,7 @@ class DeskTest(unittest.TestCase):
         legacy = self.kernel.body.read_json("desk/state.json", "test")
         legacy["undo"] = ["0001"]
         legacy["log"][-1]["status"] = "已撤销"
-        self.kernel.body.write_json("desk/state.json", legacy, "test")
+        self.kernel.body.write_json("desk/state.json", legacy, "test", origin="env")
         status, state = self.post({**control, "action": "undo", "version": 2})
         self.assertEqual(status, 200)
         self.assertEqual(state["rules"]["history"]["capture"], "on")
