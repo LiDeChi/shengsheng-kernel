@@ -67,8 +67,24 @@ def _file(step, view):
     return text, [{"address": f"file:{step['path']}", "sha256": view.files[step["path"]]}]
 
 
+def _delivered_history(events):
+    # Assembly ends inside the current wake, before its response exists.
+    delivered = set()
+    current = None
+    for event in events:
+        if event["type"] == "wake":
+            current = event["seq"]
+        elif event["type"] == "model_response":
+            delivered.add(current)
+    delivered.add(current)
+    return [event for event in events
+            if event["type"] != "wake" or event["seq"] in delivered]
+
+
 def _log_tail(step, view):
     events = view.events()
+    if view.trigger.get("delivered_history"):
+        events = _delivered_history(events)
     # Inbox events describe arrivals. Only the wake contains the dispatched prefix.
     if view.trigger.get("history_from_wakes"):
         events = [e for e in events if e["type"] != "user_message"]
