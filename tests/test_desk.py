@@ -134,6 +134,20 @@ class DeskTest(unittest.TestCase):
         self.assertEqual(state["rules"]["interactions"]["capture"], "on")
         self.assertFalse(state["canUndo"])
 
+    def test_legacy_undo_interrupted_before_control_event(self):
+        control = {"op": "control", "mindId": self.state()["mindId"]}
+        for version, channel in enumerate(("history", "memory"), 1):
+            self.post({**control, "action": "capture", "channel": channel, "value": "off", "version": version})
+        self.kernel.rules.checkout("0002", "user", "desk undo")
+        legacy = self.kernel.body.read_json("desk/state.json", "test")
+        legacy["undo"] = ["0001"]
+        legacy["log"][-1]["status"] = "已撤销"
+        self.kernel.body.write_json("desk/state.json", legacy, "test")
+        status, state = self.post({**control, "action": "undo", "version": 2})
+        self.assertEqual(status, 200)
+        self.assertEqual(state["rules"]["history"]["capture"], "on")
+        self.assertFalse(state["canUndo"])
+
     def test_signal_does_not_wake_and_needs_sharing(self):
         s = self.state()
         ids = {"mindId": s["mindId"], "version": s["version"]}

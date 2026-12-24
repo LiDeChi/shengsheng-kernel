@@ -91,8 +91,10 @@ class Desk:
                 if row:
                     pending.append({"previous": data["prev"], "adopted": data["version"],
                                     "channel": row["channel"], "before": row["before"], "after": row["after"]})
-            elif event["type"] == "desk_control" and data["action"] == "undo":
-                if not pending:
+            # Legacy undo always checked out the saved version before writing
+            # desk state. The subsequent desk_control event may be missing.
+            elif event["type"] == "rule_rollback" and data["reason"] == "desk undo":
+                if not pending or pending[-1]["previous"] != data["to"]:
                     return
                 pending.pop()
         if len(pending) != len(desk["undo"]):
@@ -133,7 +135,7 @@ class Desk:
             "rules": {name: params["channels"][name] for name in CHANNELS},
             "pending": None,
             "paused": desk["paused"],
-            "canUndo": bool(desk["undo"]),
+            "canUndo": bool(desk["undo"]) and isinstance(desk["undo"][-1], dict),
             "log": desk["log"][-20:][::-1],
             "share": desk["share"] and project == "proj-default",
             "traces": self.recent.get(project, []),
