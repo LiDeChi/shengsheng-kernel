@@ -2,7 +2,7 @@
 
 import json
 
-from .assembler import FrozenView, assemble, context_hash
+from .assembler import SCRIPT, FrozenView, assemble, context_hash
 
 ACTOR = "replay"
 
@@ -18,7 +18,10 @@ def replay_call(kernel, call_id):
         stored.append({"role": segment["role"], "content": content})
     assembly, params = kernel.rules.load(manifest["rules_version"], ACTOR)
     view = FrozenView(body, kernel.events, manifest)
+    if "script_sha256" not in manifest:
+        view.script_sha256 = manifest["files"].get(SCRIPT)
     derived, segments = assemble(assembly, params, view)
+    script_ok = not view.script_sha256 or view.script_sha256 == segments[0]["sources"][0]["sha256"]
     tools = None
     if view.desk:
         tools = json.loads(view.file("desk/current.json")).get("surfaceTools") or None
@@ -30,7 +33,7 @@ def replay_call(kernel, call_id):
         "call_id": call_id,
         "rules_version": manifest["rules_version"],
         "stored_ok": context_hash(stored) == manifest["context_hash"],
-        "derived_ok": (context_hash(derived) == manifest["context_hash"] and segments == manifest["segments"]
+        "derived_ok": (script_ok and context_hash(derived) == manifest["context_hash"] and segments == manifest["segments"]
                        and tools == manifest.get("tools") and driver_ok),
         "messages": derived,
     }

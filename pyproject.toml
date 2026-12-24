@@ -1,0 +1,4 @@
+[project]
+name = "shengsheng-kernel"
+version = "0.0.0"
+dependencies = ["quickjs==1.19.4"]

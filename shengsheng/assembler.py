@@ -7,8 +7,10 @@ import json
 
 from .body import canonical, sha256
 from .rules import resolve
+from .sandbox import SandboxFault, run_assemble_script
 
 ACTOR = "assembler"
+SCRIPT = "data/assemble.js"
 
 
 class LiveView:
@@ -22,6 +24,13 @@ class LiveView:
         self.ledger_seq = body.ledger_seq
         self._events = events
         self.files = {}
+        self.script_sha256 = None
+
+    def script(self):
+        if self.body.exists(SCRIPT):
+            source = self.file(SCRIPT)
+            self.script_sha256 = self.files[SCRIPT]
+            return source
 
     def file(self, rel):
         if not self.body.exists(rel):
@@ -50,6 +59,11 @@ class FrozenView:
         self._events = events
         self._recorded = manifest["files"]
         self.files = {}
+        self.script_sha256 = manifest.get("script_sha256")
+
+    def script(self):
+        if self.script_sha256:
+            return self.body.blob_get(self.script_sha256, "replay")
 
     def file(self, rel):
         digest = self._recorded[rel]
@@ -204,6 +218,18 @@ def assemble(assembly, params, view):
     """Returns (messages, segments). Segments say which rule step and which addresses produced each message."""
     messages, segments = [], []
     view.desk = any(reason.get("kind") == "desk_turn" for reason in view.trigger.get("reasons", []))
+    source = view.script()
+    if source is not None:
+        code = source.decode(errors="replace")
+        try:
+            messages = run_assemble_script(code, view.trigger, view)
+        except SandboxFault as fault:
+            messages = [{"role": "user", "content": f"Repair {SCRIPT}: {fault}\n{code}"}]
+        sources = [{"address": f"file:{SCRIPT}", "sha256": sha256(source)}]
+        for index, message in enumerate(messages):
+            segments.append({"id": f"script-{index}", "role": message["role"],
+                             "sha256": sha256(message["content"].encode()), "sources": sources})
+        return messages, segments
     for raw in assembly["steps"]:
         # Desk history is supplied by the active project under capture controls.
         if view.desk and (raw["source"] == "log_tail" or raw["id"] == "dirty"):
