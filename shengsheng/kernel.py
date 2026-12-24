@@ -11,8 +11,8 @@ from pathlib import Path
 from .assembler import LiveView, assemble, context_hash
 from .codex import CodexModel, codex_prompt
 from .models import OpenAICompatModel
-from .body import DESIGNER, KERNEL, Body, BodyError, canonical, count_lines
-from .sandbox import SandboxFault, run_signal_script
+from .body import DESIGNER, KERNEL, Body, BodyError, canonical, count_lines, sha256
+from .sandbox import run_signal_script
 from .contracts import PROTECTED_DIRS
 from .events import EventLog
 from .rules import CHANNELS, Rules
@@ -25,6 +25,26 @@ GUARD = "meta/guard.json"
 # A file watcher on a directory the kernel itself writes would wake the kernel on its own output.
 KERNEL_DIRS = PROTECTED_DIRS
 OBSERVATION = "desk/current.json"
+
+# Conservative max(cl100k_base, o200k_base) plus boundary padding, keyed by exact
+# sorted JSON bytes of Freestyle's description-free paperTools and paperFormat.
+# Any edited fragment falls back to the UTF-8 byte bound along with dynamic text.
+FRAGMENT_BUDGETS = {
+    # 82fd182
+    "41bfd9e545615f1642b81616aa3ec321f970ae74915ed2c1c906446b2638f351": 3100,
+    "e0d725828ea35e552db6c337313267475508bad80087c0aa553a2a420c3d6b2d": 750,
+    # 9bbdb87
+    "372969f5100935411aacb6a7cf18f9f18a8db3581c1c0e212971cfebc3e04782": 3100,
+    "878f54d4019d9e42133f08141b419403848158879ebd6a4a0f27c3ce83eb00da": 600,
+}
+
+
+def input_bound(messages, tools):
+    size = len(codex_prompt(messages, tools).encode())
+    for part in [tools or [], *(m["content"] for m in messages)]:
+        data = json.dumps(part, ensure_ascii=False, sort_keys=True).encode()
+        size -= len(data) - FRAGMENT_BUDGETS.get(sha256(data), len(data))
+    return size
 
 DEFAULT_GUARD = {
     "budget": {"window_s": 86400, "max_model_calls": 200, "max_tokens": 2000000},
@@ -93,12 +113,14 @@ class Kernel:
             _, cancel = self.active
             self.active = None
             if cancel:
-                cancel()
+                try:
+                    cancel()
+                except ProcessLookupError:
+                    pass  # Driver exited between reply and cancellation.
 
     def _infer(self, messages, tools, reason):
         args = (messages, tools) if tools else (messages,)
-        # UTF-8 byte length bounds the byte-pair token count, including the driver envelope.
-        if self.evolve and len(codex_prompt(messages, tools).encode()) > 6000:
+        if self.evolve and input_bound(messages, tools) > 6000:
             raise ValueError("input exceeds token ceiling")
         complete = self.model.complete
         cancel = getattr(self.model, "cancel", None)
@@ -106,8 +128,8 @@ class Kernel:
         if self.paired and isinstance(self.model, (CodexModel, OpenAICompatModel)):
             reader, writer = multiprocessing.Pipe(False)
             worker = multiprocessing.get_context("fork").Process(target=_driver, args=(writer, complete, args))
-            worker.start()
-            writer.close()
+            with writer:
+                worker.start()
             group = reader.recv()
 
             def cancel():
@@ -116,13 +138,18 @@ class Kernel:
         self.lock.release()
         try:
             result = reader.recv() if worker else complete(*args)
+        except Exception as exc:
+            result = getattr(exc, "code", None)
         finally:
             self.lock.acquire()
+            cancelled = self.active is not flight
+            if not cancelled:
+                self.active = None
             if worker:
-                worker.join()
-            if self.active is not flight:
-                return None
-            self.active = None
+                reader.close()
+                worker.join(timeout=0.05)
+        if cancelled:
+            return None
         if not isinstance(result, dict):
             error = RuntimeError("driver failed")
             error.code = result
@@ -171,11 +198,13 @@ class Kernel:
             code = self.body.read(path, MIND).decode()
             state = self.body.read_json("wake/signal.json", KERNEL)
             result = run_signal_script(code, signal, state, lambda p: self.body.read(p, MIND), body=self.body)
+            if type(result.get("wake", False)) is not bool or type(result.get("next_timer_s")) not in (int, type(None)):
+                raise ValueError("invalid signal scheduling result")
             for rel, value in result.get("writes", {}).items():
                 self.body.write(rel, value.encode(), "sandbox")
             self.body.write_json("wake/signal.json", result.get("state", state), KERNEL)
             self._schedule(0 if result.get("wake") else result.get("next_timer_s"))
-        except (SandboxFault, OSError, BodyError, ValueError) as exc:
+        except Exception as exc:
             self.pain("sandbox_fault", path, exc)
 
     def init(self):
@@ -340,33 +369,21 @@ class Kernel:
             self.auth_failed = getattr(exc, "code", None) in (401, 403)
             self.events.append("model_error", {"error": type(exc).__name__}, KERNEL)
             return None
-        self.body.meter(MIND, "model", self.model.name, 0, started=started,
-                        prompt_tokens=result["prompt_tokens"], completion_tokens=result["completion_tokens"])
+        usage = {key: result[key] for key in ("prompt_tokens", "completion_tokens")}
+        self.body.meter(MIND, "model", self.model.name, 0, started=started, **usage)
         for message in messages:
             content = message["content"]
             self.body.blob_put(canonical(content) if isinstance(content, list) else content.encode(), KERNEL)
         call_id = f"{len(self.body.glob('calls/*.json')) + 1:06d}"
-        self.body.write_json(f"calls/{call_id}.json", {
-            "call_id": call_id,
-            "ts": self.body.clock(),
-            "model": self.model.name,
-            "rules_version": version,
-            "trigger": trigger,
-            "log_seq": view.log_seq,
-            "ledger_seq": view.ledger_seq,
-            "files": view.files,
-            "script_sha256": view.script_sha256,
-            "segments": segments,
-            "context_hash": context_hash(messages),
-            "accounting_version": view.accounting_version,
-            **({"driver_input": self.body.blob_put(result["driver_input"].encode(), KERNEL)}
-               if "driver_input" in result else {}),
-            "tools": tools,
-            "tool_calls": result.get("tool_calls") or [],
-            "response": self.body.blob_put(result["text"].encode(), KERNEL),
-            "prompt_tokens": result["prompt_tokens"],
-            "completion_tokens": result["completion_tokens"],
-        }, KERNEL)
+        snapshot = ("trigger", "log_seq", "ledger_seq", "files", "script_sha256", "accounting_version")
+        record = {key: getattr(view, key) for key in snapshot}
+        record.update(call_id=call_id, ts=self.body.clock(), model=self.model.name, rules_version=version,
+                      segments=segments, context_hash=context_hash(messages), tools=tools,
+                      tool_calls=result.get("tool_calls") or [], **usage)
+        if "driver_input" in result:
+            record["driver_input"] = self.body.blob_put(result["driver_input"].encode(), KERNEL)
+        record["response"] = self.body.blob_put(result["text"].encode(), KERNEL)
+        self.body.write_json(f"calls/{call_id}.json", record, KERNEL)
         self.events.append("model_response", {"call_id": call_id, "text": result["text"],
                                               "tool_calls": [c["name"] for c in result.get("tool_calls") or []]}, MIND)
         self.body.write(f"outbox/{call_id}.txt", result["text"].encode(), KERNEL)
