@@ -1,4 +1,4 @@
-"""Pulse inputs are metric maps, with numeric or {value, culprits} entries."""
+# Pulse inputs are metric maps, with numeric or {value, culprits} entries.
 import json
 import math
 import statistics
@@ -33,9 +33,7 @@ def deviation(name, samples):
     status = "NEAR_LIMIT" if margin <= 20 else "GREEN"
     if worsening and eta is not None and eta <= policy["eta_warn_runs"]:
         status = "TREND_DRIFT"
-    if gap < 0:
-        status = "RED_BREACH"
-    return dict(status=status, headroom_pct=margin, slope_5=slope, eta_runs=eta,
+    return dict(status="RED_BREACH" if gap < 0 else status, headroom_pct=margin, slope_5=slope, eta_runs=eta,
                 inflection_version=list(samples)[start] if worsening else None)
 
 

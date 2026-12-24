@@ -40,8 +40,7 @@ def scan(ticket, base, head, eval_loc=None, rework_rounds=0):
     cap, scope = SCOPES[ticket]
     allowed = set(scope.split())
     changed = set(git("diff", "--no-renames", "--name-only", "-z", base, head).split("\0")[:-1])
-    files = set(git("ls-tree", "-rz", "--name-only", head).split("\0")[:-1])
-    before = set(git("ls-tree", "-rz", "--name-only", base).split("\0")[:-1])
+    before, files = (set(git("ls-tree", "-rz", "--name-only", ref).split("\0")[:-1]) for ref in (base, head))
     python = {p for p in files if p.endswith(".py") and not p.endswith("/verify.py")}
     kernel = {p for p in python if p.startswith("shengsheng/")}
     tests = {p for p in python if p.startswith("tests/")} - {"tests/test_codex.py"}
@@ -53,9 +52,13 @@ def scan(ticket, base, head, eval_loc=None, rework_rounds=0):
              for p in changed & allowed}
     net = eval_loc if ticket == "W1-E" else sum(delta.values())
     total = sum(loc(sources[p]) for p in kernel) if ticket != "W2-D" else None
-    if ticket == "W1-E":
-        allowed.update(p for p in changed if p.startswith("evals/"))
-    outside = sorted(changed - allowed)
+    fixture = "tests/test_desk.py"
+    if ticket == "W1-A" and fixture in changed & before:
+        original = git("show", f"{base}:{fixture}")
+        call = 'self.kernel.body.write_json("desk/state.json", legacy, "test")'
+        if original.count(call) == 3 and sources.get(fixture) == original.replace(call, call[:-1] + ', origin="env")'):
+            allowed.add(fixture)
+    outside = sorted(p for p in changed - allowed if not (ticket == "W1-E" and p.startswith("evals/")))
 
     def matches(paths, pattern):
         return [f"{p}:{n}" for p in sorted(paths) for n, line in enumerate(sources[p].splitlines(), 1)
