@@ -1,6 +1,8 @@
 """Wake scheduling, guard rails and the wake -> assemble -> model -> record cycle."""
 
 import json
+import uuid
+from pathlib import Path
 
 from .assembler import LiveView, assemble, context_hash
 from .body import DESIGNER, Body, BodyError
@@ -60,13 +62,17 @@ class Kernel:
 
     def say(self, text):
         """A user message is a file dropped in the inbox. Nothing wakes until the next tick."""
-        rel = f"inbox/{len(self.body.glob('inbox/*.txt')) + 1:06d}.txt"
+        rel = f"inbox/{self.body.clock():020.6f}-{uuid.uuid4().hex}.txt"
         self.body.write(rel, text.encode(), "user")
         return rel
 
     def set_triggers(self, triggers, actor):
         for t in triggers:
-            if t.get("kind") == "file_changed" and t["glob"].split("/")[0] in KERNEL_DIRS:
+            if t.get("kind") != "file_changed":
+                continue
+            pattern = Path(t["glob"])
+            if (not pattern.parts or pattern.is_absolute() or ".." in pattern.parts
+                    or pattern.parts[0] in KERNEL_DIRS or any(c in pattern.parts[0] for c in "*?[")):
                 raise BodyError(f"trigger {t['id']} watches a kernel-written directory")
         self.body.write_json(TRIGGERS, triggers, actor)
 
@@ -76,7 +82,7 @@ class Kernel:
         triggers = self.body.read_json(TRIGGERS, KERNEL, default=[])
         state = self.body.read_json(WAKE_STATE, KERNEL, default={"timers": {}, "files": {}, "inbox": []})
         before = json.dumps(state, sort_keys=True)
-        reasons, dirty = [], []
+        reasons, dirty = state.get("pending", []), []
         for t in triggers:
             if t["kind"] == "inbox":
                 for rel in self.body.glob("inbox/*.txt"):
@@ -85,7 +91,7 @@ class Kernel:
                     text = self.body.read(rel, KERNEL).decode("utf-8", errors="replace")
                     event = self.events.append("user_message", {"address": f"file:{rel}", "text": text}, KERNEL)
                     state["inbox"].append(rel)
-                    reasons.append({"trigger": t["id"], "kind": "inbox", "event": event["seq"]})
+                    reasons.append({"trigger": t["id"], "kind": "inbox", "event": event["seq"], "text": text})
             elif t["kind"] == "timer":
                 last = state["timers"].get(t["id"])
                 if last is None:
@@ -97,7 +103,10 @@ class Kernel:
                 known = state["files"].get(t["id"])
                 current = {}
                 for rel in self.body.glob(t["glob"]):
-                    stat = self.body.path(rel).stat()
+                    path = self.body.path(rel)
+                    if path.relative_to(self.body.root).parts[0] in KERNEL_DIRS:
+                        continue
+                    stat = path.stat()
                     current[rel] = [stat.st_mtime_ns, stat.st_size]
                 state["files"][t["id"]] = current
                 if known is None:
@@ -106,11 +115,20 @@ class Kernel:
                     if current.get(rel) != known.get(rel):
                         mark = {"trigger": t["id"], "kind": "file_changed", "address": f"file:{rel}"}
                         (reasons if t.get("wake", True) else dirty).append(mark)
-        if json.dumps(state, sort_keys=True) != before:
-            self.body.write_json(WAKE_STATE, state, KERNEL)
         if dirty:
             self.body.write_json(DIRTY, self.body.read_json(DIRTY, KERNEL, default=[]) + dirty, KERNEL)
-        return self.wake(reasons) if reasons else None
+        if reasons:
+            state["pending"] = reasons
+        changed = json.dumps(state, sort_keys=True) != before
+        if changed:
+            self.body.write_json(WAKE_STATE, state, KERNEL)
+        if not reasons or (not changed and self._fuse()):
+            return None
+        call_id = self.wake(reasons)
+        if call_id:
+            del state["pending"]
+            self.body.write_json(WAKE_STATE, state, KERNEL)
+        return call_id
 
     def _fuse(self):
         budget = self.body.read_json(GUARD, KERNEL)["budget"]
@@ -149,7 +167,8 @@ class Kernel:
         try:
             result = self.model.complete(messages, tools)
         except Exception as exc:
-            self.events.append("model_error", {"error": f"{type(exc).__name__}: {exc}"}, KERNEL)
+            self.body.meter(MIND, "model", self.model.name, 0, prompt_tokens=0, completion_tokens=0, failed=True)
+            self.events.append("model_error", {"error": type(exc).__name__}, KERNEL)
             return None
         self.body.meter(MIND, "model", self.model.name, 0,
                         prompt_tokens=result["prompt_tokens"], completion_tokens=result["completion_tokens"])
