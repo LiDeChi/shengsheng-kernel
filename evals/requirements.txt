@@ -1,0 +1,8 @@
+quickjs==1.19.4
+openai==1.109.1
+mlflow-skinny==3.5.1
+inspect-ai==0.3.130
+sqlalchemy>=2,<3
+alembic>=1.13,<2
+tiktoken==0.11.0
+playwright==1.55.0
