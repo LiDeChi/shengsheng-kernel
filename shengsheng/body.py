@@ -94,7 +94,7 @@ class Body:
 
     def append(self, rel, data, actor):
         p = self.path(rel)
-        self._check_write(rel, actor, False)
+        self._check_write(rel, actor, p.exists())
         p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("ab") as f:
             f.write(data)

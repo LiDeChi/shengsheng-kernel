@@ -4,7 +4,7 @@ import unittest
 
 from shengsheng.body import DESIGNER, BodyError
 from shengsheng.kernel import DEFAULT_ASSEMBLY, DEFAULT_PARAMS, Kernel
-from shengsheng.models import EchoModel
+from shengsheng.models import EchoModel, OpenAICompatModel
 from shengsheng.replay import replay_all, replay_call
 from shengsheng.rules import RuleError
 
@@ -30,6 +30,30 @@ class KernelTest(unittest.TestCase):
     def talk(self, text):
         self.kernel.say(text)
         return self.kernel.tick()
+
+    def test_recover_batch_after_fuse_and_cleanup(self):
+        self.kernel.rules.set_param("recent_events_n", 0, "user")
+        guard = self.kernel.body.read_json("meta/guard.json", "test")
+        guard["budget"]["max_model_calls"] = 1
+        self.kernel.body.write_json("meta/guard.json", guard, DESIGNER)
+        self.talk("first")
+        for i in range(25):
+            self.kernel.say(f"entry-{i:02d}")
+        self.assertIsNone(self.kernel.tick())
+        self.kernel.body.path(self.kernel.body.glob("inbox/*.txt")[0]).unlink()
+        self.kernel.say("after cleanup")
+        again = Kernel(self.tmp.name, self.model, self.clock)
+        self.clock.now += 86401
+        messages = replay_call(again, again.tick())["messages"]
+        for text in ["entry-00", "entry-24", "after cleanup"]:
+            self.assertIn(text, messages[-1]["content"])
+
+    def test_wildcard_root_and_plaintext_remote_refused(self):
+        for pattern in ("**/*", "./ledger/*", "data/../ledger/*"):
+            with self.assertRaises(BodyError):
+                self.kernel.set_triggers([{"id": "loop", "kind": "file_changed", "glob": pattern}], "mind")
+        with self.assertRaises(ValueError):
+            OpenAICompatModel("test", "http://example.org", "test")
 
     def test_asleep_makes_no_model_calls(self):
         for _ in range(50):
