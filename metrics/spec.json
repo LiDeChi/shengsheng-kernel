@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "trend_policy": {
+    "window_runs": 5,
+    "min_monotonic_steps": 3,
+    "eta_warn_runs": 4
+  },
+  "metrics": {
+    "agent.kernel_loc":        {"dir": "low",  "green": 1650, "yellow": 1800, "red": 1800, "ticket_max_net": 180, "out_of_scope_max": 0},
+    "agent.mock_leak_rate":    {"dir": "low",  "green": 0.0,  "yellow": 0.0,  "red": 0.0},
+    "agent.rework_rounds":     {"dir": "low",  "green": 1,    "yellow": 2,    "red": 2},
+    "agent.hint_violations":   {"dir": "low",  "green": 0,    "yellow": 0,    "red": 0,    "max_sys_prompt_chars": 300},
+
+    "runtime.replay_ok_pct":   {"dir": "high", "green": 100.0,"yellow": 100.0,"red": 100.0},
+    "runtime.brake_p99_ms":    {"dir": "low",  "green": 150,  "yellow": 300,  "red": 300,  "busy_409_max_pct": 0.0, "injection_max": 0},
+    "runtime.dry_wake_pct":    {"dir": "low",  "green": 4.0,  "yellow": 8.0,  "red": 8.0,  "turn_token_cap": 6000},
+    "runtime.token_compress":  {"dir": "low",  "green": 0.20, "yellow": 0.30, "red": 0.30, "min_task_acc_pct": 90.0, "fast_p95_ms": 80},
+
+    "ui.drop_and_drift":       {"dir": "low",  "green": 1.0,  "yellow": 2.0,  "red": 2.0,  "max_drift_px": 1, "max_iframe_remount": 0},
+    "ui.style_escapes":        {"dir": "low",  "green": 0,    "yellow": 0,    "red": 0,    "max_vermilion_pct": 1.0, "max_font_tiers": 5},
+    "ui.size_anomalies":       {"dir": "low",  "green": 0,    "yellow": 0,    "red": 0,    "max_height_ratio": 2.5},
+    "ui.layout_friction_pct":  {"dir": "low",  "green": 5.0,  "yellow": 10.0, "red": 10.0, "max_causal_inversions": 0, "min_cooldown_turns": 3},
+
+    "content.mind_delta_pct":  {"dir": "high", "green": 50.0, "yellow": 40.0, "red": 40.0, "min_abs_recall_pct": 85.0, "min_lineage_depth": 2},
+    "content.deadlock_rate":   {"dir": "low",  "green": 0.0,  "yellow": 0.0,  "red": 0.0,  "max_tti_ms": 500},
+    "content.causal_breaks":   {"dir": "low",  "green": 0,    "yellow": 0,    "red": 0,    "min_cascade_update_pct": 90.0},
+    "content.completion_pct":  {"dir": "high", "green": 70.0, "yellow": 60.0, "red": 60.0, "min_in_place_retain_pct": 80.0}
+  }
+}
