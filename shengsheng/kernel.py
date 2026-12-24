@@ -223,6 +223,8 @@ class Kernel:
             "segments": segments,
             "context_hash": context_hash(messages),
             "accounting_version": view.accounting_version,
+            **({"driver_input": self.body.blob_put(result["driver_input"].encode(), KERNEL)}
+               if "driver_input" in result else {}),
             "tools": tools,
             "tool_calls": result.get("tool_calls") or [],
             "response": self.body.blob_put(result["text"].encode(), KERNEL),

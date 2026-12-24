@@ -22,12 +22,16 @@ def replay_call(kernel, call_id):
     tools = None
     if view.desk:
         tools = json.loads(view.file("desk/current.json")).get("surfaceTools") or None
+    driver_ok = True
+    if "driver_input" in manifest:
+        from .codex import codex_prompt
+        driver_ok = body.blob_get(manifest["driver_input"], ACTOR).decode() == codex_prompt(derived, tools)
     return {
         "call_id": call_id,
         "rules_version": manifest["rules_version"],
         "stored_ok": context_hash(stored) == manifest["context_hash"],
         "derived_ok": (context_hash(derived) == manifest["context_hash"] and segments == manifest["segments"]
-                       and tools == manifest.get("tools")),
+                       and tools == manifest.get("tools") and driver_ok),
         "messages": derived,
     }
 
