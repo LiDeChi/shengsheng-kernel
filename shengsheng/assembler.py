@@ -17,6 +17,7 @@ class LiveView:
     def __init__(self, body, events, trigger):
         self.body = body
         self.trigger = trigger
+        self.accounting_version = 2
         self.log_seq = events.seq
         self.ledger_seq = body.ledger_seq
         self._events = events
@@ -43,6 +44,7 @@ class FrozenView:
     def __init__(self, body, events, manifest):
         self.body = body
         self.trigger = manifest["trigger"]
+        self.accounting_version = manifest.get("accounting_version", 1)
         self.log_seq = manifest["log_seq"]
         self.ledger_seq = manifest["ledger_seq"]
         self._events = events
@@ -124,20 +126,105 @@ def _trigger(step, view):
     return text, [{"address": "trigger", "sha256": sha256(text.encode())}]
 
 
-SOURCES = {"file": _file, "log_tail": _log_tail, "ledger_summary": _ledger_summary, "trigger": _trigger}
+def _json_field(step, view):
+    data = view.file(step["path"])
+    value = (json.loads(data) if data else {}).get(step["field"])
+    text = value if isinstance(value, (str, list)) else ""
+    return text, [{"address": f"file:{step['path']}#{step['field']}", "sha256": view.files[step["path"]]}]
+
+
+def _item_text(item):
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict) and set(item) == {"role", "content"}:
+        return f"{item['role']}: {item['content']}"
+    return json.dumps(item, ensure_ascii=False, sort_keys=True)
+
+
+def _channel(name, rule, items, accounting_version=2):
+    """Applies one channel's rule to its observations. Returns (text, audit row); the row explains every decision."""
+    row = {"channel": name, "candidates": len(items), "delivered": 0, "chars": 0, "truncated": False, "items": []}
+    if rule["capture"] == "off" or rule["delivery"] == "off":
+        row["reason"] = "停采" if rule["capture"] == "off" else "不投递"
+        return "", row
+    indexed = list(enumerate(items, 1))
+    windowed = indexed[-rule["window"]:] if rule["window"] else []
+    if len(windowed) < len(indexed):
+        row["excluded"] = [1, len(indexed) - len(windowed), "窗口外"]
+    # Score is recency within the window: newest is 100. There is no learned relevance yet.
+    scored = [(index, item, round(100 * rank / len(windowed))) for rank, (index, item) in enumerate(windowed, 1)]
+    if rule["order"] == "newest":
+        scored.reverse()
+    lines = []
+    for index, item, score in scored:
+        if score < rule["minimum"]:
+            row["items"].append([index, "低于门槛", 0, score])
+            continue
+        text = _item_text(item)
+        if rule["delivery"] == "brief":
+            text = text[:80]
+        elif rule["delivery"] == "count":
+            text = ""
+        charge = len(text) + int(bool(lines))
+        if rule["delivery"] == "count":
+            charge = len(f"{row['delivered'] + 1} 条") - row["chars"]
+        if accounting_version == 1:
+            charge = len(text)
+        if row["chars"] + charge > rule["budget"]:
+            row["truncated"] = True
+            row["items"].append([index, "超出预算", 0, score])
+            continue
+        row["chars"] += charge
+        row["delivered"] += 1
+        row["items"].append([index, "入选", len(text), score])
+        lines.append(text)
+    if rule["delivery"] == "count":
+        return (f"{row['delivered']} 条" if row["delivered"] else ""), row
+    return "\n".join(lines), row
+
+
+def _channels(step, view):
+    data = view.file(step["path"])
+    observed = (json.loads(data) if data else {}).get("sources", {})
+    rules = step["rules"]
+    order = sorted(rules, key=lambda n: (rules[n]["placement"] == "last", -rules[n]["weight"], n))
+    parts, rows = [], []
+    for name in order:
+        text, row = _channel(name, rules[name], observed.get(name) or [], view.accounting_version)
+        rows.append(row)
+        if text:
+            parts.append(f"### {name}\n{text}")
+    return "\n\n".join(parts), [{"address": f"file:{step['path']}#sources", "sha256": view.files[step["path"]]}], rows
+
+
+SOURCES = {"json_field": _json_field, "channels": _channels, "file": _file, "log_tail": _log_tail, "ledger_summary": _ledger_summary, "trigger": _trigger}
 
 
 def assemble(assembly, params, view):
     """Returns (messages, segments). Segments say which rule step and which addresses produced each message."""
     messages, segments = [], []
+    view.desk = any(reason.get("kind") == "desk_turn" for reason in view.trigger.get("reasons", []))
     for raw in assembly["steps"]:
+        # Desk history is supplied by the active project under capture controls.
+        if view.desk and (raw["source"] == "log_tail" or raw["id"] == "dirty"):
+            continue
+        if not view.desk and raw["source"] in ("channels", "json_field"):
+            continue
         step = {k: resolve(v, params) for k, v in raw.items()}
-        text, sources = SOURCES[step["source"]](step, view)
+        text, sources, *audit = SOURCES[step["source"]](step, view)
+        if not text and step.get("omit_empty"):
+            continue
         if step.get("label"):
             text = f"## {step['label']}\n{text}"
         role = step.get("role", "user")
         messages.append({"role": role, "content": text})
-        segments.append({"id": step["id"], "role": role, "sha256": sha256(text.encode()), "sources": sources})
+        data = canonical(text) if isinstance(text, list) else text.encode()
+        segment = {"id": step["id"], "role": role, "sha256": sha256(data), "sources": sources}
+        if isinstance(text, list):
+            segment["multimodal"] = True
+        if audit:
+            segment["audit"] = audit[0]
+        segments.append(segment)
     return messages, segments
 
 

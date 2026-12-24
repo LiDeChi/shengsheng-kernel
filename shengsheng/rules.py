@@ -11,6 +11,19 @@ SOURCES = {
     "log_tail": {"n"},
     "ledger_summary": set(),
     "trigger": set(),
+    "json_field": {"path", "field"},
+    "channels": {"path", "rules"},
+}
+CHANNELS = ("history", "memory", "workspace", "environment", "interactions", "component", "tools")
+CHANNEL_FIELDS = {
+    "capture": ("on", "off"),
+    "delivery": ("full", "brief", "count", "off"),
+    "order": ("newest", "oldest"),
+    "placement": ("first", "last"),
+    "window": 64,
+    "minimum": 100,
+    "weight": 100,
+    "budget": 20000,
 }
 ROLES = {"system", "user"}
 
@@ -29,9 +42,27 @@ def resolve(value, params):
     return value
 
 
+def validate_channel(rule):
+    if not isinstance(rule, dict) or rule.keys() != CHANNEL_FIELDS.keys():
+        raise RuleError(f"a channel rule needs exactly {sorted(CHANNEL_FIELDS)}")
+    for field, allowed in CHANNEL_FIELDS.items():
+        value = rule[field]
+        if isinstance(allowed, tuple):
+            ok = value in allowed
+        else:
+            ok = type(value) is int and 0 <= value <= allowed
+        if not ok:
+            raise RuleError(f"channel field {field}: bad value {value!r}")
+
+
 def validate(assembly, params):
     if not isinstance(params, dict):
         raise RuleError("params must be an object")
+    if "channels" in params:
+        if not isinstance(params["channels"], dict) or set(params["channels"]) != set(CHANNELS):
+            raise RuleError("desk settings need all seven channels")
+        for rule in params["channels"].values():
+            validate_channel(rule)
     steps = assembly.get("steps") if isinstance(assembly, dict) else None
     if not isinstance(steps, list) or not steps:
         raise RuleError("assembly needs a non-empty steps list")
@@ -51,7 +82,12 @@ def validate(assembly, params):
         resolved = {k: resolve(v, params) for k, v in step.items()}
         if source == "log_tail" and not (isinstance(resolved["n"], int) and resolved["n"] >= 0):
             raise RuleError(f"step {step['id']}: n must be a non-negative integer")
-        if source == "file" and not isinstance(resolved["path"], str):
+        if source == "channels":
+            if not isinstance(resolved["rules"], dict) or not resolved["rules"]:
+                raise RuleError(f"step {step['id']}: rules must be a non-empty object")
+            for rule in resolved["rules"].values():
+                validate_channel(rule)
+        if source in ("file", "json_field", "channels") and not isinstance(resolved["path"], str):
             raise RuleError(f"step {step['id']}: path must be a string")
 
 
@@ -86,6 +122,16 @@ class Rules:
     def set_param(self, name, value, actor, probation=0):
         assembly, params = self.load(self.head(actor), actor)
         return self.commit(assembly, {**params, name: value}, actor, probation)
+
+    def checkout(self, version, actor, reason):
+        """Point HEAD back at an existing version. Versions are never deleted."""
+        if not self.body.exists(f"rules/versions/{version}/assembly.json"):
+            raise BodyError(f"no rule version {version}")
+        current = self.head(actor)
+        self.body.write(HEAD, version.encode(), actor)
+        self.body.write_json(STATE, {"prev": None, "probation": 0}, actor)
+        self.events.append("rule_rollback", {"from": current, "to": version, "reason": reason}, actor)
+        return version
 
     def rollback(self, actor, reason):
         state = self.state(actor)

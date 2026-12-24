@@ -5,9 +5,9 @@ import uuid
 from pathlib import Path
 
 from .assembler import LiveView, assemble, context_hash
-from .body import DESIGNER, Body, BodyError
+from .body import DESIGNER, Body, BodyError, canonical
 from .events import EventLog
-from .rules import Rules
+from .rules import CHANNELS, Rules
 
 KERNEL = "kernel"
 MIND = "mind"
@@ -16,7 +16,8 @@ WAKE_STATE = "wake/state.json"
 DIRTY = "wake/dirty.json"
 GUARD = "meta/guard.json"
 # A file watcher on a directory the kernel itself writes would wake the kernel on its own output.
-KERNEL_DIRS = {"log", "ledger", "calls", "blobs", "wake", "outbox", "rules", "meta"}
+KERNEL_DIRS = {"log", "ledger", "calls", "blobs", "wake", "outbox", "rules", "meta", "desk"}
+OBSERVATION = "desk/current.json"
 
 DEFAULT_GUARD = {
     "budget": {"window_s": 86400, "max_model_calls": 200, "max_tokens": 2000000},
@@ -28,8 +29,18 @@ DEFAULT_ASSEMBLY = {"steps": [
     {"id": "dirty", "source": "file", "path": DIRTY, "label": "未处理的变动"},
     {"id": "history", "source": "log_tail", "n": "$recent_events_n", "label": "最近的经历"},
     {"id": "trigger", "source": "trigger", "label": "本次唤醒原因"},
+    {"id": "format", "source": "json_field", "path": OBSERVATION, "field": "format", "omit_empty": True},
+    {"id": "observations", "source": "channels", "path": OBSERVATION, "rules": "$channels",
+     "label": "环境里观察到的"},
+    {"id": "user", "source": "json_field", "path": OBSERVATION, "field": "user", "omit_empty": True},
 ]}
-DEFAULT_PARAMS = {"recent_events_n": 20}
+_CHANNEL = {"capture": "on", "window": 8, "minimum": 0, "weight": 50, "budget": 2000,
+            "delivery": "full", "order": "newest", "placement": "first"}
+DEFAULT_PARAMS = {
+    "recent_events_n": 20,
+    "channels": {**{name: dict(_CHANNEL) for name in CHANNELS},
+                 "history": {**_CHANNEL, "window": 12, "budget": 6000, "order": "oldest", "placement": "last"}},
+}
 DEFAULT_TRIGGERS = [{"id": "inbox", "kind": "inbox"}]
 DEFAULT_IDENTITY = "你是生生的心智。你的身体是这个目录里的文件，你的经历是事件日志。\n"
 
@@ -184,8 +195,11 @@ class Kernel:
             self.events.append("fuse_tripped", tripped, KERNEL)
             return None
         version, view, messages, segments = self._assemble(trigger)
+        tools = None
+        if any(r.get("kind") == "desk_turn" for r in reasons):
+            tools = json.loads(view.file(OBSERVATION)).get("surfaceTools") or None
         try:
-            result = self.model.complete(messages)
+            result = self.model.complete(messages, tools) if tools else self.model.complete(messages)
         except Exception as exc:
             self.auth_failed = getattr(exc, "code", None) in (401, 403)
             self.body.meter(MIND, "model", self.model.name, 0, prompt_tokens=0, completion_tokens=0, failed=True)
@@ -194,7 +208,8 @@ class Kernel:
         self.body.meter(MIND, "model", self.model.name, 0,
                         prompt_tokens=result["prompt_tokens"], completion_tokens=result["completion_tokens"])
         for message in messages:
-            self.body.blob_put(message["content"].encode(), KERNEL)
+            content = message["content"]
+            self.body.blob_put(canonical(content) if isinstance(content, list) else content.encode(), KERNEL)
         call_id = f"{len(self.body.glob('calls/*.json')) + 1:06d}"
         self.body.write_json(f"calls/{call_id}.json", {
             "call_id": call_id,
@@ -207,13 +222,17 @@ class Kernel:
             "files": view.files,
             "segments": segments,
             "context_hash": context_hash(messages),
+            "accounting_version": view.accounting_version,
+            "tools": tools,
+            "tool_calls": result.get("tool_calls") or [],
             "response": self.body.blob_put(result["text"].encode(), KERNEL),
             "prompt_tokens": result["prompt_tokens"],
             "completion_tokens": result["completion_tokens"],
         }, KERNEL)
-        self.events.append("model_response", {"call_id": call_id, "text": result["text"]}, MIND)
+        self.events.append("model_response", {"call_id": call_id, "text": result["text"],
+                                              "tool_calls": [c["name"] for c in result.get("tool_calls") or []]}, MIND)
         self.body.write(f"outbox/{call_id}.txt", result["text"].encode(), MIND)
-        if self.body.exists(DIRTY):
+        if not view.desk and self.body.exists(DIRTY):
             self.body.write_json(DIRTY, [], KERNEL)
         self.rules.survived(KERNEL)
         return call_id
