@@ -186,6 +186,7 @@ class Kernel:
             "files": view.files,
             "segments": segments,
             "context_hash": context_hash(messages),
+            "accounting_version": view.accounting_version,
             "tools": tools,
             "tool_calls": result.get("tool_calls") or [],
             "response": self.body.blob_put(result["text"].encode(), KERNEL),

@@ -112,6 +112,9 @@ class DeskTest(unittest.TestCase):
         self.assertEqual(self.turn(s)[0:2], (409, {"error": "STALE_VERSION"}))
         rows = {r["channel"]: r for r in self.turn(s2)[1][-1]["payload"]["manifest"]["rows"]}
         self.assertEqual((rows["interactions"]["delivered"], rows["interactions"]["reason"]), (0, "停采"))
+        legacy = self.kernel.body.read_json("desk/state.json", "test")
+        legacy["undo"] = ["0001"]
+        self.kernel.body.write_json("desk/state.json", legacy, "test")
         status, s3 = self.post({"op": "control", "action": "undo", "mindId": s2["mindId"], "version": 2})
         self.assertEqual((status, s3["version"], s3["canUndo"]), (200, 1, False))
         self.assertEqual(replay_all(self.kernel)["failed"], [])
@@ -160,6 +163,7 @@ class DeskTest(unittest.TestCase):
         rule = {**state["rules"]["history"], "budget": 2}
         text, row = _channel("history", rule, ["a", "b"])
         self.assertEqual((text, row["chars"]), ("a", 1))
+        self.assertEqual(_channel("history", rule, ["a", "b"], 1)[0], "a\nb")
         self.post({"op": "control", "action": "capture", "channel": "history", "value": "off",
                    "version": 1, "mindId": state["mindId"]})
         version = self.kernel.rules.set_param("recent_events_n", 5, "user")
@@ -175,4 +179,4 @@ class DeskTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
         with open(path) as f:
             link = json.load(f)
-        self.assertEqual(link, {"port": self.port, "environment": "freestyle", "token": self.server.token})
+        self.assertEqual(link, {"port": self.port, "environment": "freestyle", "capabilities": ["desk"], "token": self.server.token})

@@ -75,7 +75,20 @@ class Desk:
             raise DeskError(403, "WORKSPACE_MISMATCH")
 
     def _desk_state(self):
-        return self.body.read_json(STATE, DESK, default={"paused": False, "share": False, "undo": [], "log": [], "signals": []})
+        desk = self.body.read_json(STATE, DESK, default={"paused": False, "share": False, "undo": [], "log": [], "signals": []})
+        if any(isinstance(entry, str) for entry in desk["undo"]):
+            active = [change for change in desk["log"] if change["status"] == "已采用"]
+            migrated = []
+            for index, entry in enumerate(desk["undo"]):
+                if isinstance(entry, dict):
+                    migrated.append(entry)
+                elif index < len(active):
+                    change = active[index]
+                    migrated.append({"previous": entry, "adopted": f"{change['version']:04d}",
+                                     "channel": change["channel"], "before": change["before"], "after": change["after"]})
+            desk["undo"] = migrated
+            self.body.write_json(STATE, desk, DESK)
+        return desk
 
     def _channels(self):
         version = self.kernel.rules.head(DESK)
@@ -356,5 +369,5 @@ def make_server(kernel, port=0):
 def write_link(path, port, token):
     """Freestyle only accepts a 0600 regular file owned by the same user."""
     with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)), delete=False) as tmp:
-        tmp.write(canonical({"port": port, "environment": "freestyle", "token": token}))
+        tmp.write(canonical({"port": port, "environment": "freestyle", "capabilities": ["desk"], "token": token}))
     os.replace(tmp.name, path)

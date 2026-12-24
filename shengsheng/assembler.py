@@ -17,6 +17,7 @@ class LiveView:
     def __init__(self, body, events, trigger):
         self.body = body
         self.trigger = trigger
+        self.accounting_version = 2
         self.log_seq = events.seq
         self.ledger_seq = body.ledger_seq
         self._events = events
@@ -43,6 +44,7 @@ class FrozenView:
     def __init__(self, body, events, manifest):
         self.body = body
         self.trigger = manifest["trigger"]
+        self.accounting_version = manifest.get("accounting_version", 1)
         self.log_seq = manifest["log_seq"]
         self.ledger_seq = manifest["ledger_seq"]
         self._events = events
@@ -109,7 +111,7 @@ def _item_text(item):
     return json.dumps(item, ensure_ascii=False, sort_keys=True)
 
 
-def _channel(name, rule, items):
+def _channel(name, rule, items, accounting_version=2):
     """Applies one channel's rule to its observations. Returns (text, audit row); the row explains every decision."""
     row = {"channel": name, "candidates": len(items), "delivered": 0, "chars": 0, "truncated": False, "items": []}
     if rule["capture"] == "off" or rule["delivery"] == "off":
@@ -136,6 +138,8 @@ def _channel(name, rule, items):
         charge = len(text) + int(bool(lines))
         if rule["delivery"] == "count":
             charge = len(f"{row['delivered'] + 1} 条") - row["chars"]
+        if accounting_version == 1:
+            charge = len(text)
         if row["chars"] + charge > rule["budget"]:
             row["truncated"] = True
             row["items"].append([index, "超出预算", 0, score])
@@ -156,7 +160,7 @@ def _channels(step, view):
     order = sorted(rules, key=lambda n: (rules[n]["placement"] == "last", -rules[n]["weight"], n))
     parts, rows = [], []
     for name in order:
-        text, row = _channel(name, rules[name], observed.get(name) or [])
+        text, row = _channel(name, rules[name], observed.get(name) or [], view.accounting_version)
         rows.append(row)
         if text:
             parts.append(f"### {name}\n{text}")
