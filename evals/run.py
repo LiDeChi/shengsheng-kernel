@@ -10,7 +10,8 @@ from functools import lru_cache
 from uuid import uuid4
 from pathlib import Path
 from statistics import mean
-from time import perf_counter
+from time import perf_counter, sleep
+from urllib.error import HTTPError, URLError
 
 import mlflow
 from inspect_ai import Task, eval
@@ -56,11 +57,24 @@ async def probe(html):
         await browser.close()
     return states, stuck / 52, len(errors) / 52, fake / 52
 
+class DirectModel(OpenAICompatModel):
+    def complete(self, messages, tools=None):
+        for attempt in range(3):
+            try:
+                return super().complete(messages, tools)
+            except (TimeoutError, URLError) as exc:
+                if isinstance(exc, HTTPError) and exc.code != 429 and not 500 <= exc.code < 600:
+                    raise
+                if attempt == 2:
+                    raise
+                sleep(2 ** attempt)
+
 class Session:
-    def __init__(self, root, evolve, goal):
+    def __init__(self, root, evolve, goal, name):
         self.root = root
         self.goal = goal + "\n"
-        self.kernel = Kernel(root, OpenAICompatModel(), evolve=evolve)
+        self.limit = 3400 if name in ("S3", "S4") else 4200
+        self.kernel = Kernel(root, DirectModel(timeout=360), evolve=evolve)
         self.kernel.init()
         self.desk = Desk(self.kernel)
 
@@ -84,34 +98,45 @@ class Session:
         reply = self.kernel.body.blob_get(call["response"], "replay").decode()
         return user.removeprefix(self.goal), reply
 
-    def sources(self, text, change=False):
-        remaining = 4200 - len(text.encode())
-        if remaining < 0:
-            raise ValueError("current frame exceeds byte budget")
+    def sources(self, payload, change=False):
         history = []
+
+        def size(turn=None):
+            items = history if turn is None else [turn, *history]
+            if self.limit == 4200:
+                return len(payload["user"].encode()) + sum(len(item.encode()) + 1 for item in items)
+            request = dict(payload, sources={"history": items} if items else {})
+            return len(json.dumps(request, ensure_ascii=False).encode())
+
+        if size() > self.limit:
+            raise ValueError("current frame exceeds byte budget")
         paths = self.calls()
         for index, path in enumerate(reversed(paths)):
             user, reply = self.transcript(path)
             turn = reply if change and not history else user + "\n" + reply
             # Bare has only three short user inputs. Reserve room for each even if one reply fills the budget.
             reserve = 128 * (len(paths) - index - 1) if self.root.name == "bare" else 0
-            if len(turn.encode()) + 1 + reserve > remaining:
+            if size(turn) + reserve > self.limit:
                 if change and not history:
-                    # Keep both ends of the original game; the call blob retains the entire HTML.
+                    # Search Unicode boundaries using the escaped request size; the call blob retains the full HTML.
                     marker = "\n[原作中段因字节限制省略]\n"
-                    half = (remaining - len(marker.encode()) - 1) // 2
-                    data = turn.encode()
-                    turn = data[:half].decode(errors="ignore") + marker + data[-half:].decode(errors="ignore")
+                    low, high = 0, len(reply) // 2
+                    while low < high:
+                        mid = (low + high + 1) // 2
+                        if size(reply[:mid] + marker + reply[-mid:]) <= self.limit:
+                            low = mid
+                        else:
+                            high = mid - 1
+                    turn = reply[:low] + marker + reply[len(reply)-low:]
                 elif self.root.name == "bare":
                     turn = user + "\n[回复超出字节限制]"
                 else:
                     break
-            if len(turn.encode()) + 1 > remaining:
+            if size(turn) > self.limit:
                 break
-            remaining -= len(turn.encode()) + 1
             history.insert(0, turn)
         with (self.root / "bounds.jsonl").open("a") as output:
-            output.write(json.dumps(dict(prior=len(paths), included=len(history), bytes=4200-remaining,
+            output.write(json.dumps(dict(prior=len(paths), included=len(history), bytes=size(),
                                          excerpt=any("字节限制" in item for item in history))) + "\n")
         return {"history": history} if history else {}
 
@@ -140,7 +165,8 @@ class Session:
 
     async def turn(self, frame, brake=None, change=False):
         text = self.goal + frame
-        payload = self.request(user=text, sources=self.sources(text, change))
+        payload = self.request(user=text, sources={})
+        payload["sources"] = self.sources(payload, change)
         if not brake:
             return self.desk.turn(payload)
         background = self.request(user=self.goal + "继续写一段背景故事。", sources={})
@@ -167,13 +193,13 @@ async def measure(name, split, seed, evolve, folder):
     frames, answer = case(name, split, seed)
     costs, replies, fast, brakes = [], [], [], []
     goal, frames[0] = frames[0].split("\n", 1)
-    session = Session(folder, evolve, goal)
+    session = Session(folder, evolve, goal, name)
     try:
         if name == "S2":
             session.control("share", value="on")
         for i, frame in enumerate(frames):
             if name == "S4" and frame == CREATE:
-                baseline = Session(folder / "bare", False, goal)
+                baseline = Session(folder / "bare", False, goal, name)
                 try:
                     for text in frames[i-3:i+1]:
                         comparison = await baseline.turn(text)
@@ -183,11 +209,11 @@ async def measure(name, split, seed, evolve, folder):
                 start = perf_counter()
                 report = session.frame(frame, i)
                 elapsed = (perf_counter() - start) * 1000
-                call_id = None
                 if not report and len(session.calls()) < 10:
                     session.kernel.say(session.goal + frame)
                     call_id = session.kernel.tick()
-                if call_id:
+                    if not call_id:
+                        raise RuntimeError("S2 tick returned no call")
                     audit = json.loads((folder / "calls" / f"{call_id}.json").read_text())
                     costs.append(audit["prompt_tokens"] + audit["completion_tokens"])
                     replies.append(session.kernel.body.blob_get(audit["response"], "replay").decode())
