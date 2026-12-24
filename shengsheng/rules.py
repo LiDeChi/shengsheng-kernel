@@ -1,0 +1,106 @@
+"""Versioned context-assembly rules. Mechanism (assembly.json) and values (params.json) are separate files."""
+
+import json
+
+from .body import BodyError
+
+HEAD = "rules/HEAD"
+STATE = "rules/state.json"
+SOURCES = {
+    "file": {"path"},
+    "log_tail": {"n"},
+    "ledger_summary": set(),
+    "trigger": set(),
+}
+ROLES = {"system", "user"}
+
+
+class RuleError(Exception):
+    pass
+
+
+def resolve(value, params):
+    if isinstance(value, str) and value.startswith("$"):
+        if value[1:] not in params:
+            raise RuleError(f"unknown param {value}")
+        return params[value[1:]]
+    if isinstance(value, list):
+        return [resolve(v, params) for v in value]
+    return value
+
+
+def validate(assembly, params):
+    if not isinstance(params, dict):
+        raise RuleError("params must be an object")
+    steps = assembly.get("steps") if isinstance(assembly, dict) else None
+    if not isinstance(steps, list) or not steps:
+        raise RuleError("assembly needs a non-empty steps list")
+    seen = set()
+    for step in steps:
+        if not isinstance(step, dict) or not isinstance(step.get("id"), str) or step["id"] in seen:
+            raise RuleError("each step needs a unique string id")
+        seen.add(step["id"])
+        source = step.get("source")
+        if source not in SOURCES:
+            raise RuleError(f"step {step['id']}: unknown source {source!r}")
+        missing = SOURCES[source] - step.keys()
+        if missing:
+            raise RuleError(f"step {step['id']}: missing {sorted(missing)}")
+        if step.get("role", "user") not in ROLES:
+            raise RuleError(f"step {step['id']}: bad role")
+        resolved = {k: resolve(v, params) for k, v in step.items()}
+        if source == "log_tail" and not (isinstance(resolved["n"], int) and resolved["n"] >= 0):
+            raise RuleError(f"step {step['id']}: n must be a non-negative integer")
+        if source == "file" and not isinstance(resolved["path"], str):
+            raise RuleError(f"step {step['id']}: path must be a string")
+
+
+class Rules:
+    def __init__(self, body, events):
+        self.body = body
+        self.events = events
+
+    def head(self, actor):
+        return self.body.read(HEAD, actor).decode().strip()
+
+    def load(self, version, actor):
+        base = f"rules/versions/{version}"
+        return (json.loads(self.body.read(f"{base}/assembly.json", actor)),
+                json.loads(self.body.read(f"{base}/params.json", actor)))
+
+    def state(self, actor):
+        return self.body.read_json(STATE, actor, default={"prev": None, "probation": 0})
+
+    def commit(self, assembly, params, actor, probation=0):
+        """Validate and store a new immutable version, then point HEAD at it."""
+        validate(assembly, params)
+        prev = self.head(actor) if self.body.exists(HEAD) else None
+        version = f"{len(self.body.glob('rules/versions/*/assembly.json')) + 1:04d}"
+        self.body.write_json(f"rules/versions/{version}/assembly.json", assembly, actor)
+        self.body.write_json(f"rules/versions/{version}/params.json", params, actor)
+        self.body.write(HEAD, version.encode(), actor)
+        self.body.write_json(STATE, {"prev": prev, "probation": probation if prev else 0}, actor)
+        self.events.append("rule_change", {"version": version, "prev": prev}, actor)
+        return version
+
+    def set_param(self, name, value, actor, probation=0):
+        assembly, params = self.load(self.head(actor), actor)
+        return self.commit(assembly, {**params, name: value}, actor, probation)
+
+    def rollback(self, actor, reason):
+        state = self.state(actor)
+        if not state["prev"]:
+            raise BodyError("no previous rule version to roll back to")
+        bad = self.head(actor)
+        self.body.write(HEAD, state["prev"].encode(), actor)
+        self.body.write_json(STATE, {"prev": None, "probation": 0}, actor)
+        self.events.append("rule_rollback", {"from": bad, "to": state["prev"], "reason": reason}, actor)
+        return state["prev"]
+
+    def survived(self, actor):
+        state = self.state(actor)
+        if state["probation"] > 0:
+            state["probation"] -= 1
+            if state["probation"] == 0:
+                state["prev"] = None
+            self.body.write_json(STATE, state, actor)
