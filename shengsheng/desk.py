@@ -84,9 +84,11 @@ class Desk:
         # A legacy undo could leave a stale adopted label after a parameter edit.
         changes = {row["version"]: row for row in desk["log"]}
         pending = []
+        last_undo = None
         for event in self.kernel.events.read(DESK):
             data = event["data"]
             if event["type"] == "rule_change":
+                last_undo = None
                 row = changes.get(int(data["version"]))
                 if row:
                     pending.append({"previous": data["prev"], "adopted": data["version"],
@@ -94,12 +96,19 @@ class Desk:
             # Legacy undo always checked out the saved version before writing
             # desk state. The subsequent desk_control event may be missing.
             elif event["type"] == "rule_rollback" and data["reason"] == "desk undo":
+                if data["from"] == data["to"]:
+                    continue
                 if not pending or pending[-1]["previous"] != data["to"]:
                     return
-                pending.pop()
-        if len(pending) != len(desk["undo"]):
+                last_undo = pending.pop()
+        saved_stack = desk["undo"]
+        # Checkout may have committed just before the legacy state write was interrupted.
+        if (last_undo and len(saved_stack) == len(pending) + 1
+                and saved_stack[-1] == last_undo["previous"] == self.kernel.rules.head(DESK)):
+            saved_stack = saved_stack[:-1]
+        if len(pending) != len(saved_stack):
             return
-        for saved, change in zip(desk["undo"], pending):
+        for saved, change in zip(saved_stack, pending):
             expected = change["previous"] if isinstance(saved, str) else change
             if saved != expected:
                 return

@@ -139,6 +139,7 @@ class DeskTest(unittest.TestCase):
         for version, channel in enumerate(("history", "memory"), 1):
             self.post({**control, "action": "capture", "channel": channel, "value": "off", "version": version})
         self.kernel.rules.checkout("0002", "user", "desk undo")
+        self.kernel.rules.checkout("0002", "user", "desk undo")
         legacy = self.kernel.body.read_json("desk/state.json", "test")
         legacy["undo"] = ["0001"]
         legacy["log"][-1]["status"] = "已撤销"
