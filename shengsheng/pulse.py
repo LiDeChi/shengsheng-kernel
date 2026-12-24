@@ -30,7 +30,7 @@ def deviation(name, samples):
     while start and sign * (values[start] - values[start - 1]) > 0:
         start -= 1
     worsening = len(values) - 1 - start >= policy["min_monotonic_steps"]
-    status = "NEAR_LIMIT" if margin <= 20 else "GREEN"
+    status = "NEAR_LIMIT" if margin <= 20 and not (rule["green"] == rule["red"] == 0 and gap >= 0) else "GREEN"
     if worsening and eta is not None and eta <= policy["eta_warn_runs"]:
         status = "TREND_DRIFT"
     return dict(status="RED_BREACH" if gap < 0 else status, headroom_pct=margin, slope_5=slope, eta_runs=eta,

@@ -208,22 +208,22 @@ class KernelTest(unittest.TestCase):
             self.kernel.rules.commit(DEFAULT_ASSEMBLY, {}, "mind")
         self.assertEqual(self.kernel.rules.head("test"), "0001")
 
-    def test_watchdog_rolls_back_a_rule_that_breaks_assembly(self):
+    def test_assembly_fault_records_pain_without_rollback(self):
         broken = {"steps": DEFAULT_ASSEMBLY["steps"] + [{"id": "bad", "source": "file", "path": "../../etc/passwd"}]}
-        self.kernel.rules.commit(broken, DEFAULT_PARAMS, "mind", probation=3)
-        self.assertEqual(self.kernel.rules.head("test"), "0002")
-        call_id = self.talk("hi")
-        self.assertIsNotNone(call_id)
-        self.assertEqual(self.kernel.rules.head("test"), "0001")
-        self.assertEqual(replay_call(self.kernel, call_id)["rules_version"], "0001")
-        self.assertIn("rule_rollback", [e["type"] for e in self.kernel.events.read("test")])
+        version = self.kernel.rules.commit(broken, DEFAULT_PARAMS, "mind")
+        self.assertIsNone(self.talk("hi"))
+        pain = json.loads(self.kernel.body.read("sys/pain.jsonl", "test"))
+        self.assertEqual((pain["kind"], pain["target"]), ("assembly_fault", version))
+        self.assertEqual(self.kernel.rules.head("test"), version)
 
-    def test_probation_ends_after_surviving_wakes(self):
-        self.kernel.rules.set_param("recent_events_n", 5, "mind", probation=2)
-        self.talk("a")
-        self.assertEqual(self.kernel.rules.state("test")["prev"], "0001")
-        self.talk("b")
-        self.assertEqual(self.kernel.rules.state("test"), {"prev": None, "probation": 0})
+    def test_rescue_wake_and_forward_repair_replay(self):
+        version = self.kernel.rules.set_param("recent_events_n", 5, "mind")
+        self.kernel.body.write("data/assemble.js", b"throw Error('broken')", "mind")
+        self.assertIn("Repair data/assemble.js", replay_call(self.kernel, self.talk("a"))["messages"][0]["content"])
+        self.kernel.body.write("data/assemble.js", b"return [{role:'user',content:'fixed'}]", "mind")
+        self.assertEqual(replay_call(self.kernel, self.talk("b"))["messages"][0]["content"], "fixed")
+        self.assertEqual(self.kernel.rules.head("test"), version)
+        self.assertEqual(replay_all(self.kernel), {"calls": 2, "failed": [], "log_chain_ok": True})
 
     def test_every_read_and_write_is_metered(self):
         call_id = self.talk("hello")
