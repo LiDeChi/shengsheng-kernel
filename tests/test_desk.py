@@ -41,7 +41,7 @@ class DeskTest(unittest.TestCase):
     def post(self, body, token=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         self.addCleanup(conn.close)
-        conn.request("POST", "/environment/desk", json.dumps({"projectId": "proj-default", **body}).encode(),
+        conn.request("POST", "/environment/desk", json.dumps({"owner": "workspace", "projectId": "proj-default", **body}).encode(),
                      {"Authorization": f"Bearer {token or self.server.token}", "Content-Type": "application/json"})
         resp = conn.getresponse()
         raw = resp.read().decode()
@@ -128,6 +128,27 @@ class DeskTest(unittest.TestCase):
         self.kernel.say("收件箱里的话")
         self.kernel.tick()
         self.assertNotEqual(self.model.last[-1]["content"], "只属于这一轮")
+        self.assertEqual(replay_all(self.kernel)["failed"], [])
+
+    def test_retry_and_isolated_history(self):
+        state = self.state()
+        self.turn(state, "private")
+        self.turn(state, "private")
+        self.assertEqual(self.model.calls, 1)
+        self.assertEqual(self.turn(state, "different")[0], 409)
+        status, events = self.turn(state, projectId="another", requestId="r2", sources={}, format="FORMAT")
+        self.assertEqual(status, 200)
+        self.assertNotIn("private", str(self.model.last))
+        self.assertIn("FORMAT", str(self.model.last))
+        self.assertEqual(len(events[-1]["payload"]["state"]["traces"]), 1)
+        self.assertEqual(replay_all(self.kernel)["failed"], [])
+
+    def test_workspace_binding_and_image_replay(self):
+        state = self.state()
+        self.assertEqual(self.post({"op": "state", "owner": "other"})[0], 403)
+        parts = [{"type": "text", "text": "图片"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+        self.assertEqual(self.turn(state, user=parts)[0], 200)
+        self.assertEqual(self.model.last[-1]["content"], parts)
         self.assertEqual(replay_all(self.kernel)["failed"], [])
 
     def test_link_file_is_private(self):

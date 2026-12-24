@@ -5,7 +5,7 @@ import uuid
 from pathlib import Path
 
 from .assembler import LiveView, assemble, context_hash
-from .body import DESIGNER, Body, BodyError
+from .body import DESIGNER, Body, BodyError, canonical
 from .events import EventLog
 from .rules import Rules
 
@@ -30,8 +30,9 @@ DEFAULT_ASSEMBLY = {"steps": [
     {"id": "dirty", "source": "file", "path": DIRTY, "label": "未处理的变动"},
     {"id": "history", "source": "log_tail", "n": "$recent_events_n", "label": "最近的经历"},
     {"id": "trigger", "source": "trigger", "label": "本次唤醒原因"},
+    {"id": "format", "source": "json_field", "path": OBSERVATION, "field": "format", "omit_empty": True},
     {"id": "observations", "source": "channels", "path": OBSERVATION, "rules": "$channels",
-     "label": "环境里观察到的", "omit_empty": True},
+     "label": "环境里观察到的"},
     {"id": "user", "source": "json_field", "path": OBSERVATION, "field": "user", "omit_empty": True},
 ]}
 _CHANNEL = {"capture": "on", "window": 8, "minimum": 0, "weight": 50, "budget": 2000,
@@ -165,7 +166,7 @@ class Kernel:
         if any(r.get("kind") == "desk_turn" for r in reasons):
             tools = json.loads(view.file(OBSERVATION)).get("surfaceTools") or None
         try:
-            result = self.model.complete(messages, tools)
+            result = self.model.complete(messages, tools) if tools else self.model.complete(messages)
         except Exception as exc:
             self.body.meter(MIND, "model", self.model.name, 0, prompt_tokens=0, completion_tokens=0, failed=True)
             self.events.append("model_error", {"error": type(exc).__name__}, KERNEL)
@@ -173,7 +174,8 @@ class Kernel:
         self.body.meter(MIND, "model", self.model.name, 0,
                         prompt_tokens=result["prompt_tokens"], completion_tokens=result["completion_tokens"])
         for message in messages:
-            self.body.blob_put(message["content"].encode(), KERNEL)
+            content = message["content"]
+            self.body.blob_put(canonical(content) if isinstance(content, list) else content.encode(), KERNEL)
         call_id = f"{len(self.body.glob('calls/*.json')) + 1:06d}"
         self.body.write_json(f"calls/{call_id}.json", {
             "call_id": call_id,
@@ -195,7 +197,7 @@ class Kernel:
         self.events.append("model_response", {"call_id": call_id, "text": result["text"],
                                               "tool_calls": [c["name"] for c in result.get("tool_calls") or []]}, MIND)
         self.body.write(f"outbox/{call_id}.txt", result["text"].encode(), MIND)
-        if self.body.exists(DIRTY):
+        if not view.desk and self.body.exists(DIRTY):
             self.body.write_json(DIRTY, [], KERNEL)
         self.rules.survived(KERNEL)
         return call_id

@@ -97,7 +97,7 @@ def _trigger(step, view):
 def _json_field(step, view):
     data = view.file(step["path"])
     value = (json.loads(data) if data else {}).get(step["field"])
-    text = value if isinstance(value, str) else ""
+    text = value if isinstance(value, (str, list)) else ""
     return text, [{"address": f"file:{step['path']}#{step['field']}", "sha256": view.files[step["path"]]}]
 
 
@@ -166,7 +166,13 @@ SOURCES = {"json_field": _json_field, "channels": _channels, "file": _file, "log
 def assemble(assembly, params, view):
     """Returns (messages, segments). Segments say which rule step and which addresses produced each message."""
     messages, segments = [], []
+    view.desk = any(reason.get("kind") == "desk_turn" for reason in view.trigger.get("reasons", []))
     for raw in assembly["steps"]:
+        # Desk history is supplied by the active project under capture controls.
+        if view.desk and (raw["source"] == "log_tail" or raw["id"] == "dirty"):
+            continue
+        if not view.desk and raw["source"] in ("channels", "json_field"):
+            continue
         step = {k: resolve(v, params) for k, v in raw.items()}
         text, sources, *audit = SOURCES[step["source"]](step, view)
         if not text and step.get("omit_empty"):
@@ -175,7 +181,10 @@ def assemble(assembly, params, view):
             text = f"## {step['label']}\n{text}"
         role = step.get("role", "user")
         messages.append({"role": role, "content": text})
-        segment = {"id": step["id"], "role": role, "sha256": sha256(text.encode()), "sources": sources}
+        data = canonical(text) if isinstance(text, list) else text.encode()
+        segment = {"id": step["id"], "role": role, "sha256": sha256(data), "sources": sources}
+        if isinstance(text, list):
+            segment["multimodal"] = True
         if audit:
             segment["audit"] = audit[0]
         segments.append(segment)
