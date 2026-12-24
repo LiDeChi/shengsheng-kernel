@@ -1,4 +1,6 @@
-"""Model backends. The kernel only needs complete(messages) -> {"text", "prompt_tokens", "completion_tokens"}."""
+"""Model backends. complete(messages, tools=None) -> {"text", "prompt_tokens", "completion_tokens", "tool_calls"}.
+
+tool_calls is a list of {"id", "name", "args"}; tools are OpenAI-style function definitions."""
 
 import json
 import os
@@ -15,11 +17,12 @@ class EchoModel:
     def __init__(self):
         self.calls = 0
 
-    def complete(self, messages):
+    def complete(self, messages, tools=None):
         self.calls += 1
+        self.last = messages
         chars = sum(len(m["content"]) for m in messages)
         text = f"echo:{sha256(canonical(messages))[:12]}"
-        return {"text": text, "prompt_tokens": chars // 4, "completion_tokens": len(text) // 4}
+        return {"text": text, "prompt_tokens": chars // 4, "completion_tokens": len(text) // 4, "tool_calls": []}
 
 
 class OpenAICompatModel:
@@ -31,17 +34,26 @@ class OpenAICompatModel:
         self.name = model or os.environ["SHENGSHENG_MODEL"]
         self.timeout = timeout
 
-    def complete(self, messages):
+    def complete(self, messages, tools=None):
         req = urllib.request.Request(
             f"{self.base_url}/chat/completions",
-            data=json.dumps({"model": self.name, "messages": messages}).encode(),
+            data=json.dumps({"model": self.name, "messages": messages, **({"tools": tools} if tools else {})}).encode(),
             headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
         )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             body = json.load(resp)
         usage = body.get("usage") or {}
+        message = body["choices"][0]["message"]
+        calls = []
+        for call in message.get("tool_calls") or []:
+            try:
+                args = json.loads(call["function"]["arguments"] or "{}")
+            except ValueError:
+                continue
+            calls.append({"id": call.get("id", ""), "name": call["function"]["name"], "args": args})
         return {
-            "text": body["choices"][0]["message"]["content"] or "",
+            "tool_calls": calls,
+            "text": message.get("content") or "",
             "prompt_tokens": int(usage.get("prompt_tokens") or 0),
             "completion_tokens": int(usage.get("completion_tokens") or 0),
         }

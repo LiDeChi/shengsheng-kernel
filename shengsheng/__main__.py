@@ -27,6 +27,9 @@ def main(argv=None):
     param = sub.add_parser("set-param", help="commit a new rule version with one value changed")
     param.add_argument("name")
     param.add_argument("value", help="JSON value")
+    desk = sub.add_parser("desk", help="serve Freestyle's paired-desk protocol on loopback")
+    desk.add_argument("--link", required=True, help="where to write the link file Freestyle reads")
+    desk.add_argument("--port", type=int, default=0)
     args = parser.parse_args(argv)
 
     kernel = Kernel(args.body, EchoModel() if args.model == "echo" else OpenAICompatModel())
@@ -44,6 +47,18 @@ def main(argv=None):
             if call_id:
                 print(f"[{call_id}] " + kernel.body.path(f"outbox/{call_id}.txt").read_text(), flush=True)
             time.sleep(args.interval)
+    elif args.cmd == "desk":
+        from .desk import make_server, write_link
+        server = make_server(kernel, args.port)
+        write_link(args.link, server.server_address[1], server.token)
+        print(f"desk on 127.0.0.1:{server.server_address[1]}, link file {args.link}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if os.path.exists(args.link):
+                os.remove(args.link)
     elif args.cmd == "replay":
         if args.call_id:
             print(json.dumps(replay_call(kernel, args.call_id), ensure_ascii=False, indent=2))

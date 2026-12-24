@@ -1,0 +1,139 @@
+import http.client
+import json
+import os
+import stat
+import tempfile
+import threading
+import unittest
+
+from shengsheng.desk import make_server, write_link
+from shengsheng.kernel import Kernel
+from shengsheng.models import EchoModel
+from shengsheng.replay import replay_all
+
+TOOL = {"type": "function", "function": {"name": "pangye_create_component", "parameters": {"type": "object"}}}
+
+
+class ToolModel(EchoModel):
+    """Calls every tool it is offered, plus one it was not offered."""
+
+    def complete(self, messages, tools=None):
+        result = super().complete(messages, tools)
+        self.tools = tools
+        names = [t["function"]["name"] for t in tools or []] + ["not_offered"]
+        result["tool_calls"] = [{"id": f"c{i}", "name": n, "args": {"kind": "game"}} for i, n in enumerate(names)]
+        return result
+
+
+class DeskTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.model = ToolModel()
+        self.kernel = Kernel(os.path.join(self.tmp.name, "body"), self.model)
+        self.kernel.init()
+        self.server = make_server(self.kernel)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def post(self, body, token=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("POST", "/environment/desk", json.dumps({"projectId": "proj-default", **body}).encode(),
+                     {"Authorization": f"Bearer {token or self.server.token}", "Content-Type": "application/json"})
+        resp = conn.getresponse()
+        raw = resp.read().decode()
+        if resp.getheader("Content-Type", "").startswith("text/event-stream"):
+            return resp.status, [json.loads(line[5:]) for line in raw.splitlines() if line.startswith("data:")]
+        return resp.status, json.loads(raw)
+
+    def state(self):
+        return self.post({"op": "state"})[1]
+
+    def turn(self, state, user="做一个小游戏", **over):
+        sources = {name: [] for name in state["rules"]}
+        sources["history"] = [{"role": "user", "content": f"第{i}句"} for i in range(20)]
+        sources["interactions"] = [{"name": "interactions", "type": "open", "id": "article:a", "at": 1}]
+        body = {"op": "turn", "mindId": state["mindId"], "version": state["version"], "requestId": "r1",
+                "sessionId": "s1", "user": user, "free": False, "anchored": False, "sources": sources,
+                "desk": [], "surfaceTools": [TOOL], **over}
+        return self.post(body)
+
+    def test_wrong_token_is_refused(self):
+        self.assertEqual(self.post({"op": "state"}, token="0" * 64)[0], 403)
+
+    def test_state_matches_what_freestyle_validates(self):
+        s = self.state()
+        self.assertEqual((s["projectId"], s["version"], s["pending"], s["traces"]), ("proj-default", 1, None, []))
+        self.assertTrue(all(s["rules"][c]["capture"] == "on" for c in
+                            ("history", "memory", "workspace", "environment", "interactions", "component", "tools")))
+        self.assertNotIn(self.server.token, json.dumps(s))
+
+    def test_turn_wakes_once_and_is_replayable(self):
+        status, events = self.turn(self.state())
+        self.assertEqual(status, 200)
+        self.assertEqual([e["type"] for e in events], ["content_delta", "done"])
+        payload = events[-1]["payload"]
+        self.assertEqual((payload["ok"], payload["mode"]), (True, "becoming"))
+        self.assertEqual(self.model.calls, 1)
+        self.assertEqual(replay_all(self.kernel), {"calls": 1, "failed": [], "log_chain_ok": True})
+        self.assertEqual(payload["state"]["traces"][0]["requestId"], "r1")
+        sent = self.kernel.body.read_json("calls/000001.json", "test")
+        self.assertEqual(payload["manifest"]["contextHash"], sent["context_hash"])
+
+    def test_manifest_explains_what_was_delivered(self):
+        payload = self.turn(self.state())[1][-1]["payload"]
+        rows = {r["channel"]: r for r in payload["manifest"]["rows"]}
+        self.assertEqual((rows["history"]["candidates"], rows["history"]["delivered"]), (20, 12))
+        self.assertEqual(rows["history"]["excluded"], [1, 8, "窗口外"])
+        self.assertEqual(rows["interactions"]["delivered"], 1)
+        self.assertEqual(payload["manifest"]["historyMessages"], 12)
+        context = "\n".join(m["content"] for m in self.model.last)
+        self.assertIn("第19句", context)
+        self.assertNotIn("第7句", context)
+        self.assertEqual(self.model.last[-1], {"role": "user", "content": "做一个小游戏"})
+
+    def test_only_offered_tools_reach_the_surface(self):
+        payload = self.turn(self.state())[1][-1]["payload"]
+        self.assertEqual(self.model.tools, [TOOL])
+        self.assertEqual([c["name"] for c in payload["toolCalls"]], ["pangye_create_component"])
+        self.assertEqual(payload["toolCalls"][0]["status"], "done")
+
+    def test_capture_off_is_a_new_rule_version_and_undo_restores(self):
+        s = self.state()
+        status, s2 = self.post({"op": "control", "action": "capture", "channel": "interactions", "value": "off",
+                                "mindId": s["mindId"], "version": s["version"]})
+        self.assertEqual((status, s2["version"], s2["canUndo"]), (200, 2, True))
+        self.assertEqual(s2["rules"]["interactions"]["capture"], "off")
+        self.assertEqual(self.turn(s)[0:2], (409, {"error": "STALE_VERSION"}))
+        rows = {r["channel"]: r for r in self.turn(s2)[1][-1]["payload"]["manifest"]["rows"]}
+        self.assertEqual((rows["interactions"]["delivered"], rows["interactions"]["reason"]), (0, "停采"))
+        status, s3 = self.post({"op": "control", "action": "undo", "mindId": s2["mindId"], "version": 2})
+        self.assertEqual((status, s3["version"], s3["canUndo"]), (200, 1, False))
+        self.assertEqual(replay_all(self.kernel)["failed"], [])
+
+    def test_signal_does_not_wake_and_needs_sharing(self):
+        s = self.state()
+        ids = {"mindId": s["mindId"], "version": s["version"]}
+        reading = {"softwareId": "x", "revision": 1, "metrics": {"passed": 3}}
+        self.assertEqual(self.post({"op": "signal", "component": [reading], **ids}), (409, {"error": "SHARING_DISABLED"}))
+        self.assertTrue(self.post({"op": "control", "action": "share", "value": "on", **ids})[1]["share"])
+        self.assertEqual(self.post({"op": "signal", "component": [reading], **ids})[1]["lastShared"], [reading])
+        self.assertEqual(self.model.calls, 0)
+
+    def test_a_later_inbox_wake_does_not_see_the_desk_turn_as_current(self):
+        self.turn(self.state(), user="只属于这一轮")
+        self.kernel.say("收件箱里的话")
+        self.kernel.tick()
+        self.assertNotEqual(self.model.last[-1]["content"], "只属于这一轮")
+        self.assertEqual(replay_all(self.kernel)["failed"], [])
+
+    def test_link_file_is_private(self):
+        path = os.path.join(self.tmp.name, "link.json")
+        write_link(path, self.port, self.server.token)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        with open(path) as f:
+            link = json.load(f)
+        self.assertEqual(link, {"port": self.port, "environment": "freestyle", "token": self.server.token})

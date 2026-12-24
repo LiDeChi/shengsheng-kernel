@@ -14,7 +14,9 @@ WAKE_STATE = "wake/state.json"
 DIRTY = "wake/dirty.json"
 GUARD = "meta/guard.json"
 # A file watcher on a directory the kernel itself writes would wake the kernel on its own output.
-KERNEL_DIRS = {"log", "ledger", "calls", "blobs", "wake", "outbox", "rules", "meta"}
+KERNEL_DIRS = {"log", "ledger", "calls", "blobs", "wake", "outbox", "rules", "meta", "desk"}
+OBSERVATION = "desk/current.json"
+CHANNELS = ("history", "memory", "workspace", "environment", "interactions", "component", "tools")
 
 DEFAULT_GUARD = {
     "budget": {"window_s": 86400, "max_model_calls": 200, "max_tokens": 2000000},
@@ -26,8 +28,17 @@ DEFAULT_ASSEMBLY = {"steps": [
     {"id": "dirty", "source": "file", "path": DIRTY, "label": "未处理的变动"},
     {"id": "history", "source": "log_tail", "n": "$recent_events_n", "label": "最近的经历"},
     {"id": "trigger", "source": "trigger", "label": "本次唤醒原因"},
+    {"id": "observations", "source": "channels", "path": OBSERVATION, "rules": "$channels",
+     "label": "环境里观察到的", "omit_empty": True},
+    {"id": "user", "source": "json_field", "path": OBSERVATION, "field": "user", "omit_empty": True},
 ]}
-DEFAULT_PARAMS = {"recent_events_n": 20}
+_CHANNEL = {"capture": "on", "window": 8, "minimum": 0, "weight": 50, "budget": 2000,
+            "delivery": "full", "order": "newest", "placement": "first"}
+DEFAULT_PARAMS = {
+    "recent_events_n": 20,
+    "channels": {**{name: dict(_CHANNEL) for name in CHANNELS},
+                 "history": {**_CHANNEL, "window": 12, "budget": 6000, "order": "oldest", "placement": "last"}},
+}
 DEFAULT_TRIGGERS = [{"id": "inbox", "kind": "inbox"}]
 DEFAULT_IDENTITY = "你是生生的心智。你的身体是这个目录里的文件，你的经历是事件日志。\n"
 
@@ -124,6 +135,7 @@ class Kernel:
         return version, view, messages, segments
 
     def wake(self, reasons):
+        """Returns the call id, or None if the fuse tripped or the model failed (the log says which)."""
         trigger = {"reasons": reasons}
         self.events.append("wake", trigger, KERNEL)
         tripped = self._fuse()
@@ -131,8 +143,11 @@ class Kernel:
             self.events.append("fuse_tripped", tripped, KERNEL)
             return None
         version, view, messages, segments = self._assemble(trigger)
+        tools = None
+        if any(r.get("kind") == "desk_turn" for r in reasons):
+            tools = json.loads(view.file(OBSERVATION)).get("surfaceTools") or None
         try:
-            result = self.model.complete(messages)
+            result = self.model.complete(messages, tools)
         except Exception as exc:
             self.events.append("model_error", {"error": f"{type(exc).__name__}: {exc}"}, KERNEL)
             return None
@@ -152,11 +167,14 @@ class Kernel:
             "files": view.files,
             "segments": segments,
             "context_hash": context_hash(messages),
+            "tools": tools,
+            "tool_calls": result.get("tool_calls") or [],
             "response": self.body.blob_put(result["text"].encode(), KERNEL),
             "prompt_tokens": result["prompt_tokens"],
             "completion_tokens": result["completion_tokens"],
         }, KERNEL)
-        self.events.append("model_response", {"call_id": call_id, "text": result["text"]}, MIND)
+        self.events.append("model_response", {"call_id": call_id, "text": result["text"],
+                                              "tool_calls": [c["name"] for c in result.get("tool_calls") or []]}, MIND)
         self.body.write(f"outbox/{call_id}.txt", result["text"].encode(), MIND)
         if self.body.exists(DIRTY):
             self.body.write_json(DIRTY, [], KERNEL)
