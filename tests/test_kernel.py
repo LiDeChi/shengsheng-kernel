@@ -90,6 +90,30 @@ class KernelTest(unittest.TestCase):
         self.assertTrue(result["derived_ok"])
         self.assertIn("hello", result["messages"][0]["content"])
 
+    def test_retry_history_excludes_failed_wakes(self):
+        steps = [{"id": "messages", "source": "log_tail", "types": ["user_message"], "n": 10}]
+        self.kernel.rules.commit({"steps": steps}, {}, DESIGNER)
+        guard = self.kernel.body.read_json("meta/guard.json", "test")
+        guard["budget"]["max_model_calls"] = 1
+        self.kernel.body.write_json("meta/guard.json", guard, DESIGNER)
+        self.talk("first")
+        self.assertIsNone(self.talk("once"))
+        self.clock.now += 86401
+        result = replay_call(self.kernel, self.kernel.tick())
+        self.assertEqual(result["messages"][0]["content"].count("once"), 1)
+        self.clock.now += 86401
+        original = self.model.complete
+        def offline(messages):
+            raise ConnectionError()
+        self.model.complete = offline
+        self.kernel.say("x" * 4000)
+        self.assertIsNone(self.talk("deferred" * 60))
+        self.model.complete = original
+        self.clock.now += 86401
+        result = replay_call(self.kernel, self.kernel.tick())
+        self.assertTrue(result["derived_ok"])
+        self.assertNotIn("deferred", str(result["messages"]))
+
     def test_asleep_makes_no_model_calls(self):
         for _ in range(50):
             self.assertIsNone(self.kernel.tick())
