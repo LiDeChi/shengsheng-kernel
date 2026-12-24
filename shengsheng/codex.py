@@ -40,7 +40,8 @@ def codex_prompt(messages, tools):
 
 
 class CodexModel:
-    name = "codex-chatgpt"
+    def __init__(self, model=None):
+        self.name = model or os.environ.get("SHENGSHENG_CODEX_MODEL") or "gpt-6.3-astra"
 
     def _run(self, args, cwd, prompt=None):
         # Only the official client manages login. Never inherit API provider overrides.
@@ -65,7 +66,7 @@ class CodexModel:
             schema = Path(cwd) / "response.json"
             schema.write_text(json.dumps(response_schema(names)), encoding="utf-8")
             result = self._run([
-                "exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
+                "exec", "--model", self.name, "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
                 "--sandbox", "read-only", "--no-subagents", "--web-search", "disabled",
                 "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "apps",
                 "--disable", "plugins", "-c", 'forced_login_method="chatgpt"',

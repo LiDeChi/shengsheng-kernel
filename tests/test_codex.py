@@ -27,6 +27,7 @@ class SubscriptionTest(unittest.TestCase):
         self.assertIsNone(run.call_args.kwargs["input"])
 
     @patch("shengsheng.codex.subprocess.run")
+    @patch.dict("os.environ", {"SHENGSHENG_CODEX_MODEL": ""})
     def test_cli_turn_and_offline_replay(self, run):
         run.side_effect = [
             subprocess.CompletedProcess([], 0, "", "Logged in using ChatGPT"),
@@ -39,11 +40,19 @@ class SubscriptionTest(unittest.TestCase):
             call = kernel.tick()
             record = kernel.body.read_json(f"calls/{call}.json", "test")
             self.assertEqual((record["prompt_tokens"], record["completion_tokens"]), (41, 9))
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[argv.index("--model") + 1], "gpt-6.3-astra")
+            self.assertEqual(record["model"], "gpt-6.3-astra")
             prompt = run.call_args.kwargs["input"]
             self.assertIn("整理任务", prompt)
             self.assertEqual(kernel.body.blob_get(record["driver_input"], "test").decode(), prompt)
             self.assertEqual(replay_all(kernel)["failed"], [])
             self.assertEqual(run.call_count, 2)
+
+    @patch.dict("os.environ", {"SHENGSHENG_CODEX_MODEL": "subscription-model"})
+    def test_explicit_experiment_model_takes_precedence(self):
+        self.assertEqual(CodexModel().name, "subscription-model")
+        self.assertEqual(CodexModel("trial-model").name, "trial-model")
 
     def test_surface_tools(self):
         output = reply([{"name": "create", "arguments": '{"kind":"checklist"}'}])
