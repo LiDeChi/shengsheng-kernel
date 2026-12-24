@@ -16,6 +16,8 @@ def main(argv=None):
     parser.add_argument("--model", choices=["echo", "openai", "codex"],
                         default="openai" if os.environ.get("SHENGSHENG_API_KEY") else "echo")
     sub = parser.add_subparsers(dest="cmd", required=True)
+    parser.add_argument("--evolve", action="store_true")
+    sub.add_parser("pulse").add_argument("--agent", action="store_true")
     sub.add_parser("init", help="create a new body")
     say = sub.add_parser("say", help="drop a user message in the inbox")
     say.add_argument("text")
@@ -32,6 +34,13 @@ def main(argv=None):
     desk.add_argument("--link", required=True, help="where to write the link file Freestyle reads")
     desk.add_argument("--port", type=int, default=0)
     args = parser.parse_args(argv)
+    if args.cmd == "pulse":
+        from .pulse import ROOT, format_agent_pulse, pulse_payload
+        payload = pulse_payload(ROOT)
+        latest = payload["latest"]
+        payload["culprits"] = {k: v["culprits"] for k, v in latest.get("metrics", {}).items() if v["culprits"]}
+        print(format_agent_pulse(latest) if args.agent else json.dumps(payload, ensure_ascii=False))
+        return 0
 
     if args.model == "codex":
         from .codex import CodexModel, LoginRequired
@@ -45,7 +54,7 @@ def main(argv=None):
                 parser.error(str(error))
     else:
         model = EchoModel() if args.model == "echo" else OpenAICompatModel()
-    kernel = Kernel(args.body, model)
+    kernel = Kernel(args.body, model, evolve=args.evolve)
     if args.cmd == "init":
         kernel.init()
         print(f"initialised {kernel.body.root}")
@@ -95,8 +104,7 @@ def main(argv=None):
             t["tokens"] += row.get("prompt_tokens", 0) + row.get("completion_tokens", 0)
         print(json.dumps(totals, indent=2, sort_keys=True))
     elif args.cmd == "set-param":
-        probation = kernel.body.read_json("meta/guard.json", "kernel")["watchdog"]["probation_wakes"]
-        print(kernel.rules.set_param(args.name, json.loads(args.value), "mind", probation))
+        print(kernel.rules.set_param(args.name, json.loads(args.value), "mind"))
     return 0
 
 

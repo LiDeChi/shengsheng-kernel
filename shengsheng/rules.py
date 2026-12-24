@@ -5,7 +5,6 @@ import json
 from .body import KERNEL, BodyError
 
 HEAD = "rules/HEAD"
-STATE = "rules/state.json"
 SOURCES = {
     "file": {"path"},
     "log_tail": {"n"},
@@ -104,9 +103,6 @@ class Rules:
         return (json.loads(self.body.read(f"{base}/assembly.json", actor)),
                 json.loads(self.body.read(f"{base}/params.json", actor)))
 
-    def state(self, actor):
-        return self.body.read_json(STATE, actor, default={"prev": None, "probation": 0})
-
     def commit(self, assembly, params, actor, probation=0):
         """Validate and store a new immutable version, then point HEAD at it."""
         validate(assembly, params)
@@ -115,7 +111,6 @@ class Rules:
         self.body.write_json(f"rules/versions/{version}/assembly.json", assembly, KERNEL)
         self.body.write_json(f"rules/versions/{version}/params.json", params, KERNEL)
         self.body.write(HEAD, version.encode(), KERNEL)
-        self.body.write_json(STATE, {"prev": prev, "probation": probation if prev else 0}, KERNEL)
         self.events.append("rule_change", {"version": version, "prev": prev}, actor)
         return version
 
@@ -129,24 +124,5 @@ class Rules:
             raise BodyError(f"no rule version {version}")
         current = self.head(actor)
         self.body.write(HEAD, version.encode(), KERNEL)
-        self.body.write_json(STATE, {"prev": None, "probation": 0}, KERNEL)
         self.events.append("rule_rollback", {"from": current, "to": version, "reason": reason}, actor)
         return version
-
-    def rollback(self, actor, reason):
-        state = self.state(actor)
-        if not state["prev"]:
-            raise BodyError("no previous rule version to roll back to")
-        bad = self.head(actor)
-        self.body.write(HEAD, state["prev"].encode(), KERNEL)
-        self.body.write_json(STATE, {"prev": None, "probation": 0}, KERNEL)
-        self.events.append("rule_rollback", {"from": bad, "to": state["prev"], "reason": reason}, actor)
-        return state["prev"]
-
-    def survived(self, actor):
-        state = self.state(actor)
-        if state["probation"] > 0:
-            state["probation"] -= 1
-            if state["probation"] == 0:
-                state["prev"] = None
-            self.body.write_json(STATE, state, KERNEL)
