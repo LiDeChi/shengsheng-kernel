@@ -74,6 +74,8 @@ def _log_tail(step, view):
         events = [e for e in events if e["type"] in types]
     events = events[-step["n"]:] if step["n"] else []
     text = "\n".join(f"[{e['seq']} {e['type']}] {json.dumps(e['data'], ensure_ascii=False, sort_keys=True)}" for e in events)
+    if "history_chars" in view.trigger:
+        text = text[-view.trigger["history_chars"]:]
     span = f"{events[0]['seq']}-{events[-1]['seq']}" if events else "empty"
     return text, [{"address": f"log:events#{span}", "sha256": sha256(text.encode())}]
 
