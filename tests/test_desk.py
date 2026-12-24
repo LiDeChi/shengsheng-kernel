@@ -119,6 +119,21 @@ class DeskTest(unittest.TestCase):
         self.assertEqual((status, s3["version"], s3["canUndo"]), (200, 1, False))
         self.assertEqual(replay_all(self.kernel)["failed"], [])
 
+    def test_legacy_undo_skips_stale_adopted_label(self):
+        control = {"op": "control", "mindId": self.state()["mindId"]}
+        self.post({**control, "action": "capture", "channel": "history", "value": "off", "version": 1})
+        self.kernel.rules.set_param("recent_events_n", 5, "user")
+        self.kernel.rules.checkout("0001", "user", "desk undo")
+        self.kernel.events.append("desk_control", {"action": "undo"}, "user")
+        self.post({**control, "action": "capture", "channel": "interactions", "value": "off", "version": 1})
+        legacy = self.kernel.body.read_json("desk/state.json", "test")
+        legacy["undo"] = ["0001"]
+        self.kernel.body.write_json("desk/state.json", legacy, "test")
+        status, state = self.post({**control, "action": "undo", "version": 4})
+        self.assertEqual(status, 200)
+        self.assertEqual(state["rules"]["interactions"]["capture"], "on")
+        self.assertFalse(state["canUndo"])
+
     def test_signal_does_not_wake_and_needs_sharing(self):
         s = self.state()
         ids = {"mindId": s["mindId"], "version": s["version"]}

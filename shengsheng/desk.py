@@ -77,18 +77,35 @@ class Desk:
     def _desk_state(self):
         desk = self.body.read_json(STATE, DESK, default={"paused": False, "share": False, "undo": [], "log": [], "signals": []})
         if any(isinstance(entry, str) for entry in desk["undo"]):
-            active = [change for change in desk["log"] if change["status"] == "已采用"]
-            migrated = []
-            for index, entry in enumerate(desk["undo"]):
-                if isinstance(entry, dict):
-                    migrated.append(entry)
-                elif index < len(active):
-                    change = active[index]
-                    migrated.append({"previous": entry, "adopted": f"{change['version']:04d}",
-                                     "channel": change["channel"], "before": change["before"], "after": change["after"]})
-            desk["undo"] = migrated
-            self.body.write_json(STATE, desk, DESK)
+            self._migrate_undo(desk)
         return desk
+
+    def _migrate_undo(self, desk):
+        # A legacy undo could leave a stale adopted label after a parameter edit.
+        changes = {row["version"]: row for row in desk["log"]}
+        pending = []
+        for event in self.kernel.events.read(DESK):
+            data = event["data"]
+            if event["type"] == "rule_change":
+                row = changes.get(int(data["version"]))
+                if row:
+                    pending.append({"previous": data["prev"], "adopted": data["version"],
+                                    "channel": row["channel"], "before": row["before"], "after": row["after"]})
+            elif event["type"] == "desk_control" and data["action"] == "undo":
+                if not pending:
+                    return
+                pending.pop()
+        if len(pending) != len(desk["undo"]):
+            return
+        for saved, change in zip(desk["undo"], pending):
+            expected = change["previous"] if isinstance(saved, str) else change
+            if saved != expected:
+                return
+        active = {int(change["adopted"]) for change in pending}
+        for version, row in changes.items():
+            row["status"] = "已采用" if version in active else "已撤销"
+        desk["undo"] = pending
+        self.body.write_json(STATE, desk, DESK)
 
     def _channels(self):
         version = self.kernel.rules.head(DESK)
