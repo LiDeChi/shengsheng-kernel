@@ -55,6 +55,41 @@ class KernelTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             OpenAICompatModel("test", "http://example.org", "test")
 
+    def test_large_message_drains_and_failed_attempts_back_off(self):
+        self.kernel.say("a" * 9000)
+        self.kernel.say("end")
+        original = self.model.complete
+        def offline(messages):
+            raise ConnectionError()
+        self.model.complete = offline
+        self.assertIsNone(self.kernel.tick())
+        self.model.complete = original
+        self.assertIsNone(self.kernel.tick())
+        self.clock.now += 31
+        texts = []
+        for _ in range(4):
+            call = self.kernel.tick()
+            if call:
+                record = self.kernel.body.read_json(f"calls/{call}.json", "test")
+                texts.extend(reason["text"] for reason in record["trigger"]["reasons"])
+        self.assertEqual("".join(texts), "a" * 9000 + "end")
+        self.assertEqual(replay_all(self.kernel)["failed"], [])
+
+    def test_undispatched_text_stays_out_of_history(self):
+        self.kernel.say("a" * 8192 + "later")
+        first = replay_call(self.kernel, self.kernel.tick())
+        self.assertNotIn("later", str(first["messages"]))
+        second = replay_call(self.kernel, self.kernel.tick())
+        self.assertIn("later", str(second["messages"]))
+
+    def test_inbox_filtered_history(self):
+        steps = [{"id": "messages", "source": "log_tail", "types": ["user_message"], "n": 3}]
+        self.kernel.rules.commit({"steps": steps}, {}, DESIGNER)
+        call = self.talk("hello")
+        result = replay_call(self.kernel, call)
+        self.assertTrue(result["derived_ok"])
+        self.assertIn("hello", result["messages"][0]["content"])
+
     def test_asleep_makes_no_model_calls(self):
         for _ in range(50):
             self.assertIsNone(self.kernel.tick())

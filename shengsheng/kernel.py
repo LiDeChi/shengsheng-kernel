@@ -45,6 +45,23 @@ DEFAULT_TRIGGERS = [{"id": "inbox", "kind": "inbox"}]
 DEFAULT_IDENTITY = "你是生生的心智。你的身体是这个目录里的文件，你的经历是事件日志。\n"
 
 
+def split_pending(reasons, limit):
+    """Keep the unacknowledged suffix, including any remainder of a large message."""
+    batch = []
+    for index, reason in enumerate(reasons):
+        text = reason.get("text", "")
+        if batch and (len(batch) >= 32 or len(text) > limit):
+            return batch, reasons[index:]
+        if len(text) > limit:
+            offset = reason.get("offset", 0)
+            first = {**reason, "text": text[:limit], "offset": offset, "continues": True}
+            rest = {**reason, "text": text[limit:], "offset": offset + limit}
+            return [first], [rest, *reasons[index + 1:]]
+        batch.append(reason)
+        limit -= len(text)
+    return batch, []
+
+
 class Kernel:
     def __init__(self, root, model, clock=None):
         self.body = Body(root, clock) if clock else Body(root)
@@ -122,12 +139,26 @@ class Kernel:
         changed = json.dumps(state, sort_keys=True) != before
         if changed:
             self.body.write_json(WAKE_STATE, state, KERNEL)
-        if not reasons or (not changed and self._fuse()):
+        if not reasons or now < state.get("retry_at", 0) or (not changed and self._fuse()):
             return None
-        call_id = self.wake(reasons)
+        batch, remaining = split_pending(reasons, state.get("batch_limit", 8192))
+        call_id = self.wake(batch)
         if call_id:
-            del state["pending"]
-            self.body.write_json(WAKE_STATE, state, KERNEL)
+            for key in ("pending", "retry_at", "failures"):
+                state.pop(key, None)
+            if remaining:
+                state["pending"] = remaining
+            else:
+                state.pop("batch_limit", None)
+        elif self.events.read(KERNEL)[-1]["type"] == "model_error":
+            failures = state.get("failures", 0) + 1
+            state["failures"] = failures
+            if self.auth_failed:
+                state["retry_at"] = self.body.clock() + 900
+            else:
+                state["retry_at"] = self.body.clock() + min(3600, 30 * 2 ** min(failures - 1, 7))
+                state["batch_limit"] = max(512, state.get("batch_limit", 8192) // 2)
+        self.body.write_json(WAKE_STATE, state, KERNEL)
         return call_id
 
     def _fuse(self):
@@ -153,7 +184,10 @@ class Kernel:
         return version, view, messages, segments
 
     def wake(self, reasons):
-        trigger = {"reasons": reasons}
+        trigger = {"reasons": reasons, "history_from_wakes": True}
+        if any(r.get("kind") == "inbox" for r in reasons):
+            trigger["history_chars"] = 4096
+        trigger["project_inbox"] = True
         self.events.append("wake", trigger, KERNEL)
         tripped = self._fuse()
         if tripped:
@@ -166,6 +200,7 @@ class Kernel:
         try:
             result = self.model.complete(messages, tools) if tools else self.model.complete(messages)
         except Exception as exc:
+            self.auth_failed = getattr(exc, "code", None) in (401, 403)
             self.body.meter(MIND, "model", self.model.name, 0, prompt_tokens=0, completion_tokens=0, failed=True)
             self.events.append("model_error", {"error": type(exc).__name__}, KERNEL)
             return None

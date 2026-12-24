@@ -71,11 +71,25 @@ def _file(step, view):
 
 def _log_tail(step, view):
     events = view.events()
+    # Inbox events describe arrivals. Only the wake contains the dispatched prefix.
+    if view.trigger.get("history_from_wakes"):
+        events = [e for e in events if e["type"] != "user_message"]
     types = step.get("types")
+    if types and "user_message" in types and view.trigger.get("project_inbox"):
+        projected = []
+        for event in events:
+            if event["type"] == "wake":
+                for reason in event["data"]["reasons"]:
+                    if reason.get("kind") == "inbox" and "text" in reason:
+                        projected.append({**event, "type": "user_message", "data": reason})
+            projected.append(event)
+        events = projected
     if types:
         events = [e for e in events if e["type"] in types]
     events = events[-step["n"]:] if step["n"] else []
     text = "\n".join(f"[{e['seq']} {e['type']}] {json.dumps(e['data'], ensure_ascii=False, sort_keys=True)}" for e in events)
+    if "history_chars" in view.trigger:
+        text = text[-view.trigger["history_chars"]:]
     span = f"{events[0]['seq']}-{events[-1]['seq']}" if events else "empty"
     return text, [{"address": f"log:events#{span}", "sha256": sha256(text.encode())}]
 
