@@ -1,6 +1,7 @@
 """Fresh QuickJS runtime per invocation. Only the parent performs metered reads."""
 import json
 import multiprocessing
+import resource
 import time
 
 import quickjs
@@ -60,8 +61,14 @@ def _execute(code, inputs, readers):
         worker.join()
 
 
+def _children_cpu_ms():
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return (usage.ru_utime + usage.ru_stime) * 1000
+
+
 def _run(code, inputs, readers, body):
     start = time.monotonic()
+    cpu_start = _children_cpu_ms()
     failed = True
     try:
         result = _execute(code, inputs, readers)
@@ -91,6 +98,7 @@ def _run(code, inputs, readers, body):
     finally:
         if body is not None:
             body.meter("sandbox", "sandbox", next(iter(inputs)), len(code.encode()),
+                       cpu_ms=_children_cpu_ms() - cpu_start,
                        failed=failed, wall_ms=(time.monotonic() - start) * 1000)
 
 
