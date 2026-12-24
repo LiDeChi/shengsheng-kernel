@@ -69,6 +69,9 @@ def _file(step, view):
 
 def _log_tail(step, view):
     events = view.events()
+    # Inbox events describe arrivals. Only the wake contains the dispatched prefix.
+    if view.trigger.get("history_from_wakes"):
+        events = [e for e in events if e["type"] != "user_message"]
     types = step.get("types")
     if types:
         events = [e for e in events if e["type"] in types]

@@ -57,7 +57,6 @@ class Kernel:
         self.events = EventLog(self.body)
         self.rules = Rules(self.body, self.events)
         self.model = model
-        self.auth_blocked = False
 
     def init(self):
         if self.body.exists(GUARD):
@@ -129,20 +128,25 @@ class Kernel:
         changed = json.dumps(state, sort_keys=True) != before
         if changed:
             self.body.write_json(WAKE_STATE, state, KERNEL)
-        if not reasons or self.auth_blocked or now < state.get("retry_at", 0) or (not changed and self._fuse()):
+        if not reasons or now < state.get("retry_at", 0) or (not changed and self._fuse()):
             return None
         batch, remaining = split_pending(reasons, state.get("batch_limit", 8192))
         call_id = self.wake(batch)
         if call_id:
-            for key in ("pending", "retry_at", "failures", "batch_limit"):
+            for key in ("pending", "retry_at", "failures"):
                 state.pop(key, None)
             if remaining:
                 state["pending"] = remaining
+            else:
+                state.pop("batch_limit", None)
         elif self.events.read(KERNEL)[-1]["type"] == "model_error":
             failures = state.get("failures", 0) + 1
             state["failures"] = failures
-            state["retry_at"] = self.body.clock() + min(3600, 30 * 2 ** min(failures - 1, 7))
-            state["batch_limit"] = max(512, state.get("batch_limit", 8192) // 2)
+            if self.auth_failed:
+                state["retry_at"] = self.body.clock() + 900
+            else:
+                state["retry_at"] = self.body.clock() + min(3600, 30 * 2 ** min(failures - 1, 7))
+                state["batch_limit"] = max(512, state.get("batch_limit", 8192) // 2)
         self.body.write_json(WAKE_STATE, state, KERNEL)
         return call_id
 
@@ -169,7 +173,7 @@ class Kernel:
         return version, view, messages, segments
 
     def wake(self, reasons):
-        trigger = {"reasons": reasons}
+        trigger = {"reasons": reasons, "history_from_wakes": True}
         if any(r.get("kind") == "inbox" for r in reasons):
             trigger["history_chars"] = 4096
         self.events.append("wake", trigger, KERNEL)
@@ -181,7 +185,7 @@ class Kernel:
         try:
             result = self.model.complete(messages)
         except Exception as exc:
-            self.auth_blocked = getattr(exc, "code", None) in (401, 403)
+            self.auth_failed = getattr(exc, "code", None) in (401, 403)
             self.body.meter(MIND, "model", self.model.name, 0, prompt_tokens=0, completion_tokens=0, failed=True)
             self.events.append("model_error", {"error": type(exc).__name__}, KERNEL)
             return None
