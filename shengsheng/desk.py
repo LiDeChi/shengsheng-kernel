@@ -15,7 +15,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .body import DESIGNER, canonical, sha256
-from .kernel import CHANNELS, DEFAULT_ASSEMBLY, DEFAULT_PARAMS, OBSERVATION
+from .kernel import CHANNELS, DEFAULT_ASSEMBLY, DEFAULT_PARAMS, OBSERVATION, TRIGGERS
+from .pulse import ROOT, pulse_payload
 from .rules import RuleError
 
 DESK = "desk"
@@ -52,7 +53,8 @@ class Desk:
     def __init__(self, kernel):
         self.kernel = kernel
         self.body = kernel.body
-        self.lock = threading.Lock()
+        self.lock = kernel.lock
+        kernel.paired = True
         self.receipts = {}
         self.recent = {}
         for path in self.body.glob("calls/*.json"):
@@ -193,6 +195,15 @@ class Desk:
                 if change["version"] == int(entry["adopted"]):
                     change["status"] = "已撤销"
                     break
+        elif action in ("veto", "preempt", "dismiss"):
+            if action != "dismiss":
+                self.kernel.preempt()
+            if action == "veto":
+                triggers = self.body.read_json(TRIGGERS, DESK)
+                for t in triggers:
+                    if t.get("origin") == "self":
+                        t["enabled"] = False
+                self.kernel.set_triggers(triggers, DESK)
         elif action in ("pause", "resume"):
             desk["paused"] = action == "pause"
         elif action == "share":
@@ -206,11 +217,19 @@ class Desk:
         else:
             raise DeskError(400, "INVALID_REQUEST")
         self.body.write_json(STATE, desk, DESK)
+        if action in ("undo", "dismiss", "veto"):
+            self.kernel.pain("veto" if action == "veto" else "human_friction", body.get("targetId", version), action, "human")
         self.kernel.events.append("desk_control", {k: body[k] for k in ("action", "channel", "value") if k in body}, "user")
 
     def signal(self, body):
         """Component readings arrive without waking the mind."""
         self._check(body)
+        if "layout_feedback" in body:
+            feedback = body["layout_feedback"]
+            if feedback["action"] not in ("undo", "skip", "keep") or not isinstance(feedback["targetId"], str):
+                raise DeskError(400, "INVALID_REQUEST")
+            self.kernel.pain("human_friction", feedback["targetId"], "layout_feedback:" + feedback["action"], "human")
+            return self.kernel.on_signal({"layout_feedback": feedback})
         desk = self._desk_state()
         if (not desk["share"] or body["projectId"] != "proj-default"
                 or self._channels()[1]["channels"]["component"]["capture"] != "on"):
@@ -218,12 +237,18 @@ class Desk:
         readings = body.get("component")
         if not isinstance(readings, list) or not all(valid_reading(item) for item in readings):
             raise DeskError(400, "INVALID_REQUEST")
-        self.kernel.events.append("desk_signal", {"project": body["projectId"], "component": readings}, DESK)
+        signal = {"project": body["projectId"], "component": readings}
+        self.kernel.on_signal(signal)
+        self.kernel.events.append("desk_signal", signal, DESK)
         desk["signals"] = (desk["signals"] + readings)[-16:]
         self.body.write_json(STATE, desk, DESK)
 
     def turn(self, body):
         """One user turn = one wake. Returns the done payload."""
+        with self.lock:
+            return self._turn(body)
+
+    def _turn(self, body):
         self._check(body)
         user = body.get("user")
         if isinstance(user, list):
@@ -254,12 +279,20 @@ class Desk:
             if previous_digest != digest or version != body["version"]:
                 raise DeskError(409, "REQUEST_CONFLICT")
             return self._payload(self.body.read_json(f"calls/{call_id}.json", DESK), project)
+        if self.kernel.active:
+            current = self.kernel.active[0]
+            if (current.get("project"), current.get("request")) == (project, request):
+                raise DeskError(409, "BUSY" if current["digest"] == digest else "REQUEST_CONFLICT")
+            self.kernel.preempt()
         self.body.write_json(OBSERVATION, observation, DESK)
         try:
-            call_id = self.kernel.wake([{"trigger": "desk", "kind": "desk_turn", "project": project,
+            call_id = self.kernel._wake([{"trigger": "desk", "kind": "desk_turn", "project": project,
                                          "request": request, "digest": digest}])
         finally:
-            self.body.write_json(OBSERVATION, {}, DESK)
+            if not self.kernel.active:
+                self.body.write_json(OBSERVATION, {}, DESK)
+        if call_id is False:
+            raise DeskError(499, "PREEMPTED")
         if call_id is None:
             last = self.kernel.events.read(DESK)[-1]["type"]
             raise DeskError(409 if last == "fuse_tripped" else 502,
@@ -293,6 +326,7 @@ def manifest(call):
         "version": int(call["rules_version"]),
         "callId": call["call_id"],
         "contextHash": call["context_hash"],
+        "script_sha256": call.get("script_sha256"),
         "optionalChars": sum(r["chars"] for r in rows),
         "historyMessages": history["delivered"] if history else 0,
         "rows": rows,
@@ -301,6 +335,15 @@ def manifest(call):
 
 
 class DeskServer(ThreadingHTTPServer):
+    request_queue_size = 32
+
+    def server_close(self):
+        if hasattr(self, "desk"):
+            self.stopped.set()
+            with self.desk.lock:
+                self.desk.kernel.preempt()
+        super().server_close()
+
     def __init__(self, *args):
         self.slots = threading.BoundedSemaphore(16)
         super().__init__(*args)
@@ -351,22 +394,23 @@ def make_server(kernel, port=0):
                     raise ValueError
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 op, project = body["op"], body["projectId"]
-                if not isinstance(project, str) or op not in ("state", "turn", "control", "signal"):
+                if not isinstance(project, str) or op not in ("state", "turn", "control", "signal", "pulse"):
                     raise ValueError
             except (ValueError, KeyError, TypeError):
                 return self._json(400, {"error": "INVALID_REQUEST"})
-            # One mind, one body: a turn in flight makes everything else wait briefly, then report BUSY.
-            if not desk.lock.acquire(timeout=0 if op == "turn" else 5):
-                return self._json(409, {"error": "BUSY"})
             try:
                 owner = body.get("owner")
-                if not isinstance(owner, str) or not owner:
+                if not isinstance(owner, str) or not owner or not re.fullmatch(r"[\w.-]{1,120}", project) or project == "all":
                     raise DeskError(400, "INVALID_REQUEST")
-                if not re.fullmatch(r"[\w.-]{1,120}", project) or project == "all":
-                    raise DeskError(400, "INVALID_REQUEST")
-                desk.bind_workspace(owner)
+                with desk.lock:
+                    desk.bind_workspace(owner)
+                    if op == "turn":
+                        payload = desk._turn(body)
+                    elif op != "pulse":
+                        if op != "state":
+                            getattr(desk, op)(body)
+                        payload = desk.state(project)
                 if op == "turn":
-                    payload = desk.turn(body)
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-store")
@@ -377,20 +421,23 @@ def make_server(kernel, port=0):
                         self.wfile.write(b"data: " + json.dumps(event, ensure_ascii=False).encode() + b"\n\n")
                         self.wfile.flush()
                     return
-                if op == "control":
-                    desk.control(body)
-                elif op == "signal":
-                    desk.signal(body)
-                self._json(200, desk.state(project))
+                self._json(200, pulse_payload(ROOT) if op == "pulse" else payload)
             except DeskError as exc:
                 self._json(exc.status, {"error": exc.code})
             except (RuleError, ValueError, KeyError, TypeError):
                 self._json(400, {"error": "INVALID_REQUEST"})
-            finally:
-                desk.lock.release()
 
     server = DeskServer(("127.0.0.1", port), Handler)
     server.desk, server.token = desk, token
+    server.stopped = threading.Event()
+
+    def schedule():
+        while not server.stopped.wait(1):
+            with desk.lock:
+                if not server.stopped.is_set() and not kernel.active and not desk._desk_state()["paused"]:
+                    kernel._tick()
+
+    threading.Thread(target=schedule, daemon=True).start()
     return server
 
 
