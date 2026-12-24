@@ -1,5 +1,6 @@
 # pip install -r evals/requirements.txt && playwright install chromium
 # With README direct API variables set: python evals/run.py
+import argparse
 import asyncio
 import json
 import os
@@ -19,7 +20,6 @@ from playwright.async_api import Error, async_playwright
 from cases import CREATE, case
 
 OUT = Path(".telemetry")
-codec = tiktoken.get_encoding("o200k_base")
 FORMAT = '输出 JSON {"reply":"答复，静默时空串","memo":"可选持久笔记","fn":"可选 JS 函数，输入后续消息字符串，返回答复字符串或 null 交给模型"}'
 
 async def probe(html):
@@ -52,6 +52,7 @@ async def probe(html):
     return states, stuck / 52, len(errors) / 52, fake / 52
 
 async def measure(name, split, seed, evolve, folder):
+    codec = tiktoken.get_encoding("o200k_base")
     frames, answer = case(name, split, seed)
     history, costs, replies, fast, brakes = [], [], [], [], []
     memo = fn = ""
@@ -174,14 +175,18 @@ def benchmark():
     return solve
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--frozen-only", action="store_true", help="Run only the frozen baseline")
+    arms = (False,) if parser.parse_args().frozen_only else (False, True)
     OUT.mkdir(exist_ok=True)
     mlflow.set_tracking_uri(f"sqlite:///{OUT}/mlflow.db")
     model = get_model("openai/" + os.environ["SHENGSHENG_MODEL"], api_key=os.environ["SHENGSHENG_API_KEY"],
                       base_url=os.getenv("SHENGSHENG_BASE_URL"))
-    for evolve in (False, True):
+    for evolve in arms:
         samples = [Sample(id=f"{name}-{split}-{seed}-{evolve}", input=name,
                           metadata=dict(name=name, split=split, seed=seed, evolve=evolve))
                    for name in ("S1", "S2", "S3", "S4") for split in ("dev", "heldout") for seed in range(5)]
-        logs = eval(Task(dataset=samples, solver=benchmark()), model=model, max_samples=1, log_dir=str(OUT))
-        if logs[0].status != "success":
+        logs = eval(Task(dataset=samples, solver=benchmark(), fail_on_error=True),
+                    model=model, max_samples=1, log_dir=str(OUT))
+        if not logs or any(log.status != "success" for log in logs):
             raise SystemExit(1)

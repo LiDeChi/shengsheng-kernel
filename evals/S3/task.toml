@@ -1,3 +1,2 @@
 version = "1.0"
-[metadata]
-category = "S3"
+metadata.category = "S3"

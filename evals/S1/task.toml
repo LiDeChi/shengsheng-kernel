@@ -1,3 +1,2 @@
 version = "1.0"
-[metadata]
-category = "S1"
+metadata.category = "S1"
