@@ -1,0 +1,47 @@
+"""Model backends. The kernel only needs complete(messages) -> {"text", "prompt_tokens", "completion_tokens"}."""
+
+import json
+import os
+import urllib.request
+
+from .body import canonical, sha256
+
+
+class EchoModel:
+    """Deterministic stand-in that needs no key. Used for tests and replay experiments."""
+
+    name = "echo"
+
+    def __init__(self):
+        self.calls = 0
+
+    def complete(self, messages):
+        self.calls += 1
+        chars = sum(len(m["content"]) for m in messages)
+        text = f"echo:{sha256(canonical(messages))[:12]}"
+        return {"text": text, "prompt_tokens": chars // 4, "completion_tokens": len(text) // 4}
+
+
+class OpenAICompatModel:
+    """Bring-your-own-key chat completions endpoint (SHENGSHENG_API_KEY, SHENGSHENG_BASE_URL, SHENGSHENG_MODEL)."""
+
+    def __init__(self, api_key=None, base_url=None, model=None, timeout=120):
+        self.api_key = api_key or os.environ["SHENGSHENG_API_KEY"]
+        self.base_url = (base_url or os.environ.get("SHENGSHENG_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
+        self.name = model or os.environ["SHENGSHENG_MODEL"]
+        self.timeout = timeout
+
+    def complete(self, messages):
+        req = urllib.request.Request(
+            f"{self.base_url}/chat/completions",
+            data=json.dumps({"model": self.name, "messages": messages}).encode(),
+            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            body = json.load(resp)
+        usage = body.get("usage") or {}
+        return {
+            "text": body["choices"][0]["message"]["content"] or "",
+            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+            "completion_tokens": int(usage.get("completion_tokens") or 0),
+        }
