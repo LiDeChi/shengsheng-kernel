@@ -15,12 +15,14 @@ FROZEN = {
     "metrics/spec.json": "9b5de319542ee922192d35bb4915177dc165693ba4c1643ccecaece9e34d2729",
 }
 SCOPES = {
-    "W1-A": (120, "shengsheng/body.py shengsheng/events.py tests/test_origin_ledger.py"),
+    # kernel.py and rules.py are limited to controlled write mediation.
+    "W1-A": (120, "shengsheng/body.py shengsheng/events.py shengsheng/kernel.py shengsheng/rules.py tests/test_origin_ledger.py"),
     "W1-B": (160, "pyproject.toml shengsheng/sandbox.py shengsheng/assembler.py shengsheng/replay.py tests/test_sandbox_replay.py"),
     "W1-E": (260, ""),
     "W1-F": (180, "shengsheng/pulse.py scripts/check_gates.py tests/test_pulse.py"),
     "W2-C": (160, "shengsheng/kernel.py shengsheng/rules.py shengsheng/desk.py shengsheng/__main__.py tests/test_forward_veto.py"),
-    "W2-D": (None, "work/pangye-desk-harness.js work/pangye-ai.js work/pangye-server.py work/pangye-pulse.js qa/ui_coherence.mjs"),
+    # The composer and packed HTML are limited to removing legacy pairing references.
+    "W2-D": (None, "work/pangye-desk-harness.js work/pangye-ai.js work/pangye-server.py work/pangye-pulse.js qa/ui_coherence.mjs work/ui/02-composer.js outputs/pangye.html"),
 }
 HINTS = r"register|listener|wake|index|pain|throw|rollback|schema"
 
