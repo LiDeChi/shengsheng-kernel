@@ -30,6 +30,8 @@ OBSERVATION = "desk/current.json"
 # sorted JSON bytes of Freestyle's description-free paperTools and paperFormat.
 # Any edited fragment falls back to the UTF-8 byte bound along with dynamic text.
 FRAGMENT_BUDGETS = {
+    # Freestyle paperTools with Stage, 3462 cl100k / 3443 o200k tokens.
+    "ac2508f559f8cc2cc5a8e06a2993afa1645c9dcee6c78618b2e8ad424b3d592f": 3510,
     # 82fd182
     "41bfd9e545615f1642b81616aa3ec321f970ae74915ed2c1c906446b2638f351": 3100,
     "e0d725828ea35e552db6c337313267475508bad80087c0aa553a2a420c3d6b2d": 750,
