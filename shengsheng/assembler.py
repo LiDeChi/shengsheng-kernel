@@ -6,6 +6,7 @@ The same code runs live (LiveView) and in replay (FrozenView), so a recorded cal
 import json
 
 from .body import canonical, sha256
+from .contracts import SANDBOX_MAX_WALL_MS
 from .rules import resolve
 from .sandbox import SandboxFault, run_assemble_script
 
@@ -20,11 +21,11 @@ class LiveView:
         self.body = body
         self.trigger = trigger
         self.accounting_version = 2
-        self.log_seq = events.seq
-        self.ledger_seq = body.ledger_seq
+        self.log_seq, self.ledger_seq = events.seq, body.ledger_seq
         self._events = events
         self.files = {}
         self.script_sha256 = None
+        self.assembly_fault = None
 
     def script(self):
         if self.body.exists(SCRIPT):
@@ -37,11 +38,8 @@ class LiveView:
         return self._read_file(rel)
 
     def _read_file(self, rel):
-        if not self.body.exists(rel):
-            self.files[rel] = None
-            return None
-        data = self.body.read(rel, ACTOR)
-        self.files[rel] = self.body.blob_put(data, ACTOR)
+        data = self.body.read(rel, ACTOR) if self.body.exists(rel) else None
+        self.files[rel] = None if data is None else self.body.blob_put(data, ACTOR)
         return data
 
     def events(self):
@@ -54,17 +52,16 @@ class LiveView:
 class FrozenView(LiveView):
     """Serves exactly what a recorded call saw: files by content hash, log and ledger up to the recorded positions."""
 
-    def __init__(self, body, events, manifest):
+    def __init__(self, body, events, manifest, authenticated=False):
         super().__init__(body, events, manifest["trigger"])
         self.accounting_version = manifest.get("accounting_version", 1)
-        self.log_seq = manifest["log_seq"]
-        self.ledger_seq = manifest["ledger_seq"]
+        self.log_seq, self.ledger_seq = manifest["log_seq"], manifest["ledger_seq"]
         self._recorded = manifest["files"]
-        self.script_sha256 = manifest.get("script_sha256")
+        self.script_sha256 = manifest.get("script_sha256", self._recorded.get(SCRIPT))
+        self.timeout_hash = manifest["context_hash"] if authenticated and manifest.get("assembly_timed_out", True) else None
 
     def script(self):
-        if self.script_sha256:
-            return self.body.blob_get(self.script_sha256, "replay")
+        return self.body.blob_get(self.script_sha256, "replay") if self.script_sha256 else None
 
     def _read_file(self, rel):
         digest = self._recorded[rel]
@@ -91,8 +88,7 @@ def _delivered_history(events):
         elif event["type"] == "model_response":
             delivered.add(current)
     delivered.add(current)
-    return [event for event in events
-            if event["type"] != "wake" or event["seq"] in delivered]
+    return [event for event in events if event["type"] != "wake" or event["seq"] in delivered]
 
 
 def _log_tail(step, view):
@@ -212,22 +208,38 @@ def _channels(step, view):
 SOURCES = {"json_field": _json_field, "channels": _channels, "file": _file, "log_tail": _log_tail, "ledger_summary": _ledger_summary, "trigger": _trigger}
 
 
+def _repair(code, fault):
+    return [{"role": "user", "content": f"Repair {SCRIPT}: {fault}\n{code}"}]
+
+
+def _script_messages(code, view):
+    replay = isinstance(view, FrozenView)
+    timeout = _repair(code, f"timeout: {SANDBOX_MAX_WALL_MS}ms") if replay else None
+    if replay and view.timeout_hash == context_hash(timeout):
+        view.assembly_fault = "timeout"
+        return timeout
+    # A replay that encounters a new wall timeout gets one fresh attempt.
+    for retries in (1, 0) if replay else (0,):
+        try:
+            return run_assemble_script(code, view.trigger, view)
+        except SandboxFault as fault:
+            if fault.kind != "timeout" or not retries:
+                view.assembly_fault = fault.kind
+                return _repair(code, fault)
+
+
 def assemble(assembly, params, view):
     """Returns (messages, segments). Segments say which rule step and which addresses produced each message."""
-    messages, segments = [], []
     view.desk = any(reason.get("kind") == "desk_turn" for reason in view.trigger.get("reasons", []))
     source = view.script()
     if source is not None:
         code = source.decode(errors="replace")
-        try:
-            messages = run_assemble_script(code, view.trigger, view)
-        except SandboxFault as fault:
-            messages = [{"role": "user", "content": f"Repair {SCRIPT}: {fault}\n{code}"}]
+        messages = _script_messages(code, view)
         sources = [{"address": f"file:{SCRIPT}", "sha256": sha256(source)}]
-        for index, message in enumerate(messages):
-            segments.append({"id": f"script-{index}", "role": message["role"],
-                             "sha256": sha256(message["content"].encode()), "sources": sources})
+        segments = [dict(id=f"script-{index}", role=message["role"], sources=sources,
+                         sha256=sha256(message["content"].encode())) for index, message in enumerate(messages)]
         return messages, segments
+    messages, segments = [], []
     for raw in assembly["steps"]:
         # Desk history is supplied by the active project under capture controls.
         if view.desk and (raw["source"] == "log_tail" or raw["id"] == "dirty"):

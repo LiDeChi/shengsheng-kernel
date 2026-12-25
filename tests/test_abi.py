@@ -1,5 +1,6 @@
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -76,6 +77,28 @@ class AbiTest(unittest.TestCase):
         self.turn("repair")
         self.assertIn("input exceeds token ceiling", self.kernel.model.last[0]["content"])
         self.assertEqual(replay_all(self.kernel)["failed"], [])
+
+    def test_live_deadline_replays_even_when_frozen_reads_are_faster(self):
+        read = self.kernel.body.read
+
+        def slow_read(rel, actor, origin=None):
+            if rel == "data/input":
+                time.sleep(0.08)
+            return read(rel, actor, origin)
+
+        self.kernel.body.read = slow_read
+        code = 'return [{role:"user",content:view_file("data/input")}]'
+        self.kernel.body.write("data/input", b"x" * 9000, "mind")
+        self.kernel.body.write("data/assemble.js", code.encode(), "mind")
+        call_id = self.turn("repair")["manifest"]["callId"]
+        manifest = self.kernel.body.read_json(f"calls/{call_id}.json", "test")
+        self.assertTrue(manifest["assembly_timed_out"])
+        replay = replay_call(self.kernel, call_id)
+        self.assertTrue(replay["derived_ok"])
+        self.assertEqual(replay["messages"][0]["content"], f"Repair data/assemble.js: timeout: 50ms\n{code}")
+        unverified = replay_call(self.kernel, call_id, receipts={})
+        self.assertFalse(unverified["derived_ok"])
+        self.assertIn("input exceeds token ceiling", unverified["messages"][0]["content"])
 
     def test_frozen(self):
         self.kernel.evolve = False

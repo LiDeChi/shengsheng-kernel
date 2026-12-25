@@ -21,8 +21,7 @@ class BodyError(Exception):
 
 
 def resolve_origin(actor, origin):
-    if origin is None:
-        return ACTOR_DEFAULT_ORIGIN.get(actor, "self")
+    origin = ACTOR_DEFAULT_ORIGIN.get(actor, "self") if origin is None else origin
     if origin not in ORIGINS or (actor in ("mind", "sandbox") and origin == "human"):
         raise BodyError(f"invalid origin for {actor}: {origin}")
     return origin
@@ -34,6 +33,12 @@ def sha256(data):
 
 def canonical(obj):
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def json_rows(data, upto):
+    # Both append-only journals use contiguous, one-based sequence numbers.
+    rows = [json.loads(line) for line in data.split(b"\n", -1 if upto is None else upto)[:upto] if line]
+    return rows if upto is None else [row for row in rows if row["seq"] <= upto]
 
 
 def count_lines(path):
@@ -92,10 +97,7 @@ class Body:
 
     def ledger_rows(self, upto=None):
         p = self.path(LEDGER)
-        if not p.exists():
-            return []
-        rows = [json.loads(line) for line in p.read_bytes().splitlines() if line]
-        return rows if upto is None else [r for r in rows if r["seq"] <= upto]
+        return json_rows(p.read_bytes(), upto) if p.exists() else []
 
     def exists(self, rel):
         return self.path(rel).is_file()
@@ -143,9 +145,7 @@ class Body:
 
     def read_json(self, rel, actor, default=None, origin=None):
         origin = resolve_origin(actor, origin)
-        if not self.exists(rel):
-            return default
-        return json.loads(self.read(rel, actor, origin))
+        return json.loads(self.read(rel, actor, origin)) if self.exists(rel) else default
 
     def write_json(self, rel, obj, actor, origin=None):
         self.write(rel, json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8"), actor, origin)

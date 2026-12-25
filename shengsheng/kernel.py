@@ -354,7 +354,7 @@ class Kernel:
         except Exception as exc:
             self.pain("assembly_fault", version, exc)
             raise
-        if view.script_sha256 and self.body.ledger_rows()[-1]["failed"]:
+        if view.assembly_fault:
             self.pain("sandbox_fault", "data/assemble.js", messages[0]["content"])
         return version, view, messages, segments
 
@@ -397,7 +397,7 @@ class Kernel:
         snapshot = ("trigger", "log_seq", "ledger_seq", "files", "script_sha256", "accounting_version")
         record = {key: getattr(view, key) for key in snapshot}
         record.update(call_id=call_id, ts=self.body.clock(), model=self.model.name, rules_version=version,
-                      segments=segments, context_hash=context_hash(messages), tools=tools,
+                      segments=segments, context_hash=context_hash(messages), tools=tools, assembly_timed_out=view.assembly_fault == "timeout",
                       tool_calls=result.get("tool_calls") or [], **usage)
         if "driver_input" in result:
             record["driver_input"] = self.body.blob_put(result["driver_input"].encode(), KERNEL)

@@ -2,7 +2,7 @@
 
 import json
 
-from .body import KERNEL, canonical, count_lines, resolve_origin, sha256
+from .body import KERNEL, canonical, count_lines, json_rows, resolve_origin, sha256
 
 LOG = "log/events.jsonl"
 GENESIS = "0" * 64
@@ -13,9 +13,7 @@ class EventLog:
         self.body = body
         p = body.path(LOG)
         self._seq = count_lines(p)
-        self._last = GENESIS
-        if self._seq:
-            self._last = json.loads(p.read_bytes().splitlines()[-1])["hash"]
+        self._last = json.loads(p.read_bytes().splitlines()[-1])["hash"] if self._seq else GENESIS
 
     @property
     def seq(self):
@@ -27,15 +25,11 @@ class EventLog:
                  "data": data, "prev": self._last, "origin": origin}
         event["hash"] = sha256(canonical(event))
         self.body.append(LOG, canonical(event) + b"\n", KERNEL)
-        self._seq += 1
-        self._last = event["hash"]
+        self._seq, self._last = event["seq"], event["hash"]
         return event
 
     def read(self, actor, upto=None):
-        if not self.body.exists(LOG):
-            return []
-        events = [json.loads(line) for line in self.body.read(LOG, actor).splitlines() if line]
-        return events if upto is None else [e for e in events if e["seq"] <= upto]
+        return json_rows(self.body.read(LOG, actor), upto) if self.body.exists(LOG) else []
 
     def verify(self, actor):
         prev = GENESIS
