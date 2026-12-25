@@ -38,10 +38,12 @@ def valid_reading(item):
         tokens = {"scene", "mood", "target", "weather"}
         numbers = {"light", "wind", "bpm", "value", "priority"}
         required = {"tMs", "scene", "type"}
-        allowed = required | tokens | numbers
+        allowed = required | tokens | numbers | {"sceneMs"}
         kinds = ("hesitation", "retry_loop", "audio_skip", "creator_tune", "complete", "replay", "cue", "interact")
         for event in events:
             if not isinstance(event, dict) or not required <= event.keys() <= allowed:
+                return False
+            if "sceneMs" in event and not (type(event["sceneMs"]) is int and 0 <= event["sceneMs"] <= 10**9):
                 return False
             if not (type(event["tMs"]) is int and 0 <= event["tMs"] <= window and event["type"] in kinds
                     and all(isinstance(event[k], str) and re.fullmatch(r"[\w.-]{1,64}", event[k], re.ASCII)

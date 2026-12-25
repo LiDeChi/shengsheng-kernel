@@ -217,7 +217,7 @@ class DeskTest(unittest.TestCase):
         self.kernel._evolve(json.dumps({"evolve": {"on_signal": script}}))
         s = self.state()
         ids = {"mindId": s["mindId"], "version": s["version"]}
-        event = {"tMs": 1420, "scene": "courtyard", "type": "hesitation", "target": "gate",
+        event = {"tMs": 1420, "sceneMs": 34120, "scene": "courtyard", "type": "hesitation", "target": "gate",
                  "light": .35, "wind": .55, "weather": "rain", "mood": "tense", "bpm": 84}
         reading = {"kind": "stage", "stageId": "rain-lantern", "revision": 2, "at": 1766658000000,
                    "windowMs": 30000, "granularity": "fine", "events": [event]}
