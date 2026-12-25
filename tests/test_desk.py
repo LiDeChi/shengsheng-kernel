@@ -210,3 +210,27 @@ class DeskTest(unittest.TestCase):
         with open(path) as f:
             link = json.load(f)
         self.assertEqual(link, {"port": self.port, "environment": "freestyle", "capabilities": ["desk"], "token": self.server.token})
+
+    def test_stage_signal_reaches_gatekeeper_and_replays(self):
+        self.kernel.evolve = True
+        script = "const r = signal.component[0]; return {state: {id: r.stageId, events: r.events}};"
+        self.kernel._evolve(json.dumps({"evolve": {"on_signal": script}}))
+        s = self.state()
+        ids = {"mindId": s["mindId"], "version": s["version"]}
+        event = {"tMs": 1420, "scene": "courtyard", "type": "hesitation", "target": "gate",
+                 "light": .35, "wind": .55, "weather": "rain", "mood": "tense", "bpm": 84}
+        reading = {"kind": "stage", "stageId": "rain-lantern", "revision": 2, "at": 1766658000000,
+                   "windowMs": 30000, "granularity": "fine", "events": [event]}
+        signal = {"op": "signal", "component": [reading], **ids}
+        self.assertEqual(self.post(signal)[0], 409)
+        self.assertTrue(self.post({"op": "control", "action": "share", "value": "on", **ids})[1]["share"])
+        for bad in [{"unknown": 1}, {"windowMs": 1000}, {"revision": True}, {"events": [event] * 33},
+                    {"events": [{**event, "type": "unknown"}]}, {"events": [{**event, "light": True}]},
+                    {"events": [{**event, "note": "a" * 121}]}, {"events": [{**event, "extra": "x"}]}]:
+            self.assertEqual(self.post({**signal, "component": [{**reading, **bad}]})[0], 400)
+        self.assertEqual(self.post(signal)[1]["lastShared"], [reading])
+        self.assertEqual(self.kernel.body.read_json("wake/signal.json", "test"),
+                         {"id": reading["stageId"], "events": [event]})
+        self.assertEqual(self.model.calls, 0)
+        self.assertEqual(self.turn(s, sources={"component": [reading]}, surfaceTools=[])[0], 200)
+        self.assertEqual(replay_all(self.kernel), {"calls": 1, "failed": [], "log_chain_ok": True})
