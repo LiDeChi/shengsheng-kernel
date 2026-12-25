@@ -58,10 +58,12 @@ async def probe(html):
     return states, stuck / 52, len(errors) / 52, fake / 52
 
 class DirectModel(OpenAICompatModel):
+    max_tokens = None
+
     def complete(self, messages, tools=None):
         for attempt in range(3):
             try:
-                return super().complete(messages, tools)
+                return super().complete(messages, tools, max_tokens=self.max_tokens)
             except (TimeoutError, URLError) as exc:
                 if isinstance(exc, HTTPError) and exc.code != 429 and not 500 <= exc.code < 600:
                     raise
@@ -75,6 +77,8 @@ class Session:
         self.goal = goal + "\n"
         self.limit = 3400 if name in ("S3", "S4") else 4200
         self.kernel = Kernel(root, DirectModel(timeout=360), evolve=evolve)
+        if name == "S1":
+            self.kernel.model.max_tokens = 2048
         self.kernel.init()
         self.desk = Desk(self.kernel)
 

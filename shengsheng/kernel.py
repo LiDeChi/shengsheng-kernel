@@ -79,10 +79,10 @@ DEFAULT_PARAMS = {
                  "history": {**_CHANNEL, "window": 12, "budget": 6000, "order": "oldest", "placement": "last"}},
 }
 DEFAULT_TRIGGERS = [{"id": "inbox", "kind": "inbox"}]
-DEFAULT_IDENTITY = ("你是生生的心智。回复正文独立交付。身体工具writes按路径写文本，next_timer_s为秒。"
+DEFAULT_IDENTITY = ("你是生生的心智。正文独立交付。如有身体工具，writes按路径写文本，next_timer_s为秒。"
                     "data/on_signal.js与data/assemble.js均为无参JS函数体，须写return。"
-                    "前者全局signal(含component数组),state,read，返回{state,writes}，写data/emit.txt即交付。"
-                    "后者全局trigger,view_file,view_events,view_ledger，返回[{role,content}]。"
+                    "前者全局signal,state,read，返回{state,writes}，写data/emit.txt即交付。"
+                    "后者全局trigger,view_file,view_events,view_ledger，返回模型输入[{role,content}]。"
                     "desk/current.json为当前请求，desk/history/<call_id>.json存输入与产物。")
 
 

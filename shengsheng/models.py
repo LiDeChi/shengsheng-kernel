@@ -44,10 +44,11 @@ class OpenAICompatModel:
             raise ValueError("Remote model endpoints require HTTPS")
         self.timeout = timeout
 
-    def complete(self, messages, tools=None):
+    def complete(self, messages, tools=None, *, max_tokens=None):
+        limit = {"max_tokens": max_tokens} if max_tokens else {}
         req = urllib.request.Request(
             f"{self.base_url}/chat/completions",
-            data=json.dumps({"model": self.name, "messages": messages, **({"tools": tools} if tools else {})}).encode(),
+            data=json.dumps({**limit, "model": self.name, "messages": messages, **({"tools": tools} if tools else {})}).encode(),
             headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
         )
         opener = urllib.request.build_opener(NoRedirect)
