@@ -58,6 +58,19 @@ class AbiTest(unittest.TestCase):
         manifest.write_text(json.dumps(data))
         self.assertFalse(replay_call(self.kernel, "000001")["derived_ok"])
 
+    def test_wrong_ledger_arity_replays_the_repair(self):
+        self.kernel.body.write("data/assemble.js", b"return view_ledger(1);", "mind")
+        self.turn("repair")
+        self.assertIn("ledger()", self.kernel.model.last[0]["content"])
+        self.assertEqual(replay_all(self.kernel)["failed"], [])
+
+    def test_oversized_assembly_is_repairable(self):
+        script = b'return [{role:"user",content:"x".repeat(9000)}]'
+        self.kernel.body.write("data/assemble.js", script, "mind")
+        self.turn("repair")
+        self.assertIn("input exceeds token ceiling", self.kernel.model.last[0]["content"])
+        self.assertEqual(replay_all(self.kernel)["failed"], [])
+
     def test_frozen(self):
         self.kernel.evolve = False
         self.turn("create")

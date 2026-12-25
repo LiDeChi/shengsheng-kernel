@@ -81,6 +81,9 @@ def _run(code, inputs, readers, body):
                     raise ValueError("expected role and content")
                 if not isinstance(message["content"], str) or message["role"] not in ("system", "user", "assistant"):
                     raise ValueError("invalid message")
+            from .kernel import BODY_TOOL, input_bound
+            if inputs["trigger"].get("body_tool") and input_bound(result, [BODY_TOOL]) > 6000:
+                raise ValueError("input exceeds token ceiling")
         else:
             for path, text in result.get("writes", {}).items():
                 if not path.startswith(SANDBOX_WRITABLE_PREFIXES) or not isinstance(text, str):

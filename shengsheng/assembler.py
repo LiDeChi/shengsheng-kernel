@@ -47,18 +47,15 @@ class LiveView:
         return self.body.ledger_rows(upto=self.ledger_seq)
 
 
-class FrozenView:
+class FrozenView(LiveView):
     """Serves exactly what a recorded call saw: files by content hash, log and ledger up to the recorded positions."""
 
     def __init__(self, body, events, manifest):
-        self.body = body
-        self.trigger = manifest["trigger"]
+        super().__init__(body, events, manifest["trigger"])
         self.accounting_version = manifest.get("accounting_version", 1)
         self.log_seq = manifest["log_seq"]
         self.ledger_seq = manifest["ledger_seq"]
-        self._events = events
         self._recorded = manifest["files"]
-        self.files = {}
         self.script_sha256 = manifest.get("script_sha256")
 
     def script(self):
@@ -72,9 +69,6 @@ class FrozenView:
 
     def events(self):
         return self._events.read("replay", upto=self.log_seq)
-
-    def ledger(self):
-        return self.body.ledger_rows(upto=self.ledger_seq)
 
 
 def _file(step, view):
