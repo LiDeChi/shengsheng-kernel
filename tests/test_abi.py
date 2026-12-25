@@ -64,6 +64,12 @@ class AbiTest(unittest.TestCase):
         self.assertIn("ledger()", self.kernel.model.last[0]["content"])
         self.assertEqual(replay_all(self.kernel)["failed"], [])
 
+    def test_wrong_file_arity_replays_the_repair(self):
+        self.kernel.body.write("data/assemble.js", b'return view_file("index/a", 1);', "mind")
+        self.turn("repair")
+        self.assertIn("file()", self.kernel.model.last[0]["content"])
+        self.assertEqual(replay_all(self.kernel)["failed"], [])
+
     def test_oversized_assembly_is_repairable(self):
         script = b'return [{role:"user",content:"x".repeat(9000)}]'
         self.kernel.body.write("data/assemble.js", script, "mind")

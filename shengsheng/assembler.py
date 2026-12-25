@@ -33,6 +33,10 @@ class LiveView:
             return source
 
     def file(self, rel):
+        # Use one sandbox callable so argument errors replay byte-for-byte.
+        return self._read_file(rel)
+
+    def _read_file(self, rel):
         if not self.body.exists(rel):
             self.files[rel] = None
             return None
@@ -62,7 +66,7 @@ class FrozenView(LiveView):
         if self.script_sha256:
             return self.body.blob_get(self.script_sha256, "replay")
 
-    def file(self, rel):
+    def _read_file(self, rel):
         digest = self._recorded[rel]
         self.files[rel] = digest
         return None if digest is None else self.body.blob_get(digest, "replay")
