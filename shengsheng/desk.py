@@ -11,7 +11,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .body import DESIGNER, canonical, sha256
-from .kernel import CHANNELS, DEFAULT_ASSEMBLY, DEFAULT_PARAMS, OBSERVATION, TRIGGERS
+from .kernel import BODY, CHANNELS, DEFAULT_ASSEMBLY, DEFAULT_PARAMS, OBSERVATION, TRIGGERS
 from .pulse import ROOT, pulse_payload
 from .rules import RuleError
 
@@ -225,10 +225,11 @@ class Desk:
         if not isinstance(readings, list) or not all(valid_reading(item) for item in readings):
             raise DeskError(400, "INVALID_REQUEST")
         signal = {"project": body["projectId"], "component": readings}
-        self.kernel.on_signal(signal)
+        delivery = self.kernel.on_signal(signal)
         self.kernel.events.append("desk_signal", signal, DESK)
         desk["signals"] = (desk["signals"] + readings)[-16:]
         self.body.write_json(STATE, desk, DESK)
+        return delivery
 
     def turn(self, body):
         """One user turn = one wake. Returns the done payload."""
@@ -260,6 +261,8 @@ class Desk:
         if "workspace" not in sources:
             observation.update(desk=[], free=False)
         digest = sha256(canonical(observation))
+        if any(t.get("function", {}).get("name") == BODY for t in observation["surfaceTools"] or []):
+            raise DeskError(400, "RESERVED_TOOL")
         receipt = self.receipts.get((project, request))
         if receipt:
             previous_digest, call_id, version = receipt
@@ -272,15 +275,16 @@ class Desk:
                 raise DeskError(409, "BUSY" if current["digest"] == digest else "REQUEST_CONFLICT")
             self.kernel.preempt()
         if self.kernel.evolve and observation["surfaceTools"]:
-            def compact(schema):
-                if isinstance(schema.get("description"), str):
-                    del schema["description"]
-                return schema
-            observation["surfaceTools"] = json.loads(canonical(observation["surfaceTools"]), object_hook=compact)
+            observation["surfaceTools"] = json.loads(canonical(observation["surfaceTools"]),
+                object_hook=lambda obj: {k: v for k, v in obj.items() if k != "description" or not isinstance(v, str)})
+        reason = dict(trigger="desk", kind="desk_turn", project=project, request=request, digest=digest)
+        if "history" in sources and self.recent.get(project):
+            previous = self.recent[project][0]["manifest"]["callId"]
+            if self.body.exists(f"desk/history/{previous}.json"):
+                reason["previous"] = f"desk/history/{previous}.json"
         self.body.write_json(OBSERVATION, observation, DESK)
         try:
-            call_id = self.kernel._wake([{"trigger": "desk", "kind": "desk_turn", "project": project,
-                                         "request": request, "digest": digest}])
+            call_id = self.kernel._wake([reason])
         finally:
             if not self.kernel.active:
                 self.body.write_json(OBSERVATION, {}, DESK)
@@ -292,12 +296,15 @@ class Desk:
                             "BUDGET_EXHAUSTED" if last == "fuse_tripped" else "DESK_MODEL_UNAVAILABLE")
         call = self.body.read_json(f"calls/{call_id}.json", DESK)
         self._index(call)
-        return self._payload(call, project)
+        payload = self._payload(call, project)
+        if "history" in sources:
+            self.body.write_json(f"desk/history/{call_id}.json", dict(project=project, user=user, output=payload["content"]), DESK)
+        return payload
 
     def _payload(self, call, project):
         allowed = {t["function"]["name"] for t in call["tools"] or []}
         calls = [{"id": c["id"], "name": c["name"], "status": "done", "args": c["args"]}
-                 for c in call["tool_calls"] if c["name"] in allowed]
+                 for c in call["tool_calls"] if c["name"] in allowed and c["name"] != BODY]
         return {
             "ok": True,
             "mode": "becoming",

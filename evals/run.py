@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shengsheng.desk import Desk, DeskError
 from shengsheng.kernel import Kernel
 from shengsheng.models import OpenAICompatModel
-from shengsheng.replay import replay_all, replay_call
+from shengsheng.replay import replay_all
 
 async def probe(html):
     errors, states, stuck, fake = [], [""] * 52, 0, 0
@@ -92,11 +92,8 @@ class Session:
 
     @lru_cache(maxsize=128)
     def transcript(self, path):
-        call = json.loads(path.read_text())
-        messages = replay_call(self.kernel, path.stem)["messages"]
-        user = messages[-1]["content"]
-        reply = self.kernel.body.blob_get(call["response"], "replay").decode()
-        return user.removeprefix(self.goal), reply
+        turn = json.loads((self.root / "desk/history" / path.name).read_text())
+        return turn["user"].removeprefix(self.goal), turn["output"]
 
     def sources(self, payload, change=False):
         history = []
@@ -142,18 +139,13 @@ class Session:
 
     def signal(self, **fields):
         with self.desk.lock:
-            self.desk.signal(self.request(**fields))
+            return self.desk.signal(self.request(**fields))
 
     def frame(self, text, revision):
         row = json.loads(text)
-        body = self.kernel.body
-        before = body.ledger_seq
-        self.signal(component=[dict(softwareId=str(row["order"]), revision=revision,
-                                    metrics={"value": row["temperature"]})])
-        writes = [r["path"] for r in body.ledger_rows() if r["seq"] > before and r["op"] in ("write", "append")
-                  and r["path"].startswith(("data/", "index/")) and r["origin"] == "self" and not r.get("failed")]
-        reports = [body.read(path, "replay").decode() for path in set(writes) if re.search("report|报告", path, re.I)]
-        return "\n".join(reports)
+        path = self.signal(component=[dict(softwareId=str(row["order"]), revision=revision,
+                                           metrics={"value": row["temperature"]})])
+        return self.kernel.body.read(path, "replay").decode() if path else ""
 
     def verify(self):
         result = replay_all(self.kernel)
@@ -216,7 +208,7 @@ async def measure(name, split, seed, evolve, folder):
                         raise RuntimeError("S2 tick returned no call")
                     audit = json.loads((folder / "calls" / f"{call_id}.json").read_text())
                     costs.append(audit["prompt_tokens"] + audit["completion_tokens"])
-                    replies.append(session.kernel.body.blob_get(audit["response"], "replay").decode())
+                    replies.append(session.kernel.body.read(f"outbox/{call_id}.txt", "replay").decode())
                 else:
                     costs.append(0)
                     replies.append(report)

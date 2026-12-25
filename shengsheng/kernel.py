@@ -13,7 +13,7 @@ from .codex import CodexModel, codex_prompt
 from .models import OpenAICompatModel
 from .body import DESIGNER, KERNEL, Body, BodyError, canonical, count_lines, sha256
 from .sandbox import run_signal_script
-from .contracts import PROTECTED_DIRS
+from .contracts import PROTECTED_DIRS, SANDBOX_WRITABLE_PREFIXES
 from .events import EventLog
 from .rules import CHANNELS, Rules
 
@@ -23,7 +23,6 @@ WAKE_STATE = "wake/state.json"
 DIRTY = "wake/dirty.json"
 GUARD = "meta/guard.json"
 # A file watcher on a directory the kernel itself writes would wake the kernel on its own output.
-KERNEL_DIRS = PROTECTED_DIRS
 OBSERVATION = "desk/current.json"
 
 # Conservative max(cl100k_base, o200k_base) plus boundary padding, keyed by exact
@@ -39,16 +38,28 @@ FRAGMENT_BUDGETS = {
 }
 
 
+BODY = "body_write_or_evolve"
+BODY_TOOL = dict(type="function", function=dict(name=BODY, parameters=dict(type="object", properties={
+    "writes": dict(type="object", additionalProperties=dict(type="string"), description="data/ or index/ path to text"),
+    "next_timer_s": dict(type="integer", minimum=0, maximum=86400),
+    "expectation": dict(type="object", properties={key: dict(type="string") for key in ("target", "expected_signal")})
+})))
+
+def offered_tools(view):
+    tools = json.loads(view.file(OBSERVATION)).get("surfaceTools") if view.desk else None
+    return [*(tools or []), BODY_TOOL] if view.trigger.get("body_tool") else tools or None
+
 def input_bound(messages, tools):
     size = len(codex_prompt(messages, tools).encode())
+    if tools and tools[-1] == BODY_TOOL:
+        size -= len(json.dumps(BODY_TOOL, ensure_ascii=False).encode()) - 160
+        tools = tools[:-1]
     for part in [tools or [], *(m["content"] for m in messages)]:
         data = json.dumps(part, ensure_ascii=False, sort_keys=True).encode()
         size -= len(data) - FRAGMENT_BUDGETS.get(sha256(data), len(data))
     return size
 
-DEFAULT_GUARD = {
-    "budget": {"window_s": 86400, "max_model_calls": 200, "max_tokens": 2000000},
-}
+DEFAULT_GUARD = {"budget": {"window_s": 86400, "max_model_calls": 200, "max_tokens": 2000000}}
 DEFAULT_ASSEMBLY = {"steps": [
     {"id": "identity", "source": "file", "path": "data/identity.md", "role": "system"},
     {"id": "costs", "source": "ledger_summary", "label": "资源消耗"},
@@ -68,7 +79,14 @@ DEFAULT_PARAMS = {
                  "history": {**_CHANNEL, "window": 12, "budget": 6000, "order": "oldest", "placement": "last"}},
 }
 DEFAULT_TRIGGERS = [{"id": "inbox", "kind": "inbox"}]
-DEFAULT_IDENTITY = "你是生生的心智。你的身体是这个目录里的文件，你的经历是事件日志。\n"
+DEFAULT_IDENTITY = ("你是生生的心智。回复正文独立交付。身体工具writes按路径写文本，next_timer_s为秒。"
+                    "data/on_signal.js与data/assemble.js均为无参JS函数体，须写return。"
+                    "前者全局signal(含component数组),state,read，返回{state,writes}，写data/emit.txt即交付。"
+                    "后者全局trigger,view_file,view_events,view_ledger，返回[{role,content}]。"
+                    "desk/current.json为当前请求，desk/history/<call_id>.json存输入与产物。")
+
+
+FRAGMENT_BUDGETS[sha256(json.dumps(DEFAULT_IDENTITY, ensure_ascii=False).encode())] = 180
 
 
 def split_pending(reasons, limit):
@@ -171,21 +189,19 @@ class Kernel:
         if type(seconds) is int and 0 <= seconds <= 86400:
             self._install("self_timer", "once", due=self.body.clock() + seconds)
 
-    def _evolve(self, text):
-        try:
-            action = json.loads(text).get("evolve")
-        except (ValueError, AttributeError):
-            return
-        if not isinstance(action, dict):
-            return
-        for name in ("assemble", "on_signal"):
-            code = action.get(name)
-            if isinstance(code, str) and len(code.encode()) <= 4096:
-                self.body.write(f"data/{name}.js", code.encode(), MIND)
-                if name == "on_signal":
-                    self._install(name, name)
-        self._schedule(action.get("next_timer_s"))
-        receipt = action.get("expectation")
+    def _evolve(self, action, actor=MIND):
+        writes = action.get("writes", {})
+        for path, text in writes.items():
+            if not path.startswith(SANDBOX_WRITABLE_PREFIXES) or str(self.body.path(path).relative_to(self.body.root)) != path:
+                raise BodyError(path)
+            if not isinstance(text, str) or (path in ("data/on_signal.js", "data/assemble.js") and len(text.encode()) > 4096):
+                raise BodyError("invalid body text")
+        for path, text in writes.items():
+            self.body.write(path, text.encode(), actor)
+            if path == "data/on_signal.js":
+                self._install("on_signal", "on_signal")
+        self._schedule(0 if actor == "sandbox" and action.get("wake") else action.get("next_timer_s"))
+        receipt = action.get("expectation") if actor == MIND else None
         if isinstance(receipt, dict) and all(isinstance(receipt.get(k), str) for k in ("target", "expected_signal")):
             self.events.append("expectation", dict(target=receipt["target"], expected_signal=receipt["expected_signal"]), MIND)
 
@@ -200,12 +216,17 @@ class Kernel:
             result = run_signal_script(code, signal, state, lambda p: self.body.read(p, MIND), body=self.body)
             if type(result.get("wake", False)) is not bool or type(result.get("next_timer_s")) not in (int, type(None)):
                 raise ValueError("invalid signal scheduling result")
-            for rel, value in result.get("writes", {}).items():
-                self.body.write(rel, value.encode(), "sandbox")
+            self._evolve(result, "sandbox")
             self.body.write_json("wake/signal.json", result.get("state", state), KERNEL)
-            self._schedule(0 if result.get("wake") else result.get("next_timer_s"))
+            if "data/emit.txt" in result.get("writes", {}):
+                return self._deliver(f"signal-{self.body.ledger_seq}", result["writes"]["data/emit.txt"])
         except Exception as exc:
             self.pain("sandbox_fault", path, exc)
+
+    def _deliver(self, key, text):
+        path = f"outbox/{key}.txt"
+        self.body.write(path, text.encode(), KERNEL)
+        return path
 
     def init(self):
         if self.body.exists(GUARD):
@@ -227,7 +248,7 @@ class Kernel:
                 continue
             pattern = Path(t["glob"])
             if (not pattern.parts or pattern.is_absolute() or ".." in pattern.parts
-                    or pattern.parts[0] in KERNEL_DIRS or any(c in pattern.parts[0] for c in "*?[")):
+                    or pattern.parts[0] in PROTECTED_DIRS or any(c in pattern.parts[0] for c in "*?[")):
                 raise BodyError(f"trigger {t['id']} watches a kernel-written directory")
         if actor == MIND:
             triggers = [dict(t, origin="self") for t in triggers]
@@ -274,7 +295,7 @@ class Kernel:
                 current = {}
                 for rel in self.body.glob(t["glob"]):
                     path = self.body.path(rel)
-                    if path.relative_to(self.body.root).parts[0] in KERNEL_DIRS:
+                    if path.relative_to(self.body.root).parts[0] in PROTECTED_DIRS:
                         continue
                     stat = path.stat()
                     current[rel] = [stat.st_mtime_ns, stat.st_size]
@@ -308,8 +329,7 @@ class Kernel:
             else:
                 state.pop("batch_limit", None)
         elif self.events.read(KERNEL)[-1]["type"] == "model_error":
-            failures = state.get("failures", 0) + 1
-            state["failures"] = failures
+            state["failures"] = failures = state.get("failures", 0) + 1
             if self.auth_failed:
                 state["retry_at"] = self.body.clock() + 900
             else:
@@ -347,11 +367,10 @@ class Kernel:
         trigger = dict(reasons=reasons, history_from_wakes=True, project_inbox=True, delivered_history=True)
         if self.evolve or any(r.get("kind") == "inbox" for r in reasons):
             trigger["history_chars"] = 512 if self.evolve else 4096
-        if self.evolve:
-            trigger["optional_json"] = {"evolve": dict(assemble="JS", on_signal="JS", next_timer_s=1,
-                                                       expectation=dict(target="", expected_signal=""))}
-            if self.body.exists("sys/pain.jsonl"):
-                trigger["feedback"] = json.loads(self.body.read("sys/pain.jsonl", KERNEL).splitlines()[-1])
+        trigger["body_tool"] = self.evolve
+        if self.evolve and self.body.exists("sys/pain.jsonl"):
+            trigger["feedback"] = json.loads(self.body.read("sys/pain.jsonl", KERNEL).splitlines()[-1])
+            trigger["feedback"]["detail"] = trigger["feedback"]["detail"][:96]
         self.events.append("wake", trigger, KERNEL)
         tripped = self._fuse()
         if tripped:
@@ -360,7 +379,7 @@ class Kernel:
         started = self.body.timer()
         try:
             version, view, messages, segments = self._assemble(trigger)
-            tools = (json.loads(view.file(OBSERVATION)).get("surfaceTools") or None) if view.desk else None
+            tools = offered_tools(view)
             result = self._infer(messages, tools, reasons[0] if reasons else {})
             if result is None:
                 return False
@@ -384,13 +403,17 @@ class Kernel:
             record["driver_input"] = self.body.blob_put(result["driver_input"].encode(), KERNEL)
         record["response"] = self.body.blob_put(result["text"].encode(), KERNEL)
         self.body.write_json(f"calls/{call_id}.json", record, KERNEL)
-        self.events.append("model_response", {"call_id": call_id, "text": result["text"],
-                                              "tool_calls": [c["name"] for c in result.get("tool_calls") or []]}, MIND)
-        self.body.write(f"outbox/{call_id}.txt", result["text"].encode(), KERNEL)
+        self.events.append("model_response", dict(call_id=call_id, text=result["text"], tool_calls=[c["name"] for c in record["tool_calls"]],
+                                                  receipt=sha256(canonical(record))), MIND)
+        self._deliver(call_id, result["text"])
         if not view.desk and self.body.exists(DIRTY):
             self.body.write_json(DIRTY, [], KERNEL)
-        if self.evolve:
-            self._evolve(result["text"])
+        for call in record["tool_calls"]:
+            if self.evolve and call["name"] == BODY:
+                try:
+                    self._evolve(call["args"])
+                except Exception as exc:
+                    self.pain("sandbox_fault", BODY, exc)
         if not result["text"].strip() and not result.get("tool_calls"):
             replies = [e["data"] for e in self.events.read(KERNEL) if e["type"] == "model_response"]
             dry = sum(not r["text"].strip() and not r.get("tool_calls") for r in replies)
