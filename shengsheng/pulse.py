@@ -12,7 +12,7 @@ MISSING = dict(status="MISSING", value=None, culprits=[], headroom_pct=None,
 
 
 def pulse_payload(root):
-    path = Path(root) / ".telemetry/pulse_history.jsonl"
+    path = Path(root) / "metrics/pulse_history.jsonl"
     history = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
     return dict(spec=SPEC, latest=history[-1] if history else {}, history=history)
 
@@ -40,13 +40,12 @@ def deviation(name, samples):
 def record(root, git_sha, measurements, **metadata):
     directory = Path(root) / ".telemetry"
     directory.mkdir(exist_ok=True)
-    version = git_sha or metadata["rules_version"]
+    rows, version = {}, git_sha or metadata["rules_version"]
     history = [past for past in reversed(pulse_payload(root)["history"])
                if all(past.get(k) == metadata.get(k) for k in ("arm", "model"))
                and past.get("cohort", "heldout") == metadata.get("cohort", "heldout")]
-    rows, readings = {}, {}
-    for path in sorted((directory / "inputs").glob("*.json")):
-        readings.update({name: (path, item) for name, item in json.loads(path.read_text()).items()})
+    readings = {name: (path.relative_to(root), item) for path in sorted((directory / "inputs").glob("*.json"))
+                for name, item in json.loads(path.read_text()).items()}
     readings.update({name: (version, item) for name, item in measurements.items()})
     for name in SPEC["metrics"]:
         source, item = readings.get(name, (version, None))
@@ -64,7 +63,8 @@ def record(root, git_sha, measurements, **metadata):
                           **deviation(name, dict(reversed(samples.items()))))
     latest = dict(git_sha=git_sha, metrics=rows, **metadata)
     line = json.dumps(latest, ensure_ascii=False, allow_nan=False) + "\n"
-    with (directory / "pulse_history.jsonl").open("a") as stream:
+    (Path(root) / "metrics").mkdir(exist_ok=True)
+    with (Path(root) / "metrics/pulse_history.jsonl").open("a") as stream:
         stream.write(line)
     (directory / "deviation_latest.json").write_text(line)
     return latest

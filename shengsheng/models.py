@@ -122,13 +122,13 @@ class OpenAICompatModel:
                         return read(path) if read else None
                     except (BodyError, ValueError) as error:
                         raise ModelRetry(str(error)) from error
-            token_limit = max_tokens or self.max_tokens
+
             history = [_message(m) for m in messages]
             usage, pending, calls, internal = RunUsage(), None, [], []
             limits = UsageLimits(request_limit=4, per_request_input_tokens_limit=INPUT_LIMIT)
             while True:
                 result = await agent.run(message_history=history, deferred_tool_results=pending,
-                                         model_settings={"max_tokens": token_limit} if token_limit is not None else {},
+                                         model_settings={"max_tokens": max_tokens or self.max_tokens} if (max_tokens or self.max_tokens) else None,
                                          usage_limits=limits, usage=usage)
                 output = result.output
                 internal.extend(dict(id=p.tool_call_id, name=p.tool_name, args=p.args_as_dict())

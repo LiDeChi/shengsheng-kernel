@@ -1,9 +1,11 @@
-"""Publish one verified Inspect arm from its run directories to the local Pulse history."""
+"""Publish a verified Inspect arm to Pulse history and snapshot complete heldout arms."""
 import json
+import re
 import subprocess
 from collections import defaultdict
 from pathlib import Path
 from statistics import mean
+from tempfile import TemporaryDirectory
 
 from shengsheng.pulse import ROOT, SPEC, format_agent_pulse, pulse_payload, record
 
@@ -11,7 +13,8 @@ from shengsheng.pulse import ROOT, SPEC, format_agent_pulse, pulse_payload, reco
 def publish(folder, arm, model, samples):
     expected = {sample.id for sample in samples}
     splits = {sample.metadata["split"] for sample in samples}
-    cohort = "heldout" if splits == {"heldout"} and len(samples) == 20 else "partial"
+    heldout = {f"S{case}-heldout-{seed}-{arm}" for case in range(1, 5) for seed in range(5)}
+    cohort = "heldout" if splits == {"heldout"} and expected == heldout and len(samples) == len(heldout) else "partial"
     results, values = {}, defaultdict(list)
     dry = wakes = requests = peak = 0
     for path in folder.glob("*/sample.json"):
@@ -55,5 +58,14 @@ def publish(folder, arm, model, samples):
             break
     latest = record(Path.cwd(), version, readings, arm=arm, model=model, cohort=cohort,
                     wakes=wakes, requests=requests, max_prompt_tokens=peak, **{cohort: results})
-    (folder / f"{arm}-audit.json").write_text(json.dumps(latest, ensure_ascii=False, indent=2))
+    report = json.dumps(latest, ensure_ascii=False, indent=2) + "\n"
+    (folder / f"{arm}-audit.json").write_text(report)
+    if cohort == "heldout":
+        slug = re.sub(r"[^a-zA-Z0-9_.-]", "_", model)
+        runs = Path("metrics/runs")
+        runs.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=runs) as staging:
+            snapshot = Path(staging) / "result.json"
+            snapshot.write_text(report)
+            snapshot.replace(runs / f"{slug}-{arm}.json")
     (folder / f"{arm}-pulse.txt").write_text(format_agent_pulse(latest) + "\n")
