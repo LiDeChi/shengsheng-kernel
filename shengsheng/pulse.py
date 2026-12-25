@@ -7,6 +7,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = json.loads((ROOT / "metrics/spec.json").read_text())
+MISSING = dict(status="MISSING", value=None, culprits=[], headroom_pct=None,
+               slope_5=None, eta_runs=None, inflection_version=None)
 
 
 def pulse_payload(root):
@@ -16,14 +18,12 @@ def pulse_payload(root):
 
 
 def deviation(name, samples):
-    policy = SPEC["trend_policy"]
-    rule = SPEC["metrics"][name]
+    policy, rule = SPEC["trend_policy"], SPEC["metrics"][name]
     sign = 1 if rule["dir"] == "low" else -1
     values = list(samples.values())
-    value = values[-1]
     window = values[-policy["window_runs"]:]
     slope = statistics.linear_regression(range(len(window)), window).slope if len(window) > 1 else 0
-    gap = sign * (rule["red"] - value)
+    gap = sign * (rule["red"] - values[-1])
     margin = 100 * gap / (rule["red"] or 1)
     eta = max(0, gap / (sign * slope)) if sign * slope > 0 else None
     start = len(values) - 1
@@ -40,28 +40,27 @@ def deviation(name, samples):
 def record(root, git_sha, measurements, **metadata):
     directory = Path(root) / ".telemetry"
     directory.mkdir(exist_ok=True)
-    inputs = {}
-    for path in sorted((directory / "inputs").glob("*.json")):
-        for name, reading in json.loads(path.read_text()).items():
-            item = reading if isinstance(reading, dict) else dict(value=reading)
-            inputs[name] = dict(item, culprits=item.get("culprits") or [f"{path}#{name}"])
-    rows = {}
-    history = pulse_payload(root)["history"]
     version = git_sha or metadata["rules_version"]
+    history = [past for past in reversed(pulse_payload(root)["history"])
+               if all(past.get(k) == metadata.get(k) for k in ("arm", "model"))
+               and past.get("cohort", "heldout") == metadata.get("cohort", "heldout")]
+    rows, readings = {}, {}
+    for path in sorted((directory / "inputs").glob("*.json")):
+        readings.update({name: (path, item) for name, item in json.loads(path.read_text()).items()})
+    readings.update({name: (version, item) for name, item in measurements.items()})
     for name in SPEC["metrics"]:
-        item = measurements.get(name, inputs.get(name))
+        source, item = readings.get(name, (version, None))
         item = item if isinstance(item, dict) else dict(value=item)
         value = item.get("value")
         if type(value) not in (int, float) or not math.isfinite(value):
-            rows[name] = dict(status="MISSING", value=None, culprits=[], headroom_pct=None,
-                              slope_5=None, eta_runs=None, inflection_version=None)
+            rows[name] = dict(MISSING, culprits=[])
             continue
         samples = {version: value}
-        for past in reversed(history):
-            previous = past["metrics"][name]["value"]
+        for past in history:
+            previous = past["metrics"].get(name, {}).get("value")
             if previous is not None:
                 samples.setdefault(past.get("git_sha") or past.get("rules_version"), previous)
-        rows[name] = dict(value=value, culprits=item.get("culprits") or [f"{version}#{name}"],
+        rows[name] = dict(value=value, culprits=item.get("culprits") or [f"{source}#{name}"],
                           **deviation(name, dict(reversed(samples.items()))))
     latest = dict(git_sha=git_sha, metrics=rows, **metadata)
     line = json.dumps(latest, ensure_ascii=False, allow_nan=False) + "\n"
@@ -72,19 +71,27 @@ def record(root, git_sha, measurements, **metadata):
 
 
 def format_agent_pulse(latest):
-    metrics = latest.get("metrics", {})
+    metrics = {k: latest.get("metrics", {}).get(k, MISSING) for k in SPEC["metrics"]}
     statuses = [row["status"] for row in metrics.values()]
-    missing = len(SPEC["metrics"]) - len(metrics) + statuses.count("MISSING")
-    lines = [f"GREEN {statuses.count('GREEN')} MISSING {missing}"]
+    lines = [f"GREEN {statuses.count('GREEN')} MISSING {statuses.count('MISSING')}"]
     if latest.get("gate_failed"):
         lines.append(f"GATE FAILED net={latest['net_loc']} outside={latest['out_of_scope']} frozen={latest['frozen_changes']}")
     for name, row in metrics.items():
-        if row["status"] in ("RED_BREACH", "TREND_DRIFT", "NEAR_LIMIT"):
-            lines.append(f"{name} {row['status']} {row['value']} slope_5={row['slope_5']:.4g} "
-                         f"eta={row['eta_runs']} inflection_version={row['inflection_version']} {row['culprits']}")
+        slope = row["slope_5"]
+        trend = f"{slope:.4g}" if slope is not None else "n/a"
+        line = f"{name} {row['status']} {row['value']} slope_5={trend} eta={row['eta_runs']}"
+        if row["status"] not in ("GREEN", "MISSING"):
+            line += f" inflection_version={row['inflection_version']} {row['culprits']}"
+        lines.append(line)
     return "\n".join(lines)
 
 
+def print_pulse(root, agent):
+    payload = pulse_payload(root)
+    latest = payload["latest"]
+    payload["culprits"] = {k: v["culprits"] for k, v in latest.get("metrics", {}).items() if v["culprits"]}
+    print(format_agent_pulse(latest) if agent else json.dumps(payload, ensure_ascii=False))
+
+
 if __name__ == "__main__":
-    payload = pulse_payload(Path.cwd())
-    print(format_agent_pulse(payload["latest"]) if "--agent" in sys.argv else json.dumps(payload))
+    print_pulse(Path.cwd(), "--agent" in sys.argv)

@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Resolved context assembly",
+  "type": "object",
+  "required": ["steps"],
+  "properties": {
+    "channels": {
+      "$ref": "#/$defs/channels",
+      "required": ["history", "memory", "workspace", "environment", "interactions", "component", "tools"],
+      "maxProperties": 7
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "source"],
+        "properties": {
+          "id": {"type": "string"},
+          "role": {"enum": ["system", "user"]},
+          "path": {"type": "string"},
+          "n": {"type": "integer", "minimum": 0},
+          "field": {"type": "string"},
+          "rules": {"$ref": "#/$defs/channels"}
+        },
+        "oneOf": [
+          {"properties": {"source": {"enum": ["ledger_summary", "trigger"]}}},
+          {"properties": {"source": {"const": "log_tail"}}, "required": ["n"]},
+          {"properties": {"source": {"const": "file"}}, "required": ["path"]},
+          {"properties": {"source": {"const": "json_field"}}, "required": ["path", "field"]},
+          {"properties": {"source": {"const": "channels"}}, "required": ["path", "rules"]}
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "channels": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["capture", "delivery", "order", "placement", "window", "minimum", "weight", "budget"],
+        "properties": {
+          "capture": {"enum": ["on", "off"]},
+          "delivery": {"enum": ["full", "brief", "count", "off"]},
+          "order": {"enum": ["newest", "oldest"]},
+          "placement": {"enum": ["first", "last"]},
+          "window": {"type": "integer", "minimum": 0, "maximum": 64},
+          "minimum": {"type": "integer", "minimum": 0, "maximum": 100},
+          "weight": {"type": "integer", "minimum": 0, "maximum": 100},
+          "budget": {"type": "integer", "minimum": 0, "maximum": 20000}
+        }
+      }
+    }
+  }
+}

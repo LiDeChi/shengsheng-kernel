@@ -1,52 +1,75 @@
-"""Rebuilds the context of recorded model calls from files alone and checks it against what was sent."""
-
+"""Validate recorded turns, including tool continuations, without contacting a provider."""
 import json
 
+from .assembler import LiveView, assemble, context_hash
 from .body import canonical, sha256
-from .kernel import codex_prompt, offered_tools
-from .assembler import FrozenView, assemble, context_hash
+from .codex import codex_prompt
+from .kernel import offered_tools
 
 ACTOR = "replay"
 
 
-def replay_call(kernel, call_id, receipts=None):
+def _receipts(kernel):
+    return {e["data"]["call_id"]: e["data"].get("receipt") for e in kernel.events.read(ACTOR)
+            if e["type"] in ("model_request", "model_response")}
+
+
+def _verify_request(body, name, receipts):
+    try:
+        entry = body.read_json(f"calls/requests/{name}.json", ACTOR)
+        if not entry or sha256(canonical(entry)) != receipts.get(name):
+            return False
+        hashes = [entry["request"], *entry["tool_reads"].values(), *entry["files"].values()]
+        return all(sha256(body.blob_get(digest, ACTOR)) == digest for digest in hashes if digest)
+    except (OSError, KeyError, ValueError, TypeError):
+        return False
+
+
+def replay_call(kernel, call_id, receipts=None, pending=None):
     body = kernel.body
     manifest = body.read_json(f"calls/{call_id}.json", ACTOR)
-    stored = []
-    for segment in manifest["segments"]:
-        content = body.blob_get(segment["sha256"], ACTOR).decode()
-        if segment.get("multimodal"):
-            content = json.loads(content)
-        stored.append({"role": segment["role"], "content": content})
-    assembly, params = kernel.rules.load(manifest["rules_version"], ACTOR)
     if receipts is None:
         receipts = _receipts(kernel) if kernel.events.verify(ACTOR) else {}
     authenticated = sha256(canonical(manifest)) == receipts.get(call_id)
-    view = FrozenView(body, kernel.events, manifest, authenticated)
-    derived, segments = assemble(assembly, params, view)
-    script_ok = not view.script_sha256 or view.script_sha256 == segments[0]["sources"][0]["sha256"]
+    steps = [step["id"] for step in manifest.get("steps", [])]
+    if pending is not None:
+        pending.difference_update([call_id, *steps])
+    snap = manifest if authenticated else dict(manifest, assembly_fault=None, script_output=None, context_hash=None)
+    view = LiveView(body, kernel.events, manifest["trigger"], snap)
+    stored = []
+    for segment in manifest["segments"]:
+        content = body.blob_get(segment["sha256"], ACTOR).decode()
+        stored.append(dict(role=segment["role"], content=json.loads(content) if segment.get("multimodal") else content))
     tools = offered_tools(view)
-    receipt_ok = authenticated or ("body_tool" not in manifest["trigger"] and "assembly_timed_out" not in manifest)
-    timeout_ok = manifest.get("assembly_timed_out", view.assembly_fault == "timeout") == (view.assembly_fault == "timeout")
+    derived, segments = assemble(*kernel.rules.load(manifest["rules_version"], ACTOR), view, tools)
     driver = manifest.get("driver_input")
-    driver_ok = not driver or body.blob_get(driver, ACTOR).decode() == codex_prompt(derived, tools)
-    return {
-        "call_id": call_id,
-        "rules_version": manifest["rules_version"],
-        "stored_ok": context_hash(stored) == manifest["context_hash"],
-        "derived_ok": (script_ok and context_hash(derived) == manifest["context_hash"] and segments == manifest["segments"]
-                       and tools == manifest.get("tools") and driver_ok and receipt_ok and timeout_ok),
-        "messages": derived,
-    }
-
-
-def _receipts(kernel):
-    return {e["data"]["call_id"]: e["data"].get("receipt") for e in kernel.events.read(ACTOR) if e["type"] == "model_response"}
+    timeout = (view.assembly_fault or "").startswith("timeout:")
+    blobs = [view.script_output, manifest.get("response"), *view.files.values()] if view.modern else []
+    valid = (authenticated or "body_tool" not in manifest["trigger"]) and (
+        all(sha256(body.blob_get(d, ACTOR)) == d for d in blobs if d) and
+        segments == manifest["segments"] and context_hash(derived) == manifest["context_hash"]
+        and (not view.script_sha256 or view.script_sha256 == segments[0]["sources"][0]["sha256"])
+        and manifest.get("assembly_timed_out", timeout) == timeout and tools == manifest.get("tools")
+        and (not driver or body.blob_get(driver, ACTOR).decode() == codex_prompt(derived, tools))
+        and all(_verify_request(body, name, receipts) for name in steps))
+    return dict(call_id=call_id, rules_version=manifest["rules_version"], messages=derived,
+                stored_ok=context_hash(stored) == manifest["context_hash"], derived_ok=bool(valid))
 
 
 def replay_all(kernel):
-    log_chain_ok = kernel.events.verify(ACTOR)
-    receipts = _receipts(kernel) if log_chain_ok else {}
-    results = [replay_call(kernel, rel.split("/")[-1][:-5], receipts) for rel in kernel.body.glob("calls/*.json")]
-    failed = [r["call_id"] for r in results if not (r["stored_ok"] and r["derived_ok"])]
-    return {"calls": len(results), "failed": failed, "log_chain_ok": log_chain_ok}
+    chain = kernel.events.verify(ACTOR)
+    receipts = _receipts(kernel) if chain else {}
+    calls = kernel.body.glob("calls/*.json")
+    failed, pending = [], set(receipts)
+    for rel in calls:
+        name = rel.split("/")[-1][:-5]
+        try:
+            result = replay_call(kernel, name, receipts, pending)
+            if result["stored_ok"] and result["derived_ok"]:
+                continue
+        except (OSError, KeyError, ValueError, TypeError):
+            pass
+        failed.append(name)
+    # Interrupted requests have a receipt but no committed model response.
+    failed.extend(name for name in sorted(pending) if not _verify_request(kernel.body, name, receipts))
+    return dict(calls=len(calls), failed=failed, log_chain_ok=chain)

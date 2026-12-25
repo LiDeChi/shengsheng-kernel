@@ -12,7 +12,6 @@ from .contracts import ACTOR_DEFAULT_ORIGIN, ORIGINS, PROTECTED_DIRS
 LEDGER = "ledger/costs.jsonl"
 DESIGNER = "designer"
 KERNEL = "kernel"
-READ_ONLY = ("meta/",)
 IMMUTABLE = ("rules/versions/", "blobs/", "calls/")
 
 
@@ -22,7 +21,7 @@ class BodyError(Exception):
 
 def resolve_origin(actor, origin):
     origin = ACTOR_DEFAULT_ORIGIN.get(actor, "self") if origin is None else origin
-    if origin not in ORIGINS or (actor in ("mind", "sandbox") and origin == "human"):
+    if origin not in ORIGINS or (origin == "human" and actor not in ("user", DESIGNER, KERNEL)):
         raise BodyError(f"invalid origin for {actor}: {origin}")
     return origin
 
@@ -35,7 +34,7 @@ def canonical(obj):
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def json_rows(data, upto):
+def json_rows(data, upto=None):
     # Both append-only journals use contiguous, one-based sequence numbers.
     rows = [json.loads(line) for line in data.split(b"\n", -1 if upto is None else upto)[:upto] if line]
     return rows if upto is None else [row for row in rows if row["seq"] <= upto]
@@ -44,23 +43,23 @@ def json_rows(data, upto):
 def count_lines(path):
     if not path.exists():
         return 0
-    with path.open("rb") as f:
-        return sum(1 for _ in f)
+    with path.open("rb") as stream:
+        return sum(1 for _ in stream)
 
 
 class Body:
-    def __init__(self, root, clock=time.time):
+    def __init__(self, root, clock=None):
         self.root = Path(root).resolve()
-        self.clock = clock
+        self.clock = clock or time.time
         self.root.mkdir(parents=True, exist_ok=True)
         for tmp in self.root.rglob("*.tmp"):
             if tmp.is_file() or tmp.is_symlink():
                 tmp.unlink(missing_ok=True)
-        self._ledger_seq = count_lines(self.root / LEDGER)
+        self.ledger_seq = count_lines(self.root / LEDGER)
 
     def path(self, rel):
         p = (self.root / rel).resolve()
-        if p != self.root and self.root not in p.parents:
+        if not p.is_relative_to(self.root):
             raise BodyError(f"path escapes body: {rel}")
         return p
 
@@ -71,18 +70,15 @@ class Body:
     def meter(self, actor, op, rel, nbytes, origin=None, started=None, **extra):
         """Append one cost row. The ledger itself is not metered, so metering cannot loop."""
         origin = resolve_origin(actor, origin)
-        row = {"seq": self._ledger_seq + 1, "ts": self.clock(), "actor": actor, "origin": origin,
+        row = {"seq": self.ledger_seq + 1, "ts": self.clock(), "actor": actor, "origin": origin,
                "op": op, "path": rel, "bytes": nbytes, "prompt_tokens": 0, "completion_tokens": 0}
         row.update(extra)
         if started is not None:
             wall, cpu = self.timer()
             row["wall_ms"] = (wall - started[0]) / 1_000_000
             row["cpu_ms"] = (cpu - started[1]) / 1_000_000
-        p = self.path(LEDGER)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with p.open("ab") as f:
-            f.write(canonical(row) + b"\n")
-        self._ledger_seq += 1
+        self._append(self.path(LEDGER), canonical(row) + b"\n")
+        self.ledger_seq += 1
         return row
 
     def window(self, window_s, op=None):
@@ -90,10 +86,6 @@ class Body:
         now = self.clock()
         return [r for r in self.ledger_rows() if now - window_s < r["ts"] <= now
                 and (op is None or r["op"] == op)]
-
-    @property
-    def ledger_seq(self):
-        return self._ledger_seq
 
     def ledger_rows(self, upto=None):
         p = self.path(LEDGER)
@@ -109,6 +101,12 @@ class Body:
         self.meter(actor, "read", rel, len(data), origin, started)
         return data
 
+    @staticmethod
+    def _append(path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("ab") as stream:
+            stream.write(data)
+
     def _check_write(self, path, actor, origin, op):
         norm = path.relative_to(self.root).as_posix()
         if origin == "self" and norm.partition("/")[0] in PROTECTED_DIRS:
@@ -117,31 +115,28 @@ class Body:
             raise BodyError("only the kernel can append pain records")
         if norm == LEDGER:
             raise BodyError("the ledger is written only by metering")
-        if actor != DESIGNER and norm.startswith(READ_ONLY):
+        if actor != DESIGNER and norm.startswith("meta/"):
             raise BodyError(f"{norm} is read-only for {actor}")
         if path.exists() and norm.startswith(IMMUTABLE):
             raise BodyError(f"{norm} is immutable")
 
-    def write(self, rel, data, actor, origin=None):
-        origin = resolve_origin(actor, origin)
-        started = self.timer()
-        p = self.path(rel)
-        self._check_write(p, actor, origin, "write")
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(dir=p.parent, suffix=".tmp", delete=False) as tmp:
-            tmp.write(data)
-        os.replace(tmp.name, p)
-        self.meter(actor, "write", rel, len(data), origin, started)
-
     def append(self, rel, data, actor, origin=None):
+        self.write(rel, data, actor, origin, append=True)
+
+    def write(self, rel, data, actor, origin=None, *, append=False):
+        op = "append" if append else "write"
         origin = resolve_origin(actor, origin)
         started = self.timer()
         p = self.path(rel)
-        self._check_write(p, actor, origin, "append")
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with p.open("ab") as f:
-            f.write(data)
-        self.meter(actor, "append", rel, len(data), origin, started)
+        self._check_write(p, actor, origin, op)
+        if append:
+            self._append(p, data)
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=p.parent, suffix=".tmp", delete=False) as tmp:
+                tmp.write(data)
+            os.replace(tmp.name, p)
+        self.meter(actor, op, rel, len(data), origin, started)
 
     def read_json(self, rel, actor, default=None, origin=None):
         origin = resolve_origin(actor, origin)

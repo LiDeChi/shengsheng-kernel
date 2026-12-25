@@ -1,12 +1,14 @@
 import json
 import tempfile
 import time
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import unittest
 from pathlib import Path
 
 from shengsheng.desk import Desk
 from shengsheng.kernel import BODY, DEFAULT_IDENTITY, Kernel
-from shengsheng.models import EchoModel
+from shengsheng.models import EchoModel, OpenAICompatModel
 from shengsheng.replay import replay_all, replay_call
 
 
@@ -51,6 +53,7 @@ class AbiTest(unittest.TestCase):
         self.assertIsNone(self.kernel.on_signal({"send": False}))
         self.turn("change")
         self.assertEqual(self.kernel.model.last[0]["content"], first["content"][-12:])
+        self.assertEqual(self.kernel.model.last[-1], {"role": "user", "content": "change"})
         (self.root/"desk/history/000001.json").unlink()
         self.assertEqual(replay_all(self.kernel), dict(calls=2, failed=[], log_chain_ok=True))
         manifest = self.root/"calls/000001.json"
@@ -72,7 +75,7 @@ class AbiTest(unittest.TestCase):
         self.assertEqual(replay_all(self.kernel)["failed"], [])
 
     def test_oversized_assembly_is_repairable(self):
-        script = b'return [{role:"user",content:"x".repeat(9000)}]'
+        script = b'return [{role:"user",content:" hello".repeat(6500)}]'
         self.kernel.body.write("data/assemble.js", script, "mind")
         self.turn("repair")
         self.assertIn("input exceeds token ceiling", self.kernel.model.last[0]["content"])
@@ -88,7 +91,7 @@ class AbiTest(unittest.TestCase):
 
         self.kernel.body.read = slow_read
         code = 'return [{role:"user",content:view_file("data/input")}]'
-        self.kernel.body.write("data/input", b"x" * 9000, "mind")
+        self.kernel.body.write("data/input", b" hello" * 6500, "mind")
         self.kernel.body.write("data/assemble.js", code.encode(), "mind")
         call_id = self.turn("repair")["manifest"]["callId"]
         manifest = self.kernel.body.read_json(f"calls/{call_id}.json", "test")
@@ -99,6 +102,55 @@ class AbiTest(unittest.TestCase):
         unverified = replay_call(self.kernel, call_id, receipts={})
         self.assertFalse(unverified["derived_ok"])
         self.assertIn("input exceeds token ceiling", unverified["messages"][0]["content"])
+
+    def test_mixed_tool_pause_resumes_and_replays_the_wire_requests(self):
+        requests = []
+
+        class Upstream(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                message = dict(role="assistant", content="ready")
+                if len(requests) == 1:
+                    calls = [(BODY, {"writes": {"index/plan": "invoice 417"}}), ("pangye_open", {"view": 7})]
+                    message.update(content=None, tool_calls=[
+                        dict(type="function", id=name, function=dict(name=name, arguments=json.dumps(args)))
+                        for name, args in calls])
+                reply = dict(id="fixture", model="local", created=1, object="chat.completion",
+                             choices=[dict(index=0, message=message, finish_reason="tool_calls" if not message["content"] else "stop")],
+                             usage=dict(prompt_tokens=3500, completion_tokens=7000, total_tokens=10500))
+                data = json.dumps(reply).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.kernel.model = OpenAICompatModel("fixture", f"http://127.0.0.1:{server.server_port}/v1", "local")
+        state = self.desk.state("proj-default")
+        tool = dict(type="function", function=dict(name="pangye_open", parameters={"type": "object"}))
+        reply = self.desk.turn(dict(mindId=state["mindId"], projectId="proj-default", version=state["version"],
+                                    requestId="invoice", user="prepare", sources={}, surfaceTools=[tool]))
+        self.assertEqual(reply["content"], "ready")
+        self.assertEqual(reply["toolCalls"], [dict(id="pangye_open", name="pangye_open", args={"view": 7}, status="done")])
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(len(self.kernel.body.window(60, "model")), 2)
+        first = self.kernel.body.read_json("calls/000001.json", "test")
+        for step, request in zip(first["steps"], requests, strict=True):
+            snapshot = self.kernel.body.read_json(f"calls/requests/{step['id']}.json", "test")
+            self.assertEqual(json.loads(self.kernel.body.blob_get(snapshot["request"], "test")), request)
+        self.turn("resume")
+        self.assertIn("invoice 417", str(requests[-1]["messages"]))
+        (self.root / "index/plan").unlink()
+        self.assertEqual(replay_all(self.kernel)["failed"], [])
+        (self.root / "blobs" / snapshot["request"]).write_text("{}")
+        self.assertEqual(replay_all(self.kernel)["failed"], ["000001"])
 
     def test_frozen(self):
         self.kernel.evolve = False

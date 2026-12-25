@@ -1,4 +1,12 @@
 [project]
 name = "shengsheng-kernel"
 version = "0.0.0"
-dependencies = ["quickjs==1.19.4"]
+requires-python = ">=3.11"
+dependencies = ["quickjs==1.19.4", "pydantic-ai-slim[openai]==2.84.0", "tiktoken==0.12.0", "jsonschema>=4.23,<5"]
+
+[tool.setuptools]
+packages = ["shengsheng", "metrics"]
+
+[tool.setuptools.package-data]
+shengsheng = ["defaults.json", "assembly.schema.json"]
+metrics = ["spec.json"]
