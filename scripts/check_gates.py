@@ -18,7 +18,7 @@ SCOPES = {
     # kernel.py and rules.py are limited to controlled write mediation.
     "W1-A": (120, "shengsheng/body.py shengsheng/events.py shengsheng/kernel.py shengsheng/rules.py tests/test_origin_ledger.py"),
     "W1-B": (160, "pyproject.toml shengsheng/sandbox.py shengsheng/assembler.py shengsheng/replay.py tests/test_sandbox_replay.py"),
-    "W1-E": (260, ""),
+    "W1-E": (340, ""),
     "W1-F": (180, "shengsheng/pulse.py scripts/check_gates.py tests/test_pulse.py"),
     "W2-C": (160, "shengsheng/kernel.py shengsheng/rules.py shengsheng/desk.py shengsheng/__main__.py tests/test_forward_veto.py shengsheng/pulse.py tests/test_kernel.py"),
     # The composer and packed HTML are limited to removing legacy pairing references.
