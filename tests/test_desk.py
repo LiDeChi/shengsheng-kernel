@@ -226,7 +226,7 @@ class DeskTest(unittest.TestCase):
         self.assertTrue(self.post({"op": "control", "action": "share", "value": "on", **ids})[1]["share"])
         for bad in [{"unknown": 1}, {"windowMs": 1000}, {"revision": True}, {"events": [event] * 33},
                     {"events": [{**event, "type": "unknown"}]}, {"events": [{**event, "light": True}]},
-                    {"events": [{**event, "note": "a" * 121}]}, {"events": [{**event, "extra": "x"}]}]:
+                    {"events": [{**event, "note": "私有草稿"}]}, {"events": [{**event, "extra": "x"}]}]:
             self.assertEqual(self.post({**signal, "component": [{**reading, **bad}]})[0], 400)
         self.assertEqual(self.post(signal)[1]["lastShared"], [reading])
         self.assertEqual(self.kernel.body.read_json("wake/signal.json", "test"),

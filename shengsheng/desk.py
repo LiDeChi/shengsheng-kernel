@@ -37,16 +37,16 @@ def valid_reading(item):
             return False
         tokens = {"scene", "mood", "target", "weather"}
         numbers = {"light", "wind", "bpm", "value", "priority"}
+        required = {"tMs", "scene", "type"}
+        allowed = required | tokens | numbers
         kinds = ("hesitation", "retry_loop", "audio_skip", "creator_tune", "complete", "replay", "cue", "interact")
         for event in events:
-            if not isinstance(event, dict) or not {"tMs", "scene", "type"} <= event.keys() <= tokens | numbers | {"tMs", "type", "note"}:
+            if not isinstance(event, dict) or not required <= event.keys() <= allowed:
                 return False
             if not (type(event["tMs"]) is int and 0 <= event["tMs"] <= window and event["type"] in kinds
                     and all(isinstance(event[k], str) and re.fullmatch(r"[\w.-]{1,64}", event[k], re.ASCII)
                             for k in tokens & event.keys())
                     and all(type(event[k]) in (int, float) and abs(event[k]) <= 1e9 for k in numbers & event.keys())):
-                return False
-            if "note" in event and not (isinstance(event["note"], str) and re.fullmatch(r"[^\x00-\x1f\x7f]{1,120}", event["note"])):
                 return False
         return True
     if item.get("kind") == "checklist":
