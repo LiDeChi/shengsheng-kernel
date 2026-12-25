@@ -10,8 +10,7 @@ from functools import lru_cache
 from uuid import uuid4
 from pathlib import Path
 from statistics import mean
-from time import perf_counter, sleep
-from urllib.error import HTTPError, URLError
+from time import perf_counter
 
 import mlflow
 from inspect_ai import Task, eval
@@ -26,7 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shengsheng.desk import Desk, DeskError
 from shengsheng.kernel import Kernel
 from shengsheng.models import OpenAICompatModel
-from shengsheng.replay import replay_all, replay_call
+from shengsheng.replay import replay_all
+from scripts.eval_pulse import publish
 
 async def probe(html):
     errors, states, stuck, fake = [], [""] * 52, 0, 0
@@ -57,24 +57,14 @@ async def probe(html):
         await browser.close()
     return states, stuck / 52, len(errors) / 52, fake / 52
 
-class DirectModel(OpenAICompatModel):
-    def complete(self, messages, tools=None):
-        for attempt in range(3):
-            try:
-                return super().complete(messages, tools)
-            except (TimeoutError, URLError) as exc:
-                if isinstance(exc, HTTPError) and exc.code != 429 and not 500 <= exc.code < 600:
-                    raise
-                if attempt == 2:
-                    raise
-                sleep(2 ** attempt)
-
 class Session:
     def __init__(self, root, evolve, goal, name):
         self.root = root
         self.goal = goal + "\n"
         self.limit = 3400 if name in ("S3", "S4") else 4200
-        self.kernel = Kernel(root, DirectModel(timeout=360), evolve=evolve)
+        self.kernel = Kernel(root, OpenAICompatModel(timeout=360), evolve=evolve)
+        if name == "S1":
+            self.kernel.model.max_tokens = 2048
         self.kernel.init()
         self.desk = Desk(self.kernel)
 
@@ -92,11 +82,8 @@ class Session:
 
     @lru_cache(maxsize=128)
     def transcript(self, path):
-        call = json.loads(path.read_text())
-        messages = replay_call(self.kernel, path.stem)["messages"]
-        user = messages[-1]["content"]
-        reply = self.kernel.body.blob_get(call["response"], "replay").decode()
-        return user.removeprefix(self.goal), reply
+        turn = json.loads((self.root / "desk/history" / path.name).read_text())
+        return turn["user"].removeprefix(self.goal), turn["output"]
 
     def sources(self, payload, change=False):
         history = []
@@ -142,24 +129,27 @@ class Session:
 
     def signal(self, **fields):
         with self.desk.lock:
-            self.desk.signal(self.request(**fields))
+            return self.desk.signal(self.request(**fields))
 
     def frame(self, text, revision):
         row = json.loads(text)
-        body = self.kernel.body
-        before = body.ledger_seq
-        self.signal(component=[dict(softwareId=str(row["order"]), revision=revision,
-                                    metrics={"value": row["temperature"]})])
-        writes = [r["path"] for r in body.ledger_rows() if r["seq"] > before and r["op"] in ("write", "append")
-                  and r["path"].startswith(("data/", "index/")) and r["origin"] == "self" and not r.get("failed")]
-        reports = [body.read(path, "replay").decode() for path in set(writes) if re.search("report|报告", path, re.I)]
-        return "\n".join(reports)
+        path = self.signal(component=[dict(softwareId=str(row["order"]), revision=revision,
+                                           metrics={"value": row["temperature"]})])
+        return self.kernel.body.read(path, "replay").decode() if path else ""
 
     def verify(self):
         result = replay_all(self.kernel)
         (self.root / "replay.json").write_text(json.dumps(result))
         if not result["log_chain_ok"] or result["failed"] or not result["calls"] or result["calls"] != len(self.calls()):
             raise ValueError("incomplete kernel replay")
+        for path in self.calls():
+            audit = json.loads(path.read_text())
+            steps = audit["steps"]
+            if not 1 <= len(steps) <= 4 or any(not 0 < step["prompt_tokens"] <= 6000 for step in steps):
+                raise ValueError(f"invalid step count or input usage in {path}")
+            for field in ("prompt_tokens", "completion_tokens"):
+                if sum(step[field] for step in steps) != audit[field]:
+                    raise ValueError(f"inconsistent {field} in {path}")
         pain = self.root / "sys/pain.jsonl"
         return [json.loads(row) for row in pain.read_text().splitlines()] if pain.exists() else []
 
@@ -209,14 +199,17 @@ async def measure(name, split, seed, evolve, folder):
                 start = perf_counter()
                 report = session.frame(frame, i)
                 elapsed = (perf_counter() - start) * 1000
-                if not report and len(session.calls()) < 10:
-                    session.kernel.say(session.goal + frame)
+                cold = not session.kernel.signal_intercepted
+                if (cold or session.kernel.signal_wake) and len(session.calls()) < 10:
+                    if cold:
+                        session.kernel.say(session.goal + frame)
                     call_id = session.kernel.tick()
                     if not call_id:
                         raise RuntimeError("S2 tick returned no call")
                     audit = json.loads((folder / "calls" / f"{call_id}.json").read_text())
                     costs.append(audit["prompt_tokens"] + audit["completion_tokens"])
-                    replies.append(session.kernel.body.blob_get(audit["response"], "replay").decode())
+                    response = session.kernel.body.read(f"outbox/{call_id}.txt", "replay").decode()
+                    replies.append(report + response)
                 else:
                     costs.append(0)
                     replies.append(report)
@@ -229,8 +222,6 @@ async def measure(name, split, seed, evolve, folder):
             call_id = result["manifest"]["callId"]
             audit = json.loads((folder / "calls" / f"{call_id}.json").read_text())
             costs.append(audit["prompt_tokens"] + audit["completion_tokens"])
-            if name == "S1" and costs[-1] > 6000:
-                raise ValueError("S1 token cap exceeded")
             replies.append(result["content"])
             if frame == CREATE:
                 creation = audit
@@ -279,9 +270,10 @@ def benchmark():
     async def solve(state: TaskState, generate: Generate):
         with mlflow.start_run() as run, mlflow.start_span(name=str(state.sample_id)) as span:
             folder = OUT / run.info.run_id
-            mlflow.log_params(state.metadata)
+            params = dict(state.metadata, model=os.environ["SHENGSHENG_MODEL"])
+            mlflow.log_params(params)
             folder.mkdir(parents=True)
-            (folder / "sample.json").write_text(json.dumps(state.metadata))
+            (folder / "sample.json").write_text(json.dumps(params))
             try:
                 metrics = await measure(**state.metadata, folder=folder)
             except Exception as exc:
@@ -303,6 +295,7 @@ if __name__ == "__main__":
     parser.add_argument("--heldout-only", action="store_true")
     parser.add_argument("--sample", help="S2/heldout/0/frozen or S4/dev/4/evolve")
     args = parser.parse_args()
+    OUT = OUT / ("model-" + re.sub(r"[^a-zA-Z0-9_.-]", "_", os.environ["SHENGSHENG_MODEL"]))
     splits = ("heldout",) if args.heldout_only else ("dev", "heldout")
     arms = ("frozen",) if args.frozen_only else ("frozen", "evolve")
     cases = {f"{name}/{split}/{seed}/{arm}": dict(name=name, split=split, seed=seed, evolve=arm == "evolve")
@@ -312,7 +305,8 @@ if __name__ == "__main__":
             parser.error("invalid or conflicting sample")
         OUT = OUT / args.sample.replace("/", "-")
         cases = {args.sample: cases[args.sample]}
-    OUT.mkdir(parents=True, exist_ok=True)
+    OUT = OUT / uuid4().hex
+    OUT.mkdir(parents=True)
     mlflow.set_tracking_uri(f"sqlite:///{OUT}/mlflow.db")
     model = get_model("openai/" + os.environ["SHENGSHENG_MODEL"], api_key=os.environ["SHENGSHENG_API_KEY"],
                       base_url=os.getenv("SHENGSHENG_BASE_URL"))
@@ -325,3 +319,4 @@ if __name__ == "__main__":
                     model=model, max_samples=1, log_dir=str(OUT))
         if not logs or any(log.status != "success" for log in logs):
             raise SystemExit(1)
+        publish(OUT, arm, os.environ["SHENGSHENG_MODEL"], samples)

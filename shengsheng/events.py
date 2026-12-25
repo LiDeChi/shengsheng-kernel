@@ -2,7 +2,7 @@
 
 import json
 
-from .body import KERNEL, canonical, count_lines, resolve_origin, sha256
+from .body import KERNEL, canonical, json_rows, resolve_origin, sha256
 
 LOG = "log/events.jsonl"
 GENESIS = "0" * 64
@@ -11,37 +11,28 @@ GENESIS = "0" * 64
 class EventLog:
     def __init__(self, body):
         self.body = body
-        p = body.path(LOG)
-        self._seq = count_lines(p)
-        self._last = GENESIS
-        if self._seq:
-            self._last = json.loads(p.read_bytes().splitlines()[-1])["hash"]
-
-    @property
-    def seq(self):
-        return self._seq
+        path = body.path(LOG)
+        raw = path.read_bytes() if path.exists() else b""
+        self.seq = raw.count(b"\n") + int(bool(raw) and not raw.endswith(b"\n"))
+        self._last = json.loads(raw.removesuffix(b"\n").rsplit(b"\n", 1)[-1])["hash"] if raw else GENESIS
 
     def append(self, kind, data, actor, origin=None):
         origin = resolve_origin(actor, origin)
-        event = {"seq": self._seq + 1, "ts": self.body.clock(), "type": kind,
+        event = {"seq": self.seq + 1, "ts": self.body.clock(), "type": kind,
                  "data": data, "prev": self._last, "origin": origin}
         event["hash"] = sha256(canonical(event))
         self.body.append(LOG, canonical(event) + b"\n", KERNEL)
-        self._seq += 1
-        self._last = event["hash"]
+        self.seq, self._last = event["seq"], event["hash"]
         return event
 
     def read(self, actor, upto=None):
-        if not self.body.exists(LOG):
-            return []
-        events = [json.loads(line) for line in self.body.read(LOG, actor).splitlines() if line]
-        return events if upto is None else [e for e in events if e["seq"] <= upto]
+        return json_rows(self.body.read(LOG, actor), upto) if self.body.exists(LOG) else []
 
     def verify(self, actor):
         prev = GENESIS
         for n, event in enumerate(self.read(actor), 1):
-            body = {k: v for k, v in event.items() if k != "hash"}
-            if event["seq"] != n or event["prev"] != prev or event["hash"] != sha256(canonical(body)):
+            digest = event.pop("hash")
+            if event["seq"] != n or event["prev"] != prev or digest != sha256(canonical(event)):
                 return False
-            prev = event["hash"]
+            prev = digest
         return True

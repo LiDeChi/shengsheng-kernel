@@ -1,0 +1,117 @@
+{
+  "guard": {
+    "budget": {
+      "window_s": 86400,
+      "max_model_calls": 200,
+      "max_tokens": 2000000
+    }
+  },
+  "assembly": {
+    "steps": [
+      {
+        "id": "identity",
+        "source": "file",
+        "path": "data/identity.md",
+        "role": "system"
+      },
+      {
+        "id": "costs",
+        "source": "ledger_summary",
+        "label": "资源消耗"
+      },
+      {
+        "id": "dirty",
+        "source": "file",
+        "path": "wake/dirty.json",
+        "label": "未处理的变动"
+      },
+      {
+        "id": "history",
+        "source": "log_tail",
+        "n": "$recent_events_n",
+        "label": "最近的经历"
+      },
+      {
+        "id": "trigger",
+        "source": "trigger",
+        "label": "本次唤醒原因"
+      },
+      {
+        "id": "format",
+        "source": "json_field",
+        "path": "desk/current.json",
+        "field": "format",
+        "omit_empty": true
+      },
+      {
+        "id": "observations",
+        "source": "channels",
+        "path": "desk/current.json",
+        "rules": "$channels",
+        "label": "环境里观察到的"
+      },
+      {
+        "id": "user",
+        "source": "json_field",
+        "path": "desk/current.json",
+        "field": "user",
+        "omit_empty": true
+      }
+    ]
+  },
+  "channel": {
+    "capture": "on",
+    "window": 8,
+    "minimum": 0,
+    "weight": 50,
+    "budget": 2000,
+    "delivery": "full",
+    "order": "newest",
+    "placement": "first"
+  },
+  "history": {
+    "window": 12,
+    "budget": 6000,
+    "order": "oldest"
+  },
+  "triggers": [
+    {
+      "id": "inbox",
+      "kind": "inbox"
+    }
+  ],
+  "body_tool": {
+    "type": "function",
+    "function": {
+      "name": "body_write_or_evolve",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "writes": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "data/ or index/ path to text"
+          },
+          "next_timer_s": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 86400
+          },
+          "expectation": {
+            "type": "object",
+            "properties": {
+              "target": {
+                "type": "string"
+              },
+              "expected_signal": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
