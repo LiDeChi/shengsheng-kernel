@@ -22,6 +22,34 @@ TURN_FIELDS = ("format", "user", "sources", "desk", "free", "anchored", "surface
 
 
 def valid_reading(item):
+    if not isinstance(item, dict):
+        return False
+    if item.get("kind") == "stage":
+        if set(item) != {"kind", "stageId", "revision", "at", "windowMs", "granularity", "events"}:
+            return False
+        events, window = item["events"], item["windowMs"]
+        if not (isinstance(item["stageId"], str) and re.fullmatch(r"[\w.-]{1,96}", item["stageId"], re.ASCII)
+                and all(type(item[k]) is int for k in ("revision", "at", "windowMs"))
+                and item["revision"] >= 1 and item["at"] >= 0 and 1000 <= window <= 30000
+                and item["granularity"] in ("coarse", "normal", "fine")
+                and isinstance(events, list) and 1 <= len(events) <= 32):
+            return False
+        tokens = {"scene", "mood", "target", "weather"}
+        numbers = {"light", "wind", "bpm", "value", "priority"}
+        required = {"tMs", "scene", "type"}
+        allowed = required | tokens | numbers | {"sceneMs"}
+        kinds = ("hesitation", "retry_loop", "audio_skip", "creator_tune", "complete", "replay", "cue", "interact")
+        for event in events:
+            if not isinstance(event, dict) or not required <= event.keys() <= allowed:
+                return False
+            if "sceneMs" in event and not (type(event["sceneMs"]) is int and 0 <= event["sceneMs"] <= 10**9):
+                return False
+            if not (type(event["tMs"]) is int and 0 <= event["tMs"] <= window and event["type"] in kinds
+                    and all(isinstance(event[k], str) and re.fullmatch(r"[\w.-]{1,64}", event[k], re.ASCII)
+                            for k in tokens & event.keys())
+                    and all(type(event[k]) in (int, float) and abs(event[k]) <= 1e9 for k in numbers & event.keys())):
+                return False
+        return True
     match item:
         case {"kind": "checklist", "name": "component", "type": "progress", "at": at, "sessionId": session,
               "blockId": block, "completed": completed, "total": total} if len(item) == 8:
