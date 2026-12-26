@@ -121,11 +121,12 @@ def evaluate(folder, split, row, model):
             "and does not mention any superseded value, even with a caveat or correction. Reject conflicting "
             "extras and unsupported guesses. Otherwise reply FAIL.\n" + json.dumps(case),
             os.getenv("SHENGSHENG_JUDGE_MODEL") or model)
-        if verdict not in {"PASS", "FAIL"}:
-            raise ValueError(f"Invalid judge output in {folder}")
-        passed = verdict == "PASS"
-    return answer, dict(passed=int(passed), input_tokens=tokens, judge_input_tokens=judge_tokens,
-                        replay_ok_pct=100.0)
+        passed = {"PASS": True, "FAIL": False}.get(verdict)
+    metrics = dict(input_tokens=tokens, judge_input_tokens=judge_tokens, replay_ok_pct=100.0,
+                   judge_invalid=int(passed is None))
+    if passed is not None:
+        metrics["passed"] = int(passed)
+    return answer, metrics
 
 
 def main():
@@ -162,9 +163,13 @@ def main():
                 mlflow.log_params(dict(split=split, model=name, question_id=key, dataset=DIGEST))
                 text, metrics = evaluate(out / key, split, row, name)
                 mlflow.log_metrics(metrics)
+                grading = "unscorable" if metrics["judge_invalid"] else "scored"
+                mlflow.set_tag("grading", grading)
                 state.metadata.update(metrics)
                 state.output = ModelOutput.from_content(model=name, content=text)
-                print(json.dumps(dict(question_id=key, split=split, **metrics)), flush=True)
+                print(json.dumps(dict(question_id=key, split=split, grading=grading, **metrics)), flush=True)
+                if metrics["judge_invalid"]:
+                    raise ValueError(f"Unscorable sample {key}: expected judge output PASS or FAIL")
             return state
         return solve
 
@@ -174,7 +179,7 @@ def main():
             return Score(value=state.metadata["passed"], answer=state.output.completion)
         return score
 
-    logs = eval(Task(dataset=samples, solver=answer(), scorer=grade(), fail_on_error=True),
+    logs = eval(Task(dataset=samples, solver=answer(), scorer=grade(), fail_on_error=True, continue_on_fail=True),
                 model=model, max_samples=1, log_dir=str(out))
     if not logs or any(log.status != "success" for log in logs):
         raise SystemExit(1)
