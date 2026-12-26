@@ -77,7 +77,8 @@ class OpenAICompatModel:
         async def stream(ctx, events):
             async for event in events:
                 part, change = getattr(event, "part", None), getattr(event, "delta", None)
-                if isinstance(part, TextPart) and part.content:
+                # part_end carries the assembled text already sent as start and deltas.
+                if event.event_kind == "part_start" and isinstance(part, TextPart) and part.content:
                     await asyncio.to_thread(delta, part.content)
                 if isinstance(change, TextPartDelta) and change.content_delta:
                     await asyncio.to_thread(delta, change.content_delta)

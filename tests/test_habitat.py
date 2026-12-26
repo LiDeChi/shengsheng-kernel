@@ -61,6 +61,17 @@ class HabitatTest(unittest.TestCase):
         for extra in [dict(tMs=1001), dict(weather="rain"), dict(bpm=90), dict(value="private")]:
             self.assertFalse(valid_reading(dict(base, events=[event | extra])))
 
+    def test_overlapping_dwell_requests(self):
+        def focus(stage, at, duration):
+            event = dict(type="dwell", scene="main", tMs=duration, sceneMs=duration)
+            w = dict(kind="stage", stageId=stage, revision=1, at=at, windowMs=12000,
+                     granularity="coarse", events=[event])
+            self.desk.signal(dict(self.ids, component=[w]))
+            return self.kernel.body.read_json("data/habitat/focus.json", "test")["activeStageId"]
+        self.assertEqual(focus("work", 100, 9000), "work")
+        self.assertEqual(focus("other", 9100, 450), "work")
+        self.assertEqual(focus("other", 21100, 450), "other")
+
     def test_delivery(self):
         obj = dict(object_id="hero",kind="character",name="Observer",appearance="green")
         work = dict(stageId="scene", title="Lab", html="<button>Try</button>", objects=[obj])

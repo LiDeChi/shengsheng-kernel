@@ -7,9 +7,19 @@ const s=cache[key] ||= {away:{},streak:{},saved:[]}
 const f={projectId:project,granularity:'coarse',recent:[],cooldowns:{},
   ...((old.projectId||'proj-default')===project ? old : s.focus)}
 const zoom=Object.assign(Object.create(null), f.granularityByStage)
-let wake=!!signal.upward_signal, longest=-1
-function attend(id,ms) {
-  if(ms>=longest){f.activeStageId=id;longest=ms}
+let wake=!!signal.upward_signal, longest=-1, observed
+function attend(id,ms,at,span=0) {
+  if(ms<longest) return
+  observed=id
+  longest=ms
+  // Adjacent stations can flush overlapping dwell intervals in separate requests.
+  const prev=s.dwell
+  if(ms && prev && prev.id!==id && at>=prev.at && at-prev.at<span && prev.ms>ms)
+    f.activeStageId=prev.id
+  else {
+    f.activeStageId=id
+    s.dwell=ms?{id,ms,at}:null
+  }
 }
 function fine(id){
   wake=true
@@ -44,13 +54,13 @@ for(const w of component){
     } else if(['complete','tune','interact'].includes(type)){s.streak={}; delete s.compare}
     if(type==='complete') zoom[id]='coarse'
   }
-  attend(id,dwell)
+  attend(id,dwell,w.at+Math.max(...w.events.map(e=>e.tMs)),w.windowMs)
 }
-if(stage) attend(stage.id,stage.objects.reduce((n,o)=>n+o.dwellMs,0))
+if(stage) attend(stage.id,stage.objects.reduce((n,o)=>n+o.dwellMs,0),stage.at)
 if(longest>=0){
   for(const id of Object.keys(zoom)){
     const k=':'+id
-    s.away[k]=id===f.activeStageId?0:(s.away[k]||0)+1
+    s.away[k]=id===observed?0:(s.away[k]||0)+1
     if(s.away[k]>2 && zoom[id]==='fine') zoom[id]='coarse'
     if(s.away[k]>24 && zoom[id]===f.granularity){delete zoom[id]; delete s.away[k]}
   }
