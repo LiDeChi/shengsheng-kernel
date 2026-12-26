@@ -222,6 +222,10 @@ def main():
     parser.add_argument("--body", type=Path, required=True)
     parser.add_argument("--link", type=Path, required=True)
     args = parser.parse_args()
+    # The production fetcher resolves public origins even with local TLS routing.
+    # Query A and AAAA on separate sockets in glibc so a lost parallel reply
+    # cannot consume five seconds of the real eight-second document deadline.
+    os.environ.setdefault("RES_OPTIONS", "single-request-reopen timeout:1 attempts:2")
     os.environ["SHENGSHENG_WORLD_HOSTS"] = ",".join(httpx.URL(url).host for url in ORIGINS)
     kernel = Kernel(args.body, Mind(args.body.parent / "browser-ready"), evolve=True)
     kernel.listener_model = Listener()
