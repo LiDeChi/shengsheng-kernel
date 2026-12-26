@@ -2,18 +2,19 @@
 
 import json, os, re, secrets, tempfile, threading, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
+from .process import Tools, dereference
 from .body import DESIGNER, BodyError, canonical, sha256
 from .kernel import PRIVATE, SIGNAL, OUTBOX, CHANNELS, OBSERVATION, TRIGGERS, LISTENER
 from .pulse import ROOT, pulse_payload
-from .rules import Validator
+from .rules import schema
 
 DESK, STATE, MIND_ID, LIMIT = "desk", "desk/state.json", "meta/mind.json", 1024 * 1024
 TURN_FIELDS = ("format", "user", "sources", "desk", "free", "anchored", "surfaceTools", "sessionId", "requestId")
 
 
-READING = Validator(json.loads(Path(__file__).with_name("reading.schema.json").read_text()))
+READING, STAGE = schema("reading"), schema("stage")
+PROVENANCE = ("type", "appearance", "spec_path", "source_work", "history_pointer")
 
 
 def valid_reading(item):
@@ -34,7 +35,7 @@ class Desk:
     def __init__(self, kernel):
         self.kernel, self.body, self.lock = kernel, kernel.body, kernel.lock
         kernel.paired = True
-        self.receipts, self.recent, self.cursor = {}, {}, {}
+        self.receipts, self.recent, self.cursor, self.stages = {}, {}, {}, {}
         self.pending, self.ready = set(), threading.Condition(self.lock)
         for path in self.body.glob("calls/*.json"):
             self._index(self.body.read_json(path, DESK))
@@ -45,13 +46,13 @@ class Desk:
     def bind_workspace(self, owner):
         identity = self.body.read_json(MIND_ID, DESK)
         require(identity.get("owner", owner) == owner, 403, "WORKSPACE_MISMATCH")
-        if "owner" not in identity:
-            self.body.write_json(MIND_ID, {**identity, "owner": owner}, DESIGNER)
+        if "owner" not in identity: self.body.write_json(MIND_ID, {**identity, "owner": owner}, DESIGNER)
 
     def _desk_state(self):
         return self.body.read_json(STATE, DESK, default=dict(paused=False, share=False, undo=[], log=[], signals=[]))
 
     def _channels(self, body=None):
+        self.stages = {k:v for k,v in self.stages.items() if 0 <= self.body.clock() - v[0] < 120}
         version = self.kernel.rules.head(DESK)
         if body is not None:
             require(body.get("mindId") == self.mind_id, 409, "STALE_MIND")
@@ -70,21 +71,28 @@ class Desk:
     def favorite(self, body):
         self._channels(body)
         obj = body.get("object", {k: v for k, v in body.items() if k not in ("op","owner","mindId","version","favorite")})
-        require(isinstance(obj, dict) and type(body.get("favorite", True)) is bool)
-        key = obj["object_id"]
+        save, project = body.get("enabled", body.get("favorite", True)), body["projectId"]
+        require(isinstance(obj, dict) and type(save) is bool and not ("enabled" in body and "favorite" in body))
+        key, stage = obj["object_id"], obj.get("stageId", "")
         require(isinstance(key, str) and re.fullmatch(r"[\w-][\w.-]{0,95}", key))
-        path, project = f"data/collection/{key}.json", body["projectId"]
-        require(self.body.read_json(path, DESK, {}).get("projectId", project) == project, 409, "PROJECT_CONFLICT")
-        data = None
-        if body.get("favorite", True) is not False:
-            require(all(isinstance(obj.get(k), str) and obj[k] for k in ("type", "appearance", "spec_path", "source_work", "history_pointer")))
+        if "enabled" in body:
+            require(re.fullmatch(r"[\w.-]{1,96}", stage) and stage not in (".","..") and project not in (".",".."))
+            # Resolve references from the saved work. The untrusted snapshot cannot supply a path.
+            record = self.body.read_json(f"data/stages/{project}/{stage}.json", DESK, {}).get(key, {}) if save else {}
+            obj = {k:v for k,v in obj.items() if k not in PROVENANCE}
+            obj["linked"] = all(isinstance(record.get(k), str) and record[k] for k in PROVENANCE) and all(
+                dereference(record[k], Tools(self.kernel).read) for k in ("spec_path", "history_pointer"))
+            if obj["linked"]: obj.update({k:record[k] for k in PROVENANCE})
+            key = "~" + sha256(canonical([project, stage, key]))
+        elif save:
+            require(all(isinstance(obj.get(k), str) and obj[k] for k in PROVENANCE))
             self.body.private(obj["spec_path"])
-            data = canonical(dict(obj, projectId=project))
-        self.kernel.artifact("favorite", path, data, "user")
+        path = f"data/collection/{key}.json"
+        require(self.body.read_json(path, DESK, {}).get("projectId", project) == project, 409, "PROJECT_CONFLICT")
+        self.kernel.artifact("favorite", path, canonical(dict(obj, projectId=project)) if save else None, "user")
 
     def state(self, project, cursor=None, poll=True):
-        version, params = self._channels()
-        desk = self._desk_state()
+        (version, params), desk = self._channels(), self._desk_state()
         share = desk["share"] and project == "proj-default"
         favorites = [obj for path in self.body.glob("data/collection/*.json")
                      if (obj := self.body.read_json(path, DESK))["projectId"] == project]
@@ -93,7 +101,9 @@ class Desk:
         require(type(start) is int and start >= 0)
         if poll: self.cursor[project] = len(actions)
         status = dict(channels=params["channels"], listener=self.body.read_json(LISTENER, DESK, {}).get("pointers", []),
-                      recentActions=actions[-4:], residuals={t["id"]:t["residual"] for t in self.body.read_json(TRIGGERS, DESK)
+                      localStage=True, stageSignals=params["channels"]["component"]["capture"]=="on",
+                      stage=self.stages.get(project,(None,None))[1], recentActions=[a for a in actions[-4:] if not a.get("stopped")],
+                      residuals={t["id"]:t["residual"] for t in self.body.read_json(TRIGGERS, DESK)
                                                            if "residual" in t and t.get("enabled", True)})
         return dict(mindStatus=status, favorites=favorites, outbox=actions[start:], cursor=len(actions),
                     mindId=self.mind_id, projectId=project, model=self.kernel.model.name,
@@ -110,6 +120,7 @@ class Desk:
             require(channel in CHANNELS and value in ("on", "off"))
             before = channels[channel]["capture"]
             if before != value:
+                if channel == "component": self.stages.clear()
                 channels[channel]["capture"] = value
                 new = self.kernel.rules.set_param("channels", channels, "user")
                 change = dict(channel=channel, before=before, after=value)
@@ -128,58 +139,72 @@ class Desk:
                 channels[entry["channel"]]["capture"] = entry["before"]
                 self.kernel.rules.set_param("channels", channels, "user")
             entry["status"] = "已撤销"
+        elif action == "stop":
+            batches = self.body.read_json(OUTBOX, DESK, [])
+            target = next((a for a in batches if a["project"] == body["projectId"] and a["callId"] == body["targetId"]), None)
+            require(target, 409, "STALE_DELIVERY")
+            target.update(stopped=True, actions=[])
+            self.body.write_json(OUTBOX, batches, DESK)
         elif action == "veto":
+            require(body.get("targetId", "global") == "global")
             self.kernel.preempt()
+            desk["paused"] = True
             triggers = self.body.read_json(TRIGGERS, DESK)
             self.kernel.set_triggers([dict(t, enabled=False) if t.get("origin") == "self" else t for t in triggers], DESK)
-        elif action in ("pause", "resume"):
-            desk["paused"] = action == "pause"
+        elif action in ("pause", "resume"): desk["paused"] = action == "pause"
         elif action == "share":
             require(body.get("projectId") == "proj-default" and body.get("value") in ("on", "off"))
             desk["share"] = body["value"] == "on"
             if not desk["share"]: desk["signals"] = []
-        elif action in ("approve", "reject"):
-            raise DeskError(409, "STALE_PROPOSAL")
-        else:
-            require(action == "dismiss")
+        elif action in ("approve", "reject"): raise DeskError(409, "STALE_PROPOSAL")
+        else: require(action == "dismiss")
         self.body.write_json(STATE, desk, DESK)
         if action in ("undo", "dismiss", "veto"):
             self.kernel.pain("veto" if action == "veto" else "human_friction", body.get("targetId", version), action, "human")
-        self.kernel.events.append("desk_control", dict(action=action, **{k: body[k] for k in ("channel","value") if k in body}), "user")
+        self.kernel.events.append("desk_control", dict(action=action, **{k: body[k] for k in ("channel","value","targetId") if k in body}), "user")
 
     def signal(self, body):
-        _, params = self._channels(body)
-        if "layout_feedback" in body:
-            feedback = body["layout_feedback"]
+        (_, params), project = self._channels(body), body["projectId"]
+        if (feedback := body.get("layout_feedback")) is not None:
             require(feedback["action"] in ("undo", "skip", "keep") and isinstance(feedback["targetId"], str))
             self.kernel.pain("human_friction", feedback["targetId"], "layout_feedback:" + feedback["action"], "human")
-            return self.kernel.on_signal({"layout_feedback": feedback})
+            return self.kernel.on_signal(dict(project=project, layout_feedback=feedback))
+        require(params["channels"]["component"]["capture"] == "on", 409, "SHARING_DISABLED")
+        if (stage := body.get("stage")) is not None:
+            require("component" not in body and STAGE.is_valid(stage))
+            require(len({o["object_id"] for o in stage["objects"]}) == len(stage["objects"]))
+            mark = dict(id=stage["id"], at=stage["at"])
+            if project in self.stages and self.stages[project][1] == mark: return
+            # Only the local gate gets the window. Never queue or journal its object rows.
+            delivery = self.kernel.on_signal(dict(project=project, stage=stage), queue=False)
+            require(delivery is not False, 503, "STAGE_UNPROCESSED")
+            if self.kernel.signal_wake: self.kernel.enqueue(dict(project=project, stage=sha256(canonical(stage))))
+            if len(self.stages) >= 256: self.stages.pop(next(iter(self.stages)))
+            self.stages[project] = self.body.clock(), mark
+            return delivery
         desk = self._desk_state()
-        require(desk["share"] and body["projectId"] == "proj-default"
-                and params["channels"]["component"]["capture"] == "on", 409, "SHARING_DISABLED")
-        readings = body.get("component")
-        require(isinstance(readings, list) and all(valid_reading(item) for item in readings))
-        signal = {"project": body["projectId"], "component": readings}
-        delivery = self.kernel.on_signal(signal)
-        self.kernel.events.append("desk_signal", signal, DESK)
+        require(desk["share"] and project == "proj-default", 409, "SHARING_DISABLED")
+        require(isinstance(readings := body.get("component"), list) and all(map(valid_reading, readings)))
         desk["signals"] = (desk["signals"] + readings)[-16:]
+        signal = dict(project=project, component=readings)
+        require((delivery := self.kernel.on_signal(signal)) is not False, 503, "SIGNAL_UNPROCESSED")
+        self.kernel.events.append("desk_signal", signal, DESK)
         self.body.write_json(STATE, desk, DESK)
         return delivery
 
     def turn(self, body):
         # The Python evaluator may address the mind directly before it delegates to a listener.
-        with self.lock:
-            return self._turn(body)
+        with self.lock: return self._turn(body)
 
     def _turn(self, body, delta=None):
-        _, params = self._channels(body)
-        project, request = body["projectId"], body.get("requestId")
+        (_, params), project, request = self._channels(body), body["projectId"], body.get("requestId")
         require(project != "all" and re.fullmatch(r"[\w.-]{1,120}", project))
         user, submitted = body.get("user"), body.get("sources")
         require(user and request and isinstance(request, str) and isinstance(submitted, dict))
         require(isinstance(user, str) or isinstance(user, list) and all(
             isinstance(part, dict) and part.get("type") in ("text", "image_url") for part in user))
         require(all(isinstance(submitted.get(k, []), list) for k in CHANNELS))
+        require(not any(isinstance(x, dict) and x.get("kind") == "stage" and "objects" in x for x in submitted.get("component", [])))
         sources = {k: submitted.get(k, []) for k, rule in params["channels"].items()
                    if rule["capture"] == "on" and (not body.get("anchored") or k == "history")}
         observation = {k: body.get(k) for k in TURN_FIELDS} | dict(project=project, sources=sources)
@@ -203,8 +228,7 @@ class Desk:
         self.body.write_json(f"desk/surface/{project}.json", dict(surfaceTools=observation["surfaceTools"]), DESK)
         self.body.write_json(OBSERVATION, observation, DESK)
         self.pending.add(key)
-        try:
-            call_id = self.kernel._wake([reason], listener, delta)
+        try: call_id = self.kernel._wake([reason], listener, delta)
         finally:
             self.body.write_json(OBSERVATION, {}, DESK)
             self.pending.remove(key)
@@ -240,8 +264,7 @@ def manifest(call):
 
 def make_server(kernel, port=0):
     desk, token = Desk(kernel), secrets.token_hex(32)
-    stopped = threading.Event()
-    connections = set()
+    stopped, connections = threading.Event(), set()
 
     class DeskServer(ThreadingHTTPServer):
         request_queue_size = 32
@@ -259,8 +282,7 @@ def make_server(kernel, port=0):
         def server_close(self):
             if hasattr(self, "desk"):
                 stopped.set()
-                with desk.lock:
-                    kernel.preempt()
+                with desk.lock: kernel.preempt()
             super().server_close()
 
     class Handler(BaseHTTPRequestHandler):
@@ -300,8 +322,7 @@ def make_server(kernel, port=0):
                 require(project != "all" and re.fullmatch(r"[\w.-]{1,120}", project))
                 with desk.lock:
                     desk.bind_workspace(owner)
-                    if op in ("control", "signal", "favorite"):
-                        getattr(desk, op)(body)
+                    if op in ("control", "signal", "favorite"): getattr(desk, op)(body)
                     delta = lambda text: self.emit(type="content_delta", delta=text)
                     if op == "turn": payload = desk._turn(body, delta)
                     elif op != "pulse": payload = desk.state(project, body.get("cursor"), op == "state")
@@ -309,8 +330,7 @@ def make_server(kernel, port=0):
                     if not self.streaming: delta(payload["content"])
                     return self.emit(type="done", payload=payload)
                 self.reply(200, pulse_payload(ROOT) if op == "pulse" else payload)
-            except DeskError as exc:
-                self.reply(exc.status, {"error": exc.code})
+            except DeskError as exc: self.reply(exc.status, {"error": exc.code})
             except (BodyError, ValueError, KeyError, TypeError, AttributeError):
                 self.reply(400, {"error": "INVALID_REQUEST"})
 

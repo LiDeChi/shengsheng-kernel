@@ -39,8 +39,7 @@ def main(argv=None):
 
     model = MODELS[args.model]() if cmd in ("desk", "run", "tick") else EchoModel()
     if isinstance(model, CodexModel):
-        try:
-            model.check_login()
+        try: model.check_login()
         except FileNotFoundError:
             parser.error("Install @openai/codex and run codex login")
         except (LoginRequired, OSError, subprocess.TimeoutExpired) as error:
@@ -49,8 +48,7 @@ def main(argv=None):
     if cmd == "init":
         kernel.init()
         print(f"initialised {kernel.body.root}")
-    elif cmd == "say":
-        print(kernel.say(args.text))
+    elif cmd == "say": print(kernel.say(args.text))
     elif cmd in ("tick", "run"):
         while True:
             call_id = kernel.tick()
@@ -58,20 +56,17 @@ def main(argv=None):
             if cmd == "tick":
                 print(output)
                 break
-            if call_id:
-                print(f"[{call_id}] {output}", flush=True)
+            if call_id: print(f"[{call_id}] {output}", flush=True)
             time.sleep(args.interval)
     elif cmd == "desk":
         from .desk import make_server, write_link
         if not kernel.body.exists("rules/HEAD"):
             parser.error("Initialize this body with init before pairing")
         with make_server(kernel, args.port) as server:
-            port = server.server_address[1]
-            write_link(args.link, port, server.token)
-            print(f"desk on 127.0.0.1:{port}, link file {args.link}", flush=True)
+            write_link(args.link, server.server_port, server.token)
+            print(f"desk on 127.0.0.1:{server.server_port}, link file {args.link}", flush=True)
             try:
-                with suppress(KeyboardInterrupt):
-                    server.serve_forever()
+                with suppress(KeyboardInterrupt): server.serve_forever()
             finally:
                 with suppress(OSError, ValueError):
                     if json.loads(args.link.read_text()).get("token") == server.token:
@@ -83,8 +78,7 @@ def main(argv=None):
     elif cmd == "ledger":
         totals = ledger_totals(kernel.body.ledger_rows(), lambda row: f"{row['actor']}/{row['op']}")
         print(json.dumps(totals, indent=2, sort_keys=True))
-    elif cmd == "set-param":
-        print(kernel.rules.set_param(args.name, args.value, "mind"))
+    elif cmd == "set-param": print(kernel.rules.set_param(args.name, args.value, "mind"))
     return 0
 
 

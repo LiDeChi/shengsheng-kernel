@@ -1,0 +1,39 @@
+{
+  "source_a": {
+    "id": "source_a",
+    "title": "阿根廷第 1570/2001 号法令｜取现与转账",
+    "original_title": "Decreto DNU 1570/2001 — Entidades financieras",
+    "issuer": "Poder Ejecutivo Nacional, Argentina",
+    "url": "https://www.argentina.gob.ar/normativa/nacional/decreto-1570-2001-70355/texto",
+    "version": "Texto original",
+    "issued": "2001-12-01",
+    "published": "2001-12-03",
+    "gazette": "Boletín Oficial 29787",
+    "notes_zh": {
+      "序言": "政府称当年 2 月以来存款总量下降，担忧信贷收缩危及支付链。它主张短期限制部分提现和境外转账不会影响经济运转，境内可通过账户转账支配资金。",
+      "第 1 条 b 项": "持有人提出申请时，原有比索存款业务可按法定比价改为外币。",
+      "第 2 条 a、b 项": "同一持有人在每家金融机构的各账户合计，每周现金提取上限为 250 比索或 250 美元。条文也涉及联名持有人。对境外转账另有限制和例外。",
+      "第 4、5 条": "保护包括跨行转账、支票、刷卡在内的不使资金流出金融体系的操作。银行不得阻碍账户间资金调拨，受客户委托办理电子转账不得收费。",
+      "第 9 条": "原文规定自法令当日起生效，期限与指定公共信用业务的结束时间相连。"
+    }
+  },
+  "source_b": {
+    "id": "source_b",
+    "title": "阿根廷第 214/2002 号法令｜外币存款与债务折算",
+    "original_title": "Decreto DNU 214/2002 — Reordenamiento del sistema financiero",
+    "issuer": "Poder Ejecutivo Nacional, Argentina",
+    "url": "https://www.argentina.gob.ar/normativa/nacional/decreto-214-2002-72017/texto",
+    "version": "Texto original",
+    "issued": "2002-02-03",
+    "published": "2002-02-04",
+    "gazette": "Boletín Oficial 29830",
+    "notes_zh": {
+      "序言": "新政府回顾存款加速流失、储备减少、总统辞职和紧急立法，称危机中支付链几近断裂。它担心过快解除存款限制带来汇率和恶性通胀风险，也担心限制过严妨碍复苏。",
+      "第 2、3 条": "金融体系内已有美元存款按每美元 1.40 比索折算，金融机构按规定以比索偿付。欠金融体系的美元债务按每美元 1 比索折算。",
+      "第 4 条": "相关存款和债务适用央行公布的参考稳定系数（CER），另规定存款利率下限和贷款利率上限。",
+      "第 7 条": "规定由国库负担发行债券，以弥补不同折算比率给金融体系造成的失衡。",
+      "第 9 条": "储户可选择美元计价的国债替代存款偿还，每名持有人在每家机构上限 3 万美元。选择期为规定债券发行方式的实施规范公布后 90 天。",
+      "第 17、18 条": "废除与本令相抵触的规定，本令自颁布日起生效。"
+    }
+  }
+}

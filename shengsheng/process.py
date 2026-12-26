@@ -4,6 +4,9 @@ import asyncio, ipaddress, json, math, os, re
 import httpx
 from .body import KERNEL, BodyError, canonical
 from .sandbox import SandboxFault, run_process_script
+from .rules import schema
+
+PROCESS = schema("process")
 
 LISTENER = "data/listener.json"
 HOSTS = "docs.python.org,www.rfc-editor.org,developer.mozilla.org,www.w3.org"
@@ -104,11 +107,8 @@ class Tools:
             data = canonical(result)
         else:
             spec = json.loads(code)
-            if not isinstance(spec, dict): raise ValueError("expected a model spec")
+            if not PROCESS.is_valid(spec): raise ValueError("expected 1–8 model steps")
             steps = spec.get("steps", [spec.get("prompt", "")])
-            if (spec.get("mode") != "model" or not isinstance(steps, list) or not 1 <= len(steps) <= 8
-                    or not all(isinstance(s, str) for s in steps) or not isinstance(spec.get("brief", ""), str)):
-                raise ValueError("expected 1–8 model steps")
             pointers = spec.get("pointers", [])
             local = "/".join(template_path.split("/")[:3]) + "/"
             if template_path.startswith("data/worlds/") and any(not p.startswith(local) for p in pointers):

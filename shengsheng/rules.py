@@ -8,12 +8,17 @@ from jsonschema import Draft202012Validator, ValidationError, validators
 from .body import KERNEL, BodyError
 
 HEAD = "rules/HEAD"
-SCHEMA = json.loads(Path(__file__).with_name("assembly.schema.json").read_text())
-CHANNELS = tuple(SCHEMA["properties"]["channels"]["required"])
 # JSON Schema permits 1.0 as an integer. Channel windows must support Python slicing.
 types = Draft202012Validator.TYPE_CHECKER.redefine("integer", lambda _, v: type(v) is int)
 Validator = validators.extend(Draft202012Validator, type_checker=types)
-validator = Validator(SCHEMA)
+
+
+def schema(name):
+    return Validator(json.loads(Path(__file__).with_name(f"{name}.schema.json").read_text()))
+
+
+validator = schema("assembly")
+CHANNELS = tuple(validator.schema["properties"]["channels"]["required"])
 
 
 class RuleError(ValueError): pass

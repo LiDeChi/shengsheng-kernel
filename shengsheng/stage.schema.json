@@ -1,0 +1,169 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "kind",
+    "type",
+    "id",
+    "hash",
+    "at",
+    "time",
+    "taps",
+    "hits",
+    "seeks",
+    "lit",
+    "total",
+    "objects"
+  ],
+  "properties": {
+    "name": {
+      "const": "component"
+    },
+    "kind": {
+      "const": "stage"
+    },
+    "type": {
+      "const": "summary"
+    },
+    "id": {
+      "$ref": "#/$defs/id"
+    },
+    "hash": {
+      "$ref": "#/$defs/id"
+    },
+    "at": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "time": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1000000000
+    },
+    "taps": {
+      "$ref": "#/$defs/count"
+    },
+    "hits": {
+      "$ref": "#/$defs/count"
+    },
+    "seeks": {
+      "$ref": "#/$defs/count"
+    },
+    "lit": {
+      "$ref": "#/$defs/count"
+    },
+    "total": {
+      "$ref": "#/$defs/count"
+    },
+    "objects": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "object_id",
+          "kind",
+          "visits",
+          "dwellMs",
+          "triggers",
+          "lastAction"
+        ],
+        "properties": {
+          "object_id": {
+            "$ref": "#/$defs/id"
+          },
+          "kind": {
+            "enum": [
+              "item",
+              "character"
+            ]
+          },
+          "visits": {
+            "$ref": "#/$defs/count"
+          },
+          "dwellMs": {
+            "$ref": "#/$defs/count"
+          },
+          "triggers": {
+            "$ref": "#/$defs/count"
+          },
+          "lastAction": {
+            "enum": [
+              "",
+              "hover",
+              "click",
+              "focus"
+            ]
+          }
+        },
+        "anyOf": [
+          {
+            "properties": {
+              "visits": {
+                "minimum": 1
+              }
+            }
+          },
+          {
+            "properties": {
+              "dwellMs": {
+                "minimum": 1
+              }
+            }
+          },
+          {
+            "properties": {
+              "triggers": {
+                "minimum": 1
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "anyOf": [
+    {
+      "properties": {
+        "taps": {
+          "minimum": 1
+        }
+      }
+    },
+    {
+      "properties": {
+        "hits": {
+          "minimum": 1
+        }
+      }
+    },
+    {
+      "properties": {
+        "seeks": {
+          "minimum": 1
+        }
+      }
+    },
+    {
+      "properties": {
+        "objects": {
+          "minItems": 1
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000000
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_.-]{1,96}\\Z"
+    }
+  }
+}

@@ -135,3 +135,9 @@ python3 -m shengsheng pulse --agent
 每个样本包括 S4 裸对照都执行离线重放。每一步按服务端返回的 `prompt_tokens` 验证 6,000 上限，生成量另计。发送前的文本检查使用 tiktoken 的 o200k_base，图片及各供应商的计量差异以实际用量为准。每次发布都向 `metrics/pulse_history.jsonl` 追加一条记录。只有凑齐 S1–S4 各 5 个 heldout 样本且全部通过重放的实验臂，才会更新 `metrics/runs/<model_slug>-<arm>.json`。文件名沿用评测目录的模型名规则，例如 `openai_gpt-6.3-astra-frozen.json`。单样本或混合队列只追加标记为 `partial` 的历史记录。单样本审计与运行产物、Pulse 输入和最近一条记录分别留在本机的 `.telemetry/model-*/`、`.telemetry/inputs/` 和 `.telemetry/deviation_latest.json`，MLflow 数据留在 `mlruns/`。
 
 跨机器同步前，双方先锁定同一个内核源码提交，并核对评测记录使用相同的 `git_sha`。各自完成两个实验臂的 heldout 发布后，运行 `git pull --rebase --autostash`。历史文件通过 Git 的 `union` 合并保留两端追加。拉取后逐行解析 `metrics/pulse_history.jsonl` 并核对两端的记录是否齐全，再确认每份 `metrics/runs/` 快照对应相同源码版本和最新的完整实验臂。若双方首次生成了同名快照，先把本机未跟踪的快照移到工作树外，拉取后核对并选择最新的完整结果。最后只提交历史和成绩快照，再推送。
+
+## 陈隅的危机手记
+
+[双仓复跑说明、文章和盲审记录](examples/chenyu/README.md)展示了一次从纸面交互、后台提议、用户纠正到作者修订与回放的完整示例。测试读者由浏览器脚本模拟。
+
+本地纸面摘要通过 `signal.stage` 进入采集已开启的项目。窗口只交给本地门控，需唤醒时入队的是项目标识和摘要哈希。门控可以按所装脚本保存判断和后果。未处理成功的窗口返回 503。共享的 `signal.component` 仍要求默认项目单独授权。纸面收藏从 `data/stages/<project>/<stage>.json` 查规格和历史，缺少依据时标记未关联。`stop` 只停指定投递批次，`pause` 暂停调度，全局 `veto` 还会中断推理并停用自设触发器。

@@ -78,12 +78,10 @@ class Kernel:
         if evolve: prewarm()
 
     def body_run_process(self, template_path, params, output_path):
-        with self.lock:
-            return Tools(self).body_run_process(template_path, params, output_path)
+        with self.lock: return Tools(self).body_run_process(template_path, params, output_path)
 
     def world_fetch(self, url, slug):
-        with self.lock:
-            return Tools(self).world_fetch(url, slug)
+        with self.lock: return Tools(self).world_fetch(url, slug)
 
     def preempt(self):
         for flight in self.running: flight.cancel()
@@ -111,8 +109,7 @@ class Kernel:
         self.body.private(path)
         digest = self.body.blob_put(data, KERNEL) if data is not None else None
         self.archive(kind, dict(kind=kind, path=path, request=digest, **fields), actor)
-        if data is not None:
-            self.body.write(path, data, actor)
+        if data is not None: self.body.write(path, data, actor)
         else:
             self.body.path(path).unlink(missing_ok=True)
             self.body.meter(actor, "write", path, 0, removed=True)
@@ -182,8 +179,7 @@ class Kernel:
                 spec = json.loads(text)
                 if not isinstance(spec, dict) or not isinstance(spec.get("brief", ""), str) or not isinstance(spec.get("pointers", []), list):
                     raise ValueError("invalid listener brief")
-                for pointer in spec.get("pointers", []):
-                    dereference(pointer, self.body.private)
+                for pointer in spec.get("pointers", []): dereference(pointer, self.body.private)
         return action
 
     def _evolve(self, action, actor=MIND):
@@ -227,6 +223,7 @@ class Kernel:
                 return self._deliver(f"signal-{self.body.ledger_seq}", result["writes"]["data/emit.txt"])
         except Exception as exc:
             self.pain("sandbox_fault", path, exc)
+            return False
 
     def _deliver(self, key, text):
         path = f"outbox/{key}.txt"
@@ -252,8 +249,7 @@ class Kernel:
             if (not pattern.parts or pattern.is_absolute() or ".." in pattern.parts
                     or pattern.parts[0] in PROTECTED_DIRS or any(c in pattern.parts[0] for c in "*?[")):
                 raise BodyError(f"trigger {t['id']} watches a kernel-written directory")
-        if actor == MIND:
-            triggers, actor = [dict(t, origin="self") for t in triggers], KERNEL
+        if actor == MIND: triggers, actor = [dict(t, origin="self") for t in triggers], KERNEL
         self.body.write_json(TRIGGERS, triggers, actor)
 
     def tick(self):
@@ -278,10 +274,8 @@ class Kernel:
                     reasons.append(dict(trigger=key, kind=kind, event=event["seq"], text=text))
                 continue
             if kind == "process" and t["params"].get("interval_s", 0) > 0 and now >= t["due"]:
-                try:
-                    Tools(self).body_run_process(t["template_path"], t["params"], key)
-                except Exception as exc:
-                    self.pain("sandbox_fault", key, exc)
+                try: Tools(self).body_run_process(t["template_path"], t["params"], key)
+                except Exception as exc: self.pain("sandbox_fault", key, exc)
                 continue
             if kind in ("timer", "once"):
                 due = t["due"] if kind == "once" else timers.setdefault(key, now) + t["every_s"]
@@ -299,14 +293,12 @@ class Kernel:
                 if previous is None: continue
                 marks = [dict(trigger=key, kind=kind, address=f"file:{p}")
                          for p in sorted(current.keys() | previous.keys()) if current.get(p) != previous.get(p)]
-            else:
-                continue
+            else: continue
             for mark in marks:
                 self.on_signal(mark, queue=False)
                 if self.signal_wake or not self.signal_intercepted and t.get("wake", True):
                     reasons.append(mark)
-                elif not self.signal_intercepted:
-                    dirty.append(mark)
+                elif not self.signal_intercepted: dirty.append(mark)
         now = self.body.clock()
         if self.body.exists("wake/signals.jsonl"):
             rows = self.body.read("wake/signals.jsonl", KERNEL).splitlines()
@@ -373,8 +365,7 @@ class Kernel:
                       assembly_timed_out=(view.assembly_fault or "").startswith("timeout:"))
         try:
             result = self._infer(messages, tools, record, "listener" if listener else MIND, delta)
-        except CancelledError:
-            return False
+        except CancelledError: return False
         except Exception as exc:
             self.auth_failed = getattr(exc, "status_code", getattr(exc, "code", None)) in (401, 403)
             self.events.append("model_error", {"error": type(exc).__name__}, KERNEL)
@@ -404,8 +395,6 @@ class Kernel:
                 outbox.append(dict(project=project, callId=call_id, actions=actions))
                 self.body.write_json(OUTBOX, outbox, KERNEL)
         for action in result["actions"]:
-            try:
-                self._evolve(action)
-            except (BodyError, ValueError, OSError) as exc:
-                self.pain("sandbox_fault", BODY, exc)
+            try: self._evolve(action)
+            except (BodyError, ValueError, OSError) as exc: self.pain("sandbox_fault", BODY, exc)
         return call_id
