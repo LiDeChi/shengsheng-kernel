@@ -1,0 +1,55 @@
+<!doctype html><html lang="zh-Hans"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>危机手记 · 读完换笔账</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#fbfaf4;color:#172e32;font:17px/1.85 system-ui,sans-serif}
+main{width:min(700px,90%);margin:0 auto;padding:22px 0 80px}header{letter-spacing:.13em;font-size:14px;border-bottom:2px solid #172e32;padding-bottom:10px;color:#006653;font-weight:700}
+h1,h2{font:600 clamp(25px,5vw,36px)/1.45 "Noto Serif CJK SC",serif}article{font:18px/1.95 "Noto Serif CJK SC",serif}
+aside,small{font:15px/1.75 system-ui,sans-serif;color:#40575b}aside{background:#e8efe8;padding:14px 18px;margin:22px 0}
+a{color:#006653;text-underline-offset:4px}button{font:inherit;background:#006653;color:white;padding:10px 20px;min-height:46px;border:0;border-radius:5px;cursor:pointer}
+button:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid #a44600;outline-offset:3px}fieldset{border:0;margin:26px 0;padding:0;min-width:0}
+legend{font-weight:bold;margin-bottom:8px}label{display:flex;align-items:start;gap:10px;padding:10px 8px;border-bottom:1px solid #cbd6d1;cursor:pointer;min-height:48px}
+input{margin-top:7px;accent-color:#006653;min-width:18px;height:18px}label:has(input:checked){background:#e8efe8}small{display:block;margin:14px 0}
+.result{border-bottom:1px solid #cbd6d1;padding:12px 0}.result b{color:#006653}strong{color:#8b441a} [hidden]{display:none!important}
+</style>
+<main><header id="heading">危机手记　/　独立试读</header>
+<div id="intro"><h1>读完以后，换一笔账试试</h1>
+<p>你将随机读到一篇关于阿根廷危机的短文。读完后合上文章，回答五道题。大约需要五分钟。</p>
+<p>请独自完成一次。拿不准也可以选最接近的答案。结果只在本机显示，你可以自愿保存答卷。没有自动上传，不收集姓名或联系方式。</p>
+<aside>这是一项阅读理解试验，情境取自两份历史法令。文中的账目和人物均为假设。</aside>
+<button id="start">开始阅读</button></div>
+<div id="reading" hidden><article id="article"></article><button id="next">合上文章，开始答题</button><small>继续后将不再显示原文。外部史料链接仅在主动点击时打开。</small></div>
+<div id="quiz" hidden><h1>现在由你来结账</h1><aside id="scene"></aside>
+<form id="answer"><div id="questions"></div><button type="submit">核对答案</button></form></div>
+<div id="done" hidden><h1 id="total" aria-live="polite"></h1><div id="details"></div>
+<small>答卷只含随机编号、版本、文章校验值和五个选项。是否交给研究者由你决定。</small><button id="save">保存匿名答卷</button></div>
+</main>
+<script type="application/json" id="trial">__TRIAL__</script>
+<script>
+'use strict';
+const $=x=>document.getElementById(x), d=JSON.parse($('trial').textContent);
+const rnd=n=>Array.from(crypto.getRandomValues(new Uint8Array(n)));
+const id=rnd(16).map(v=>v.toString(16).padStart(2,'0')).join(''), arm=rnd(1)[0]%2;
+function show(from,to){
+ $(from).hidden=true; $(to).hidden=false; window.scrollTo(0,0);
+ const title=$(to).querySelector('h1');title.tabIndex=-1;title.focus();
+}
+$('start').onclick=()=>{$('article').innerHTML=d.texts[arm];show('intro','reading');};
+$('next').onclick=()=>{
+ $('article').replaceChildren();$('scene').textContent=d.scene;
+ $('questions').innerHTML=d.qs.map(([q,o],i)=>'<fieldset><legend>'+(i+1)+'　'+q+'</legend>'+o.map((x,j)=>'<label><input type="radio" required name="q'+i+'" value="'+j+'">'+x+'</label>').join('')+'</fieldset>').join('');
+ show('reading','quiz');
+};
+$('answer').onsubmit=e=>{
+ e.preventDefault();
+ const form=new FormData(e.currentTarget);
+ const answers=d.qs.map((_,i)=>Number(form.get('q'+i)));
+ const correct=answers.map((v,i)=>v===d.qs[i][2]);
+ $('total').textContent='答对 '+correct.filter(Boolean).length+' / 5 题';
+ $('details').innerHTML=d.qs.map(([q,o,k,why],i)=>'<div class="result"><p>'+(i+1)+'　'+q+'</p>'+
+ (correct[i]?'<b>答对了</b>':'<strong>你选了 '+o[answers[i]]+'</strong>')+'<p>答案是'+o[k]+'。</p><p>'+why+'</p></div>').join('');
+ const blob=new Blob([JSON.stringify({trial:id,version:d.version,article:d.hashes[arm],answers})],{type:'application/json'});
+ $('save').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='reading-'+id+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),800);};
+ show('quiz','done');
+};
+</script></html>

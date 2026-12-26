@@ -10,6 +10,10 @@ source .venv/bin/activate
 uv pip install -r pyproject.toml
 ```
 
+## 研究与复现
+
+[信息分层和对照实验](research/README.md)记录原文如何进入前台，分开报告检索、动作和失败原因。[陈隅试验](research/chenyu.md)分别考察修稿、纠正后的介入和读者理解。额外评测依赖只安装到独立环境。
+
 ## 运行机制
 
 - **身体**：一个目录保存全部状态。每次读、写、模型调用都记入成本账本 `ledger/costs.jsonl`。

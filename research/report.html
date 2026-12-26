@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>生生实验室 · 关键信息能否抵达决策层</title>
+<style>
+:root{--ink:#192f32;--dim:#475d60;--green:#006653;--rule:#ccd7d3;--paper:#fafaf6;--tint:#e7f1eb;--warn:#864317}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.7 system-ui,"Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}
+main,header{width:min(1080px,92%);margin:auto}header{display:flex;align-items:center;justify-content:space-between;padding:20px 0 15px;border-bottom:2px solid var(--ink)}
+header b,small,.eyebrow{font-size:13px;letter-spacing:.08em}header span,.eyebrow{color:var(--green);font-weight:bold}
+h1,h2,h3,p{margin:0 0 .7em}h1,h2{line-height:1.28;letter-spacing:-.03em}h1{font:600 clamp(30px,4vw,49px)/1.35 Georgia,"Noto Serif CJK SC",serif;margin:.35em 0}
+h2{font-size:clamp(23px,3vw,31px)}h3{font-size:19px;margin-top:1.4em}
+section{padding:35px 0;border-bottom:1px solid var(--rule)}
+a{color:var(--green);text-underline-offset:3px}p{max-width:880px}.meta,.note,small{color:var(--dim)}.note{font-size:14px;line-height:1.65}
+.callout{background:var(--tint);padding:15px 20px;border-left:4px solid var(--green);margin:16px 0}
+.top{display:grid;grid-template-columns:1fr 1fr;gap:28px;margin:25px 0 10px}
+.top div{border-top:1px solid var(--ink);padding-top:10px}
+.top strong{display:block;font-size:clamp(24px,3vw,35px);letter-spacing:-.03em;color:var(--green)}
+.top p{font-size:15px}
+button,select,input{background:transparent;color:inherit;font:inherit;min-height:44px;border:1px solid #798e88;border-radius:5px;padding:7px 13px;max-width:100%}
+button,select,summary{cursor:pointer}button[aria-pressed=true]{color:white;background:var(--green);border-color:var(--green)}
+:focus-visible{outline:3px solid #bf630b;outline-offset:3px}button:hover:not([aria-pressed=true]){background:var(--tint)}
+nav,.filters{display:flex;gap:9px;flex-wrap:wrap;align-items:end;margin:20px 0}
+label{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;color:var(--dim);font-size:14px}input,select{width:100%;min-width:0;font-size:16px;color:var(--ink)}
+.scroll{overflow-x:auto;margin-bottom:12px}
+table{border-collapse:collapse;width:100%;font-size:15px;text-align:right;white-space:nowrap}th,td{padding:10px 12px;border-bottom:1px solid var(--rule)}
+th:first-child,td:first-child{text-align:left;padding-left:0}th:last-child,td:last-child{padding-right:2px}
+thead th{font-size:13px;color:var(--dim);font-weight:600}tbody tr:hover{background:#f0f4ee}
+.hero-row{color:var(--green);font-weight:bold}.bars{margin:15px 0}
+.bar{display:grid;grid-template-columns:1fr 2fr 7em 9em;gap:18px;align-items:center;padding:11px 0;border-top:1px solid var(--rule);line-height:1.4}
+.track{background:#e2e6e2;height:10px}.track b{display:block;height:100%;background:#687e85}.hero-row .track b{background:var(--green)}
+.bar>strong,.bar>span{text-align:right}.bar small{font-size:13px;letter-spacing:0;display:block;font-weight:400}
+.bad{color:var(--warn);font-weight:600}.good{color:var(--green);font-weight:600}.row{border-bottom:1px solid var(--rule);padding:10px 0}
+summary{padding:7px 0;display:grid;grid-template-columns:1fr 2fr 1fr;gap:10px;align-items:center;overflow-wrap:anywhere}summary:before{display:none}
+summary span:last-child{text-align:right}summary span:first-child:before{content:"＋ ";font-weight:bold}details[open] summary span:first-child:before{content:"− "}
+code{font:14px/1.5 ui-monospace,monospace;overflow-wrap:anywhere;white-space:pre-wrap}.raw{white-space:pre-wrap;min-width:90px;overflow-wrap:anywhere}
+footer{padding:30px 0 55px}.print{display:none}
+@media(max-width:740px){
+ .top{grid-template-columns:1fr;gap:10px}.bar{grid-template-columns:1fr 6em 7em;gap:6px;font-size:14px}.track{grid-column:1/4;grid-row:2}
+ nav{gap:5px}button{font-size:14px;padding:7px 10px}section{padding:24px 0}header{padding:15px 0}header span{font-size:13px}summary{grid-template-columns:1fr 1fr;font-size:14px}summary code{grid-column:1/3;grid-row:2}
+ table{font-size:14px}td,th{padding:9px 10px}.scroll th:first-child,.scroll td:first-child{position:sticky;left:0;background:var(--paper);padding-right:10px}
+ .filters label{flex:1 1 140px;min-width:0}.callout{padding:12px 14px}}
+@media print{body{font-size:11pt;background:white}main,header{width:100%}nav,#cases,#live{display:none}.print{display:block}section{padding:14pt 0}table,.bars,.top{break-inside:avoid}a{color:inherit}}
+</style>
+</head>
+<body>
+<header><b>生生实验室　/　01</b><span>本地先导实验</span></header>
+<main>
+<section>
+<div class="eyebrow">同一底模　·　四种上下文策略　·　逐题配对</div>
+<h1>关键信息能否抵达决策层？</h1>
+<p class="meta">这次测信息传递损耗。四套配置都使用 Qwen3-0.6B Q4_K_M，无法据此判断强模型做完整任务的能力。每道题只允许一次选择。只有自建题要求同时给对动作、向模型送达当前有效的依据。</p>
+<div id="gates" class="top"></div>
+<p class="note">正式市场目标仍待验证。这里运行的是开源框架配置和公开任务子集。商业产品没有参加本轮配对，不能据此发布市场排名。</p>
+<div class="callout">首轮自建题中，生生拿到全部有效依据，却没有一条回复符合“只给字母”的约定。Pi 首轮因适配器截断实际只有 1 个输出 token。原始分数主要反映了格式和传输问题，不能据此给系统排实力名次。</div>
+<noscript>本页需启用 JavaScript 显示明细。也可直接查阅同包中的实测结论、逐题结果和 JSON 原始记录。</noscript>
+</section>
+<section>
+<div class="eyebrow">01　/　冻结的原始配对结果</div><h2>同时看正确率、平局和共同失败</h2>
+<nav id="switch" aria-label="选择评测任务"></nav>
+<div id="live" aria-live="polite"></div><div class="print" id="print"></div>
+<p class="note">所有条形采用 0 到 100% 的共同尺度。区间来自 5,000 次配对自助抽样。按任务类别分层，LoCoMo 按十段对话整簇抽样。每轮重选最高分对照。样本少、模板重复、区间退化为一点时，结论仅限当前样本。各项没有加权合成总分。</p>
+</section>
+<section>
+<div class="eyebrow">02　/　识别选项与机制检验</div>
+<h2>如果把模型写出的选项读出来</h2>
+<p>保留上一节的原判。这里把 Pi 的实际输出上限修复为 5 个 token，重新收集它的 148 个回答。其余系统沿用原答。只认开头完整、单一的选项标记，允许加粗和附带文字，不补全截断的字母。自建题仍须有效依据到达。</p>
+<div id="option"></div>
+<p class="note">这一判分是在查看失败样例后提出的敏感性分析。数据说明答案格式对结果的影响，不参加目标验收。逐题展开可比较原答与修正后的 Pi 回复。</p>
+<h3>把查表也列为对手</h3><p>原始记录给出对象键、范围和版本。把同一范围同一键的最高版本直接送给 LangChain，只需要一条记录。这个追加对照可以检验，复杂的排序是否还带来收益。</p>
+<div id="control"></div><div id="loss"></div>
+<h3>把模型拿掉，只看原文有没有到达</h3><div id="ablation"></div>
+<p class="note">16 个独立种子复用同四种模板，各抽 64 题。仅测试记录进入上下文的比例，没有再调用模型。按到达顺序保留最后一条会让延迟的旧消息覆盖更新。没有对象键或没有可靠版本时，这条规则不能自行判断用户是否改过主意。</p>
+</section>
+<section>
+<div class="eyebrow">03　/　展开原文的代价</div>
+<h2>多读多少，能多找回几条依据？</h2>
+<p>对 LoCoMo 的同一批问题，从第一条扩展到二十条，保留原有前五条顺序。检索限于 6,000 字符。字符数包含记录标识和元数据，不能视作模型的计费 token。</p>
+<div id="depth"></div>
+<p class="note">扩展只发生在检索端。即使读到原文，模型也可能给出错误答案。需要单独测量它能否用好这些信息。</p>
+</section>
+<section id="cases">
+<div class="eyebrow">04　/　逐题复核</div><h2>哪一步丢了信息？</h2>
+<p>展开题号可看各配置的原答和实际送入的记录 ID。可按结果区分“没有看到有效依据”和“看到了仍然答错”。原题由锁定版本的公开数据和生成器重建。</p>
+<div class="filters">
+<label>任务<select id="suite"><option value="">全部主任务</option><option value="updates">自建更新</option><option value="bbh">BBH</option><option value="bfcl_route">BFCL 路由</option></select></label>
+<label>对手<select id="rival"><option value="langchain">LangChain</option><option value="openai_sdk">OpenAI SDK</option><option value="pi">Pi</option><option value="lookup">LangChain 查表</option></select></label>
+<label>生生的结果<select id="filter"><option value="">全部结果</option><option value="win">胜</option><option value="lose">负</option><option value="both">都没通过</option><option value="pass">都通过</option><option value="miss">依据缺失</option><option value="seen">有依据仍答错</option><option value="format">格式不合格</option></select></label>
+<label>题号包含<input id="search" type="search" placeholder="例如 late_"></label></div>
+<div class="note" role="status" id="count"></div><div id="list"></div>
+</section>
+<section>
+<div class="eyebrow">05　/　陈隅危机稿</div><h2>读者说“我在核对”之后</h2>
+<p>三个实验分别检验创作者如何修稿、机器何时介入、读者能否迁移。以下是已归档的陈隅场景结果。小模型没有写作或审稿，阅读事件由受控脚本模拟。</p>
+<div class="scroll"><table><thead><tr><th>读者场景</th><th>只记录</th><th>采用纠正</th></tr></thead><tbody>
+<tr><th>应当安静却打扰</th><td>4 / 8</td><td>2 / 8</td></tr>
+<tr><th>纠正后仍然重犯</th><td>2 / 2</td><td>0 / 2</td></tr>
+<tr><th>明确求助有回应</th><td>2 / 2</td><td>2 / 2</td></tr>
+<tr><th>需要帮助却漏掉</th><td>0 / 4</td><td>1 / 4</td></tr>
+</tbody></table></div>
+<p class="callout">新四席在匿名评审定稿时以 2 比 2 打平。读者和因果反方选陈隅，史料和叙事两席选对照。四席都是 Codex 会话，评的是同一对稿件。</p>
+<p>读者究竟能不能把取现额度用到另一笔账上？同包的<a href="匿名试读.html">匿名试读</a>随机呈现一稿，合上文章后有五道题。真人结果目前留空。</p>
+</section>
+<section>
+<div class="eyebrow">06　/　外部参照</div>
+<h2>商业产品需要同题实跑</h2>
+<p>下表取自 <a href="https://www.tbench.ai/news/terminal-bench-2-1">Terminal-Bench 2.1 发布说明</a>中同一套系统跨版本的平均准确率。官方修订了 89 题中的 28 题。仅改变题集版本，成绩也会移动。因此这些分数只用来确定下一轮要比较的产品和版本。</p>
+<div class="scroll"><table><thead><tr><th>系统与模型</th><th>TB 2.0</th><th>TB 2.1</th></tr></thead><tbody>
+<tr><th>Codex CLI · GPT-5.3-Codex</th><td>73.3%</td><td>79.1%</td></tr>
+<tr><th>Codex CLI · GPT-5.4</th><td>76.0%</td><td>77.3%</td></tr>
+<tr><th>Claude Code · Opus 4.6</th><td>58.0%</td><td>70.1%</td></tr>
+<tr><th>Gemini CLI · Gemini 3.1 Pro</th><td>61.3%</td><td>67.1%</td></tr>
+<tr><th>生生 · 未参加</th><td>未测</td><td>未测</td></tr>
+</tbody></table></div>
+<p class="note">以上为发布说明所选系统，不代表此刻的完整榜单。未把终端操作准确率与文本选择、路由或证据检索相减。</p>
+</section>
+<footer class="note">
+<p>原始数据来自 <a href="https://github.com/suzgunmirac/BIG-Bench-Hard/tree/9ee07bd481feebf959a6b59d61ea57bdcf30964d">BIG-Bench Hard</a>、<a href="https://github.com/ShishirPatil/gorilla/tree/6ea57973c7a6097fd7c5915698c54c17c5b1b6c8/berkeley-function-call-leaderboard">BFCL v4</a> 和 <a href="https://github.com/snap-research/locomo/tree/3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376">LoCoMo</a>。自建样本由 research/tasks.py 生成，协议、题目哈希和配对原始记录随包提供。</p>
+<p>同一模型与输出上限，温度 0，最多 5 个输出 token。生生经 Desk 读取授权原文。对照框架的检索策略由实验配置，不能把差异单独归因于框架。所有数值离线计算，打开本文件不会发出网络请求。</p>
+</footer></main>
+<script type="application/json" id="study">__STUDY_JSON__</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const {results:R,names:N,titles:T,ablation,cases}=JSON.parse($('study').textContent);
+const pct=n=>n.toFixed(2)+'%', pp=n=>(n>0?'+':'')+n.toFixed(2), ci=a=>'['+a.map(x=>x.toFixed(2)).join(', ')+']';
+const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const title=(source,k)=>Object.keys(source.by_agent).filter(s=>s!=='shengsheng'&&source.by_agent[s].correct===source.by_agent[source.best_opponent].correct).map(s=>k?policy[s]:N[s]).join('、');
+const policy={shengsheng:'生生',langchain:'BM25',openai_sdk:'最近窗口',pi:'Jaccard'};
+const sub={shengsheng:'有效版本和词项排序',langchain:'BM25',openai_sdk:'最近窗口',pi:'Jaccard'};
+const group={late:'乱序旧消息',changed_need:'改变需求',correction:'修正记录',unchanged:'无需更新',
+ logical_deduction_three_objects:'三对象推理',date_understanding:'日期推理',
+ tracking_shuffled_objects_three_objects:'交换跟踪',multiple:'多工具选一',irrelevance:'应拒绝',simple_python:'单工具可用'};
+const desc={
+ updates:'64 道合成任务。每题最多展示 3 条完整记录，按动作正确且有效依据到达计分。四类情境复用模板，明确给出对象键、版本和范围。',
+ bbh:'三个子任务各 12 题。零样本选项题，按目标字母判分。没有历史记录可检索，主要检查框架传递同一问题时是否改变结果。',
+ bfcl_route:'16 道多工具选择加 16 道应拒绝任务。只给工具名和描述。没有构造参数或执行工具。正负例的候选数量不同，另做等候选数复核。',
+ matched:'追加 16 道只有一个候选工具的正例，复用原先 16 道单工具负例。这里检查候选数这条线索。正例也更换了来源，不能据分差推断单一因果效应。',
+ locomo_retrieval:'用 10 段长对话的原始文本检索证据，展示前五条命中任一证据的比例。1,986 题中剔除 446 道对抗题和 8 道证据无法解析的题。只运行检索策略，不调用模型，不计问答正确率。'};
+function table(head,rows){
+ return '<div class="scroll" tabindex="0"><table><thead><tr>'+head.map(h=>'<th scope="col">'+h+'</th>').join('')+
+ '</tr></thead><tbody>'+rows.map(r=>'<tr><th scope="row">'+r[0]+'</th>'+r.slice(1).map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+}
+const primary=R.updates,strong=R.lookup,publicPairs=['bfcl_route','bbh'].flatMap(k=>Object.values(R[k].pairs));
+const low=field=>pct(Math.min(...publicPairs.map(x=>x[field])));
+$('gates').innerHTML='<div>公开子集 · 六组对局中的最低值<strong>严格胜率 '+low('strict')+'</strong><p>平局计半分后为 '+low('win_share')+'。生生在 BBH 答对 '+R.bbh.by_agent.shengsheng.correct+'/36，在 BFCL 路由答对 '+R.bfcl_route.by_agent.shengsheng.correct+'/32。</p></div>'+
+ '<div>自建任务 · 对最强初始配置的分差<strong>'+pp(primary.gap_pp)+' 个百分点</strong><p>初始三组对照，95% 区间 '+ci(primary.gap_ci)+'。加上查表对照后，分差为 '+pp(strong.gap_pp)+' 个百分点，目标为 +5。</p></div>';
+function panel(k,print=false){
+ const z=R[k], m=k==='locomo_retrieval', x=k==='updates', label=s=>m?policy[s]:N[s];
+ const line='<h3>'+T[k]+'　·　'+z.n+' 题</h3><p>'+desc[k]+'</p>';
+ const bars='<div class="bars">'+Object.entries(z.by_agent).map(([s,v])=>'<div class="bar '+(s==='shengsheng'?'hero-row':'')+'"><div>'+label(s)+(x?'<small>'+sub[s]+'</small>':'')+'</div>'+
+ '<div class="track" aria-hidden="true"><b style="width:'+v.score+'%"></b></div><strong>'+pct(v.score)+'<small>'+v.correct+' / '+z.n+'</small></strong><span>'+ci(v.ci)+'<small>95% 区间，%</small></span></div>').join('')+'</div>';
+ const msg='<p class="callout">生生与最高分对照（'+title(z,m)+'）相差 <b>'+pp(z.gap_pp)+' 个百分点</b>，差值的 95% 区间为 '+ci(z.gap_ci)+'。</p>';
+ const paired=table(['对手','胜 / 平 / 负','共同失败','严格胜率','平局计半','95% 区间，%'],Object.entries(z.pairs).map(([s,v])=>[label(s),v.wins+' / '+v.ties+' / '+v.losses,v.both_failed,pct(v.strict),pct(v.win_share),ci(v.ci)]))+
+ '<p class="note">以生生为视角，严格胜率只计生生单独通过的题，分母为全部题。平局计半的得分把共同失败也算作各半分，右列区间对应这项得分。</p>';
+ if(print) return line+bars+msg+paired;
+ let details='';
+ if(m) details=table(['检索策略','平均证据覆盖率','全部证据命中率'],Object.entries(z.by_agent).map(([s,v])=>[label(s),pct(v.coverage),pct(v.full)]));
+ else if(k!=='matched'){
+  details=table(['系统',...(x?['依据到达','动作正确']:[]),'格式不合格','宽松通过率','输入 token','输出 token'],Object.entries(z.by_agent).map(([s,v])=>[label(s),...(x?[pct(v.hit),pct(v.action)]:[]),v.invalid,pct(v.relaxed),v.prompt_tokens,v.output_tokens]))+
+  '<p class="note">宽松通过率只用于排查格式损失，允许首个选项字母后附文字。正式判分只接受单个大写字母，可带圆括号、空白或末尾句点。Token 为各框架报告的合计量，未按耗时排名。</p>';
+ }
+ const breakdown=table(['分组','题数',...Object.keys(z.by_agent).map(label)],Object.entries(z.groups||z.category).map(([g,v])=>[group[g]||('类别 '+g),v.n,...Object.keys(z.by_agent).map(s=>pct(v[s]))]));
+ return line+bars+msg+paired+'<h3>分组与诊断</h3>'+breakdown+details;
+}
+const controls=['suite','rival','filter','search'];
+function detail(r){
+ const s=r.agents.shengsheng;
+ const badge=s.success?'<span class="good">生生通过</span>':'<span class="bad">'+(!s.hit?'缺依据':!s.choice?'格式不合格':'动作错误')+'</span>';
+ return '<details class="row"><summary><span>'+esc(group[r.group]||r.group)+'</span><code>'+esc(r.id)+'</code>'+badge+'</summary>'+
+ '<p>目标 '+esc(r.target)+(r.support?'　有效依据 '+esc(r.support):'')+'</p>'+
+ table(['配置','模型原答','送入记录 ID','通过','输入 token'],Object.entries(r.agents).map(([k,a])=>[N[k],'<code class="raw">'+esc(JSON.stringify(a.text))+'</code>',esc(a.refs.join(' / ')||'无'),a.success?'是':'否',a.input_tokens]))+'<p class="note">Pi 修正后的原答 <code>'+esc(JSON.stringify(r.pi_corrected))+'</code>。事后识别的选项为 '+Object.entries(r.diagnostic).map(([key,v])=>N[key]+' '+esc(v.choice||'无')+(v.success?'（通过）':'（未通过）')).join('、')+'。</p></details>';
+}
+function filterList(){
+ const [suite,rival,cond,search]=controls.map(k=>$(k).value);
+ const view=cases.filter(c=>{
+   const s=c.agents.shengsheng,r=c.agents[rival];
+   if(!r || (suite&&c.suite!==suite)||!c.id.toLowerCase().includes(search.toLowerCase()))return false;
+   const outcomes={win:s.success&&!r.success,lose:!s.success&&r.success,both:!s.success&&!r.success,
+    pass:s.success&&r.success,miss:!!c.support&&!s.hit,seen:!!c.support&&s.hit&&!s.action,format:!s.choice};
+   return !cond||outcomes[cond];
+ });
+ $('count').textContent='筛出 '+view.length+' / '+cases.length+' 题。查表只参加自建题。';
+ $('list').innerHTML=view.length?view.map(detail).join(''):'<p>没有符合条件的题目。</p>';
+}
+function sync(read){
+ let params=new URLSearchParams(location.hash.slice(1));
+ if(read) for(const k of controls){
+  let v=params.get(k)|| (k==='rival'?'langchain':'');
+  $(k).value=v;
+  if($(k).selectedIndex===-1) $(k).selectedIndex=0;
+ }
+ const focus=Object.hasOwn(T,params.get('view'))?params.get('view'):'updates';
+ if(read){
+  for(const b of $('switch').children)b.setAttribute('aria-pressed',String(b.dataset.id===focus));
+  $('live').innerHTML=panel(focus);
+ }
+ filterList();
+}
+function update(k){
+ const params=new URLSearchParams(location.hash.slice(1));
+ params.set('view',k||params.get('view')||'updates');
+ for(const f of controls) if($(f).value) params.set(f,$(f).value); else params.delete(f);
+ if(k) location.hash=params.toString();
+ else {history.replaceState(null,'','#'+params.toString());filterList();}
+}
+for(const [key,label] of Object.entries(T)){
+ const b=document.createElement('button');b.textContent=label;b.dataset.id=key;b.onclick=()=>update(key);$('switch').append(b);
+}
+for(const id of controls)$(id).addEventListener('input',()=>update());
+window.addEventListener('hashchange',()=>sync(true));
+const p=strong.pairs.lookup, ctrl=strong.by_agent.lookup, us=primary.by_agent.shengsheng;
+$('control').innerHTML=table(['配置','通过数','通过率','输入 token','格式不合格'],[['生生',us.correct,pct(us.score),us.prompt_tokens,us.invalid],['LangChain 查表',ctrl.correct,pct(ctrl.score),ctrl.prompt_tokens,ctrl.invalid]])+
+ '<p>生生对查表单独赢 '+p.wins+' 题，平 '+p.ties+' 题，输 '+p.losses+' 题。加入这个对照后，相对最强配置的差值区间为 '+ci(strong.gap_ci)+' 个百分点。</p>';
+const sensitivity=R.option_check, decision=sensitivity.updates.marked;
+$('option').innerHTML=table(['系统','自建更新','BBH','BFCL 路由','等候选数'],Object.keys(decision.by_agent).map(name=>[N[name],...['updates','bbh','bfcl_route','matched'].map(k=>{
+ const rec=sensitivity[k].marked, item=rec.by_agent[name];
+ return item?item.correct+' / '+rec.n:'未测';
+})]))+'<p class="callout">自建题按选项识别后，生生对最强对照（'+title(decision,false)+'）的分差为 <b>'+pp(decision.gap_pp)+' 个百分点</b>，95% 区间 '+ci(decision.gap_ci)+'。同一批题中，只用原来的三组框架对照，分差则为 '+pp(sensitivity.updates.without_lookup.gap_pp)+' 个百分点。</p>'+
+'<p class="note">修正后仍严格只认字母时，Pi 在自建、BBH、BFCL 路由分别通过 '+['updates','bbh','bfcl_route'].map(k=>sensitivity[k].strict.by_agent.pi.correct+'/'+sensitivity[k].strict.n).join('、')+'。原始分数和修正复跑分开存档。</p>';
+const losses=R.audit.delivery;
+$('loss').innerHTML='<h3>64 道自建题的失败位置</h3>'+table(['配置','未见依据','见到但格式错','格式对但答错','通过','曾见失效记录'],Object.keys(primary.by_agent).map(k=>{
+ const v=losses[k];return [N[k],v.missing||0,v.format||0,v.wrong_action||0,v.passed||0,v.stale_present||0];
+}))+'<p class="note">此处仍按首轮严格判分。前四个数字互斥。“曾见失效记录”单独统计，即使同时看到最新版本也算。</p>';
+const d=R.depth;
+$('depth').innerHTML=table(['最多读几条','命中任一','命中率','找齐率','平均字符'],Object.entries(d.depths).map(([k,x])=>[k,x.any_hit+' / '+d.n,pct(100*x.any_hit/d.n),pct(100*x.all_hit/d.n),Math.round(x.characters/d.n)]));
+const a=ablation.counts;
+$('ablation').innerHTML=table(['选取依据的方法','命中数','依据到达率'],[['直接按词排序',a.unversioned],['以最后到达为准',a.last_arrival],['最高版本后按词排序',a.versioned],['按明确的键查最高版本',a.structured_lookup]].map(([s,n])=>[s,n+' / '+a.n,pct(100*n/a.n)]));
+$('print').innerHTML=Object.keys(T).map(k=>panel(k,true)).join('');
+sync(true);
+</script>
+</body></html>

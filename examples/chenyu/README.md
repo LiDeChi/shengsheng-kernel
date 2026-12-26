@@ -37,11 +37,11 @@ python -m examples.chenyu.reader /tmp/chenyu.html
 - `exchange` 把局部世界消息写到输出目录的 `article.request.json` 和 `transfer.request.json`。独立作者读完各次请求后以临时文件原子改名交回对应的 `article.reply.md`、`transfer.reply.md`。每次最多等待 30 分钟。仅当修订稿与[第二轮盲审](evaluation/second_reviews.json)中的 SHA-256 相符，才会请求 `final.reply.md`。其他新稿直接展示其修订版，不套用旧复审意见。初稿固定为第一轮所审的存档。
 - `openai` 可用 `SHENGSHENG_API_KEY`、`SHENGSHENG_MODEL` 和可选的 `SHENGSHENG_BASE_URL` 发送相同局部材料给自选兼容服务。该模式会外发请求，本次未使用。只切换写作，书案调度和感知策略仍是确定性程序。
 
-本次两位作者和两轮各四席均由独立 Codex 会话担任。第一轮主笔现场接收修订和迁移请求。第二轮复核时仅在两份旧请求逐字节一致后回送已有答稿，再由同一位陈隅接收新的复核请求。内核没有外部会话的计费收据。适配器的零 token 字段无法代表写作总成本。没有运行外部 social-operation 仓库或发布内容。
+两位作者、最初两轮审稿及后续定稿复核的每轮四席，均由独立 Codex 会话担任。第一轮主笔现场接收修订和迁移请求。第二轮复核时仅在两份旧请求逐字节一致后回送已有答稿，再由同一位陈隅接收新的复核请求。内核没有外部会话的计费收据。适配器的零 token 字段无法代表写作总成本。没有运行外部 social-operation 仓库或发布内容。
 
 ## 证据与反例
 
-[初稿](creator/draft.md)、[对照稿](evaluation/control.md)使用[同一约稿](creator/brief.md)。[第一轮](evaluation/reviews.json)四席都选了对照稿。[修订稿](creator/article.md)再与原对照稿盲评，新四席中三席仍选对照。两次改动可从[调查记录](creator/history.jsonl)和[主笔取舍](creator/journal.jsonl)追溯。作者写第二篇时已见[检验预期](creator/expectations.json)，定稿没有再次盲评。
+[初稿](creator/draft.md)、[对照稿](evaluation/control.md)使用[同一约稿](creator/brief.md)。[第一轮](evaluation/reviews.json)四席都选了对照稿。[修订稿](creator/article.md)再与原对照稿盲评，新四席中三席仍选对照。两次改动可从[调查记录](creator/history.jsonl)和[主笔取舍](creator/journal.jsonl)追溯。作者写第二篇时已见[检验预期](creator/expectations.json)，后续[定稿盲评](../../research/chenyu.md)中两席选陈隅，两席选对照。
 
 [成对评测](evaluation/README.md)把同一批 12 案、每组 41 窗送入两个独立 body。采用历史纠正后，应安静时打扰从 4/8 降为 2/8，纠正后重犯从 2/2 降为 0/2，明确求助都答了 2/2。该帮却沉默从 0/4 升为 1/4。检查 `changed-need`，当需求改变而动作相同时，旧纠正会压住帮助。只用固定案例与模拟点击，无法证明真人理解改善或作者质量提高。
 
