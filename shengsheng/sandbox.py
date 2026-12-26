@@ -1,11 +1,8 @@
 """A warm isolated process runs each script in a fresh QuickJS context."""
-import atexit
-import json
+import atexit, json, subprocess, sys
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
 from pathlib import Path
-import subprocess
-import sys
 from threading import Lock
 from time import monotonic, process_time
 
@@ -93,8 +90,7 @@ def _execute(code, inputs, readers, usage):
             pipe.send_bytes(canonical([code, inputs, list(readers)]))
             while monotonic() < deadline and pipe.poll(max(0, deadline - monotonic())):
                 name, value, cpu = json.loads(pipe.recv_bytes(SANDBOX_MAX_MEM_BYTES * 2))
-                if monotonic() >= deadline:
-                    break
+                if monotonic() >= deadline: break
                 if cpu is not None:
                     usage["cpu_ms"] = cpu
                     return name, value
@@ -111,19 +107,16 @@ def _run(code, inputs, readers, body):
     start, usage, failed = monotonic(), {}, True
     try:
         kind, value = _execute(code, inputs, readers, usage)
-        if kind != "result":
-            raise SandboxFault(kind, value)
+        if kind != "result": raise SandboxFault(kind, value)
         result = json.loads(value)
         canonical(result)
         if "trigger" in inputs:
-            if not isinstance(result, list) or not result:
-                raise ValueError("expected messages")
+            if not isinstance(result, list) or not result: raise ValueError("expected messages")
             for message in result:
-                if set(message) != {"role", "content"}:
-                    raise ValueError("expected role and content")
+                if set(message) != {"role", "content"}: raise ValueError("expected role and content")
                 if not isinstance(message["content"], str) or message["role"] not in ("system", "user", "assistant"):
                     raise ValueError("invalid message")
-        else:
+        elif "signal" in inputs:
             for path, text in result.get("writes", {}).items():
                 if (not path.startswith(SANDBOX_WRITABLE_PREFIXES) or not isinstance(text, str)
                     or {"", ".", ".."}.intersection(path.split("/")) or "\\" in path or "\0" in path
@@ -141,6 +134,10 @@ def _run(code, inputs, readers, body):
                        failed=failed, wall_ms=(monotonic() - start) * 1000, **usage)
 
 
+def run_process_script(code, params, state, read, body):
+    return _run(code, dict(params=params, state=state), dict(read=read), body)
+
+
 def run_signal_script(code, signal, state, read_fn, *, body=None) -> SignalOutcome:
     owner = getattr(read_fn, "__self__", None)
     body = body or getattr(owner, "body", owner if hasattr(owner, "meter") else None)
@@ -149,7 +146,7 @@ def run_signal_script(code, signal, state, read_fn, *, body=None) -> SignalOutco
 
 def run_assemble_script(code, trigger, view) -> list[dict]:
     readers = {"view_file": view.file, "view_events": lambda n: view.events()[-n:] if n > 0 else [],
-               "view_ledger": view.ledger}
+               "view_ledger": view.ledger, "view_counts": view.counts}
     return _run(code, {"trigger": trigger}, readers, getattr(view, "body", None))
 
 

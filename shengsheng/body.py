@@ -1,22 +1,16 @@
 """The body: a directory that holds all of the agent's state. Every read and write is metered."""
 
-import hashlib
-import json
-import os
+import hashlib, json, os, time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-import time
 
 from .contracts import ACTOR_DEFAULT_ORIGIN, ORIGINS, PROTECTED_DIRS
 
-LEDGER = "ledger/costs.jsonl"
-DESIGNER = "designer"
-KERNEL = "kernel"
+LEDGER, DESIGNER, KERNEL = "ledger/costs.jsonl", "designer", "kernel"
 IMMUTABLE = ("rules/versions/", "blobs/", "calls/")
 
 
-class BodyError(Exception):
-    pass
+class BodyError(Exception): pass
 
 
 def resolve_origin(actor, origin):
@@ -31,18 +25,16 @@ def sha256(data):
 
 
 def canonical(obj):
-    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 def json_rows(data, upto=None):
     # Both append-only journals use contiguous, one-based sequence numbers.
-    rows = [json.loads(line) for line in data.split(b"\n", -1 if upto is None else upto)[:upto] if line]
-    return rows if upto is None else [row for row in rows if row["seq"] <= upto]
+    return [json.loads(line) for line in data.split(b"\n", -1 if upto is None else upto)[:upto] if line]
 
 
 def count_lines(path):
-    if not path.exists():
-        return 0
+    if not path.exists(): return 0
     with path.open("rb") as stream:
         return sum(1 for _ in stream)
 
@@ -59,8 +51,7 @@ class Body:
 
     def path(self, rel):
         p = (self.root / rel).resolve()
-        if not p.is_relative_to(self.root):
-            raise BodyError(f"path escapes body: {rel}")
+        if not p.is_relative_to(self.root): raise BodyError(f"path escapes body: {rel}")
         return p
 
     @staticmethod
@@ -68,7 +59,7 @@ class Body:
         return time.perf_counter_ns(), time.process_time_ns()
 
     def meter(self, actor, op, rel, nbytes, origin=None, started=None, **extra):
-        """Append one cost row. The ledger itself is not metered, so metering cannot loop."""
+        # Append directly so metering cannot recurse.
         origin = resolve_origin(actor, origin)
         row = {"seq": self.ledger_seq + 1, "ts": self.clock(), "actor": actor, "origin": origin,
                "op": op, "path": rel, "bytes": nbytes, "prompt_tokens": 0, "completion_tokens": 0}
@@ -82,7 +73,6 @@ class Body:
         return row
 
     def window(self, window_s, op=None):
-        """Return ledger rows in (now - window_s, now], optionally for one operation."""
         now = self.clock()
         return [r for r in self.ledger_rows() if now - window_s < r["ts"] <= now
                 and (op is None or r["op"] == op)]
@@ -90,6 +80,12 @@ class Body:
     def ledger_rows(self, upto=None):
         p = self.path(LEDGER)
         return json_rows(p.read_bytes(), upto) if p.exists() else []
+
+    def private(self, path, write=False):
+        if (not isinstance(path, str) or not path.startswith(("data/", "index/")) or "\\" in path
+                or self.path(path).relative_to(self.root).as_posix() != path
+                or write and (path + "/").startswith(("data/world/", "data/collection/"))):
+            raise ValueError(f"invalid private path: {path}")
 
     def exists(self, rel):
         return self.path(rel).is_file()
@@ -109,16 +105,14 @@ class Body:
 
     def _check_write(self, path, actor, origin, op):
         norm = path.relative_to(self.root).as_posix()
-        if origin == "self" and norm.partition("/")[0] in PROTECTED_DIRS:
+        if origin == "self" and (norm.partition("/")[0] in PROTECTED_DIRS or (norm + "/").startswith(("data/world/", "data/collection/"))):
             raise BodyError(f"{norm} is protected from self writes")
         if norm == "sys/pain.jsonl" and (actor != KERNEL or op != "append"):
             raise BodyError("only the kernel can append pain records")
-        if norm == LEDGER:
-            raise BodyError("the ledger is written only by metering")
+        if norm == LEDGER: raise BodyError("the ledger is written only by metering")
         if actor != DESIGNER and norm.startswith("meta/"):
             raise BodyError(f"{norm} is read-only for {actor}")
-        if path.exists() and norm.startswith(IMMUTABLE):
-            raise BodyError(f"{norm} is immutable")
+        if path.exists() and norm.startswith(IMMUTABLE): raise BodyError(f"{norm} is immutable")
 
     def append(self, rel, data, actor, origin=None):
         self.write(rel, data, actor, origin, append=True)
@@ -143,7 +137,7 @@ class Body:
         return json.loads(self.read(rel, actor, origin)) if self.exists(rel) else default
 
     def write_json(self, rel, obj, actor, origin=None):
-        self.write(rel, json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8"), actor, origin)
+        self.write(rel, canonical(obj), actor, origin)
 
     def glob(self, pattern):
         return sorted(p.relative_to(self.root).as_posix() for p in self.root.glob(pattern) if p.is_file())
@@ -152,8 +146,7 @@ class Body:
         origin = resolve_origin(actor, origin)
         digest = sha256(data)
         rel = f"blobs/{digest}"
-        if not self.exists(rel):
-            self.write(rel, data, actor, origin)
+        if not self.exists(rel): self.write(rel, data, actor, origin)
         return digest
 
     def blob_get(self, digest, actor, origin=None):

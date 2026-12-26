@@ -80,37 +80,131 @@
       "kind": "inbox"
     }
   ],
-  "body_tool": {
-    "type": "function",
-    "function": {
-      "name": "body_write_or_evolve",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "writes": {
-            "type": "object",
-            "additionalProperties": {
+  "private_tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "body_read",
+        "description": "Read data/ or index/ text, optionally path#Lstart-Lend.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "body_run_process",
+        "description": "Run a data/*.js body with params, read(pointer), state or a JSON {mode:model,brief,pointers,steps:[text]}. Return {states:{name:probability},residual,pointer} with mass 1 to signal above params.threshold. Set interval_s for recurring JS.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "template_path": {
               "type": "string"
             },
-            "description": "data/ or index/ path to text"
+            "params": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "number"
+              }
+            },
+            "output_path": {
+              "type": "string"
+            }
           },
-          "next_timer_s": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 86400
+          "required": [
+            "template_path",
+            "params",
+            "output_path"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "world_fetch",
+        "description": "Fetch an allowed public HTTPS text into data/world/<slug>.md.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string"
+            },
+            "slug": {
+              "type": "string"
+            }
           },
-          "expectation": {
-            "type": "object",
-            "properties": {
-              "target": {
+          "required": [
+            "url",
+            "slug"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "body_write_or_evolve",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "writes": {
+              "type": "object",
+              "additionalProperties": {
                 "type": "string"
               },
-              "expected_signal": {
-                "type": "string"
+              "description": "data/ or index/ path to text"
+            },
+            "next_timer_s": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 86400
+            },
+            "expectation": {
+              "type": "object",
+              "properties": {
+                "target": {
+                  "type": "string"
+                },
+                "expected_signal": {
+                  "type": "string"
+                }
               }
             }
           }
-        }
+        },
+        "description": "Stage files and timers. data/listener.json holds {brief,pointers} with optional #Lstart-Lend slices. data/on_signal.js gates signal.upward_signal via {wake,next_timer_s}."
+      }
+    }
+  ],
+  "signal_tool": {
+    "type": "function",
+    "function": {
+      "name": "upward_signal",
+      "description": "For deeper work or missing information send a brief request to the background mind. Also answer the user in text.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "request": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "request"
+        ],
+        "additionalProperties": false
       }
     }
   }

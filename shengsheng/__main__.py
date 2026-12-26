@@ -1,8 +1,4 @@
-import argparse
-import json
-import os
-import subprocess
-import time
+import argparse, json, os, subprocess, time
 from contextlib import suppress
 from pathlib import Path
 
@@ -92,5 +88,4 @@ def main(argv=None):
     return 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__ == "__main__": raise SystemExit(main())

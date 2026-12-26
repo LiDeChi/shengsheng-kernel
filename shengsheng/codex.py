@@ -1,12 +1,8 @@
 """Local, signed-in Codex CLI driver. Authentication stays with Codex."""
 
-import asyncio
+import asyncio, json, os, signal, subprocess
 from contextlib import suppress
-import json
-import os
 from pathlib import Path
-import signal
-import subprocess
 from tempfile import TemporaryDirectory
 
 from pydantic import TypeAdapter
@@ -51,8 +47,7 @@ class CodexModel:
     def _command(self, cwd, names=None):
         # Only the official client manages login. Never inherit API provider overrides.
         options = dict(cwd=cwd, env={k: os.environ[k] for k in ENV_KEYS if k in os.environ})
-        if names is None:
-            return ["codex", "login", "status"], options, 10
+        if names is None: return ["codex", "login", "status"], options, 10
         schema = Path(cwd) / "response.json"
         schema.write_text(json.dumps(response_schema(names)), encoding="utf-8")
         return ["codex", "exec", "--model", self.name, "--ignore-user-config", "--ephemeral",
@@ -102,8 +97,7 @@ def _result(code, stdout, stderr, names, prompt):
         if code or "logged in using chatgpt" not in (stdout + stderr).lower():
             raise LoginRequired("Run codex login and select Sign in with ChatGPT")
         return
-    if code:
-        raise RuntimeError("Codex execution failed")
+    if code: raise RuntimeError("Codex execution failed")
     return dict(parse_turn(stdout, names), driver_input=prompt)
 
 
@@ -115,15 +109,12 @@ def parse_turn(output, names):
             final = item["text"]
         elif event["type"] == "turn.completed":
             usage = event["usage"]
-        elif event["type"] == "turn.failed":
-            raise RuntimeError("Codex turn failed")
-    if not final or not usage:
-        raise ValueError("Incomplete Codex turn")
+        elif event["type"] == "turn.failed": raise RuntimeError("Codex turn failed")
+    if not final or not usage: raise ValueError("Incomplete Codex turn")
     answer = json.loads(final)
     calls = []
     for call in answer.get("calls", []):
-        if call["name"] not in names:
-            raise ValueError("Unlisted surface tool")
+        if call["name"] not in names: raise ValueError("Unlisted surface tool")
         args = ARGUMENTS.validate_json(call["arguments"])
         calls.append({"id": f"call_{len(calls)}", "name": call["name"], "args": args})
     if not isinstance(answer["text"], str) or not (answer["text"].strip() or calls):

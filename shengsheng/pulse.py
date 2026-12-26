@@ -1,8 +1,5 @@
 # Pulse inputs are metric maps, with numeric or {value, culprits} entries.
-import json
-import math
-import statistics
-import sys
+import json, math, statistics, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,6 +71,8 @@ def format_agent_pulse(latest):
     metrics = {k: latest.get("metrics", {}).get(k, MISSING) for k in SPEC["metrics"]}
     statuses = [row["status"] for row in metrics.values()]
     lines = [f"GREEN {statuses.count('GREEN')} MISSING {statuses.count('MISSING')}"]
+    if "busy_409_pct" in latest:
+        lines.append(f"busy_409={latest['busy_409_pct']}% requests={latest['desk_turns']}")
     if latest.get("gate_failed"):
         lines.append(f"GATE FAILED net={latest['net_loc']} outside={latest['out_of_scope']} frozen={latest['frozen_changes']}")
     for name, row in metrics.items():

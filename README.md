@@ -61,13 +61,62 @@ BECOMING_DESK=1 BECOMING_LINK_FILE="$HOME/.shengsheng/freestyle.json" bash start
 
 第一次连接会绑定本机工作区，每个工作区使用独立 body。控制面板的采集开关作用于整个心智，历史与回合清单按项目隔离。关闭采集影响之后的输入，已有记录保留供重放。开启共享时仅接收默认项目的组件读数。配对模式也会轮询定时和文件触发器，暂停后停止轮询。
 
-在 Freestyle 发一条消息，打开上下文面板查看调用编号、各通道入选条数和字符数。停止 desk 后可执行 `python3 -m shengsheng replay 000001` 查看对应的上下文。Echo 只返回内容摘要。生成交互组件需要支持工具调用的模型，启用远程模型时会向该服务发送组装后的内容和工具定义。每轮完成后一次性返回正文与工具请求。
+在 Freestyle 发一条消息，打开上下文面板查看调用编号、各通道入选条数和字符数。停止 desk 后可执行 `python3 -m shengsheng replay 000001` 查看对应的上下文。Echo 只返回内容摘要。生成交互组件需要支持工具调用的模型，启用远程模型时会向该服务发送组装后的内容和工具定义。正文通过 SSE 发送，最终事件附带工具请求。
 
-## 测试
+## 前台与后台
+
+在配对命令的 `desk` 前加 `--evolve`，允许主心智写入简报、设置门控并使用内部工具。HTTP 的 `op="turn"` 总是走前台。OpenAI 兼容接口的前台优先用 `SHENGSHENG_LISTENER_MODEL`，未设置时沿用主模型。前台按 SSE 逐段发送 `content_delta`，最后发送带清单的 `done`。Echo 和订阅 CLI 在拿到完整结果时发一段。用户输入以 `human` 记入事件链，同一项目重复提交同一 `requestId` 和内容可复用结果。只有显式 `op="control", action="veto"` 会取消正在运行的推理并停用自设触发器。
+
+主心智用 `body_write_or_evolve` 写入 `data/listener.json`。以下示例授权读取一段文本。
+
+```json
+{"brief":"依据授权资料回复。资料不足时请求后台查阅。","pointers":["data/notes.md#L2-L4"]}
+```
+
+行号从 1 起，两端均包含。允许规范的 `data/` 和 `index/` 文件路径。预置简报后，前台只收到简报、解引用的片段和本次用户输入，只能调用 `upward_signal({"request":"…"})`。没有简报时先用当前桌面请求中允许采集的通道与界面工具。直接调用 Python 的 `Desk.turn` 时，评测器可以省略 `op`，在尚未配置前台且后台空闲时直接测试主心智。
+
+`data/on_signal.js` 可以读取 `signal.upward_signal`、`signal.project`、`signal.call_id` 和原始人类事件序号 `signal.event`。返回 `{wake:true}` 立即排队，`{wake:false,next_timer_s:30}` 保留原信号并延时 30 秒，`{wake:false}` 只处理本地状态。没有门控脚本时上行信号直接排队。调度器在后台空闲且到期时处理 `wake/signals.jsonl`，普通发话不会取消前一轮。
+
+后台只可向对应项目投递已提供的界面工具。动作保存在 `desk/outbox.json`。轮询 `op="state"` 时，`outbox` 给出新增的 `{project,callId,actions}`，`cursor` 是该项目的下次起点。客户端可显式传入上次的 `cursor`，用 0 重读，省略则沿用本次服务进程内该项目的轮询进度。`mindStatus` 包含 `residuals`、`channels`、`listener` 指针和 `recentActions`。
+
+## 派生进程、文件账单与外部输入
+
+主心智可调用 `body_run_process(template_path, params, output_path)`。模板和输出是不同的 `data/` 文件，`params` 为有限数值字典。工具返回输出路径，可在同一轮用 `body_read(path)` 读取，也可用行号指针。常规私有写入在回合结束时提交，已成功抓取的网页及已完成的进程输出各自即时归档。
+
+- `.js` 模板是 QuickJS 函数体。常驻工作进程使用独立上下文，提供 `params`、上次 JSON 输出 `state` 和 `read(pointer)`。`interval_s` 大于 0 时每次到期在 tick 执行，按同一输出路径重新运行并设为 0 可停止周期执行。状态解释器返回 `{states:{a:0.4},residual:0.6,pointer:"data/raw#L1-L3"}` 时，每个概率须在 0 到 1 之间，概率之和加残差须为 1。残差从阈值以内升至 `params.threshold` 以上时，内核将原始指针和残差排队。默认阈值为 1。
+- JSON 模板如 `{"mode":"model","brief":"整理局部资料","pointers":["data/worlds/a/raw#L1-L2"],"steps":["提取事实","写出结果"]}`。每次执行独立组装上下文，只读授权片段，逐步累积本次对话，最后一条回复写到输出路径。步骤为 1 至 8 个字符串。位于 `data/worlds/<id>/` 的模板只能引用该目录内的文件。子代理没有父级工具。
+- 默认组装和定时唤醒附带原始资源消耗及 `files[path].write/read`。自定义组装脚本可调用 `view_counts()`。只有主心智组装或显式读取数据文件计入采纳，前台、派生进程、门控、轮询和离线重放的读取均排除。
+- `world_fetch(url, slug)` 接受公开 HTTPS 文本，原始 UTF-8 字节按 `env` 写入 `data/world/<slug>.md`。默认主机为 `docs.python.org`、`www.rfc-editor.org`、`developer.mozilla.org`、`www.w3.org`。操作者可用 `SHENGSHENG_WORLD_HOSTS` 覆盖为逗号分隔的可信主机全名。仅允许 443 端口、直连已解析的公网地址和 GET，不跟随重定向。总超时 8 秒，响应上限 512 KiB。网页原文作为数据保留。
+
+## 收藏与验收
+
+在已有的 Desk 认证、工作区、项目、`mindId` 与版本字段之外，收藏请求增加以下字段。额外的实例属性也会保留。
+
+```json
+{
+  "op": "favorite",
+  "object": {
+    "object_id": "item-1",
+    "type": "person",
+    "appearance": "外形描述",
+    "spec_path": "data/worlds/a/agent.json",
+    "source_work": "work-1",
+    "history_pointer": "data/worlds/a/history.md#L2-L5"
+  }
+}
+```
+
+`state.favorites` 返回本项目的实例。使用 `{"op":"favorite","object_id":"item-1","favorite":false}` 移出持久库。未收藏的对象不会自动入库。网页、进程输出和收藏变更都由事件链绑定 `calls/requests/` 收据与 `blobs/` 快照。离线 `replay_all(kernel, artifacts)` 在核验成功后将还原的文件字节填入传入的空字典，保留现场文件不变。取消收藏会移除当前实例，历史快照仍用于回放。旧版 v1 计费与撤销迁移已移除。
 
 ```sh
-python3 -m unittest discover -s tests -t .
+python3 -m unittest
+python3 scripts/check_growth.py
+# 源码提交后，追加本地实测记录
+python3 scripts/check_growth.py --publish
+python3 -m shengsheng pulse --agent
 ```
+
+`pulse` 读取最新记录。上述本地检查复用仓库行数和提示词规则，检查冻结文件哈希与 0444 权限，在本机通过 HTTP 发送 12 个前台请求并校验阻塞中的后台任务。它使用本地模型和网页测试服务，不衡量公网延迟。Git 不保存普通文件的只读位，新检出环境需要恢复两份冻结文件的 0444 权限。
 
 ## 双臂评测
 

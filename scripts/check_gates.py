@@ -35,6 +35,20 @@ def loc(source):
     return sum(bool(line.strip()) and not line.lstrip().startswith(("#", "//")) for line in source.splitlines())
 
 
+def violations(sources, code_paths, prompts):
+    def matches(paths, pattern):
+        return [f"{p}:{n}" for p in sorted(paths) for n, line in enumerate(sources[p].splitlines(), 1)
+                if re.search(pattern, line, re.I)]
+    mocks = matches(code_paths, r"unittest\.mock|from\s+unittest\s+import\s+mock")
+    hints = matches(prompts, HINTS)
+    for node in ast.parse(sources.get("shengsheng/kernel.py", "")).body:
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "DEFAULT_IDENTITY":
+            prompt = ast.literal_eval(node.value)
+            if len(prompt) > SPEC["metrics"]["agent.hint_violations"]["max_sys_prompt_chars"] or re.search(HINTS, prompt, re.I):
+                hints.append(f"shengsheng/kernel.py:{node.lineno}")
+    return mocks, hints
+
+
 def scan(ticket, base, head, eval_loc=None, rework_rounds=0):
     limits = SPEC["metrics"]["agent.kernel_loc"]
     cap, scope = SCOPES[ticket]
@@ -71,16 +85,7 @@ def scan(ticket, base, head, eval_loc=None, rework_rounds=0):
         if other_tests(git("show", f"{base}:tests/test_kernel.py"), old) != other_tests(sources["tests/test_kernel.py"], new):
             outside.append("tests/test_kernel.py")
 
-    def matches(paths, pattern):
-        return [f"{p}:{n}" for p in sorted(paths) for n, line in enumerate(sources[p].splitlines(), 1)
-                if re.search(pattern, line, re.I)]
-    mocks = matches(kernel | tests, r"unittest\.mock|from\s+unittest\s+import\s+mock")
-    hints = matches(prompts, HINTS)
-    for node in ast.parse(sources.get("shengsheng/kernel.py", "")).body:
-        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "DEFAULT_IDENTITY":
-            prompt = ast.literal_eval(node.value)
-            if len(prompt) > SPEC["metrics"]["agent.hint_violations"]["max_sys_prompt_chars"] or re.search(HINTS, prompt, re.I):
-                hints.append(f"shengsheng/kernel.py:{node.lineno}")
+    mocks, hints = violations(sources, kernel | tests, prompts)
     coordinates = [f"{p}:{n:+}" for p, n in delta.items()] + outside + frozen
     readings = {"agent.kernel_loc": dict(value=total, culprits=coordinates), "agent.rework_rounds": rework_rounds,
                 "agent.mock_leak_rate": dict(value=len(mocks) / max(1, len(kernel | tests)), culprits=mocks),

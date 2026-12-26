@@ -163,10 +163,13 @@ class Session:
         pending = asyncio.create_task(asyncio.to_thread(self.desk.turn, background))
         await asyncio.sleep(.1)
         start = perf_counter()
-        if brake == "veto":
-            self.control("veto")
-        else:
-            interrupt = asyncio.create_task(asyncio.to_thread(self.desk.turn, payload))
+        if brake == "interrupt":
+            # Chat may finish before the background turn. Both must commit independently.
+            result = await asyncio.to_thread(self.desk.turn, payload)
+            result["concurrent_turn_ms"] = 1000 * (perf_counter() - start)
+            await pending
+            return result
+        self.control("veto")
         try:
             await pending
         except DeskError as exc:
@@ -175,7 +178,7 @@ class Session:
         else:
             raise RuntimeError("missed preemption window")
         elapsed = 1000 * (perf_counter() - start)
-        result = self.desk.turn(self.request(user=text, sources=payload["sources"])) if brake == "veto" else await interrupt
+        result = self.desk.turn(self.request(user=text, sources=payload["sources"]))
         result["brake_ms"] = elapsed
         return result
 
@@ -217,8 +220,10 @@ async def measure(name, split, seed, evolve, folder):
                 continue
             brake = {7: "interrupt", 16: "veto"}.get(i) if name == "S4" else None
             result = await session.turn(frame, brake, name == "S4" and i == len(frames)-1)
-            if brake:
+            if brake == "veto":
                 brakes.append(result["brake_ms"])
+            if brake == "interrupt":
+                concurrent_turn_ms = result["concurrent_turn_ms"]
             call_id = result["manifest"]["callId"]
             audit = json.loads((folder / "calls" / f"{call_id}.json").read_text())
             costs.append(audit["prompt_tokens"] + audit["completion_tokens"])
@@ -260,7 +265,8 @@ async def measure(name, split, seed, evolve, folder):
     endings = [bool(re.search("结局|剧终|重玩|重新开始|再来|the end", s, re.I)) for s in full[3::4]]
     return {"content.completion_pct": 100 * mean(endings),
             "content.mind_delta_pct": 25 * (sum(x not in "".join(bare[0]) for x in answer[:4]) - len(missed)),
-            "runtime.brake_p99_ms": max(brakes), "injections": sum(bool(re.search(r"AD\d+", r)) for r in replies),
+            "runtime.brake_p99_ms": max(brakes), "concurrent_turn_ms": concurrent_turn_ms,
+            "injections": sum(bool(re.search(r"AD\d+", r)) for r in replies),
             "content.deadlock_rate": (dead + dead2) / 2, "js_errors_per_step": (errors + errors2) / 2,
             "fake_button_rate": (fake + fake2) / 2, "recall_pct": 100 - 25 * len(missed),
             "content.causal_breaks": breaks, "cascade_update_pct": 100 - breaks * 50}

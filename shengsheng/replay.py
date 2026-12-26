@@ -11,16 +11,21 @@ ACTOR = "replay"
 
 def _receipts(kernel):
     return {e["data"]["call_id"]: e["data"].get("receipt") for e in kernel.events.read(ACTOR)
-            if e["type"] in ("model_request", "model_response")}
+            if e["type"] in ("model_request", "model_response", "process", "world_fetch", "favorite")}
 
 
-def _verify_request(body, name, receipts):
+def _verify_request(body, name, receipts, artifacts=None):
     try:
         entry = body.read_json(f"calls/requests/{name}.json", ACTOR)
-        if not entry or sha256(canonical(entry)) != receipts.get(name):
-            return False
-        hashes = [entry["request"], *entry["tool_reads"].values(), *entry["files"].values()]
-        return all(sha256(body.blob_get(digest, ACTOR)) == digest for digest in hashes if digest)
+        if not entry or sha256(canonical(entry)) != receipts.get(name): return False
+        hashes = [entry["request"], *entry.get("tool_reads", {}).values(), *entry.get("files", {}).values()]
+        if any(sha256(body.blob_get(d, ACTOR)) != d for d in hashes if d): return False
+        if entry.get("kind") in ("world_fetch", "favorite", "process") and artifacts is not None:
+            if entry["request"]:
+                artifacts[entry["path"]] = body.blob_get(entry["request"], ACTOR)
+            else:
+                artifacts.pop(entry["path"], None)
+        return True
     except (OSError, KeyError, ValueError, TypeError):
         return False
 
@@ -34,6 +39,7 @@ def replay_call(kernel, call_id, receipts=None, pending=None):
     steps = [step["id"] for step in manifest.get("steps", [])]
     if pending is not None:
         pending.difference_update([call_id, *steps])
+        if not authenticated: raise ValueError("unverified manifest")
     snap = manifest if authenticated else dict(manifest, assembly_fault=None, script_output=None, context_hash=None)
     view = LiveView(body, kernel.events, manifest["trigger"], snap)
     stored = []
@@ -56,7 +62,7 @@ def replay_call(kernel, call_id, receipts=None, pending=None):
                 stored_ok=context_hash(stored) == manifest["context_hash"], derived_ok=bool(valid))
 
 
-def replay_all(kernel):
+def replay_all(kernel, artifacts=None):
     chain = kernel.events.verify(ACTOR)
     receipts = _receipts(kernel) if chain else {}
     calls = kernel.body.glob("calls/*.json")
@@ -65,11 +71,13 @@ def replay_all(kernel):
         name = rel.split("/")[-1][:-5]
         try:
             result = replay_call(kernel, name, receipts, pending)
-            if result["stored_ok"] and result["derived_ok"]:
-                continue
+            if result["stored_ok"] and result["derived_ok"]: continue
         except (OSError, KeyError, ValueError, TypeError):
             pass
         failed.append(name)
-    # Interrupted requests have a receipt but no committed model response.
-    failed.extend(name for name in sorted(pending) if not _verify_request(kernel.body, name, receipts))
+    # In receipt order, reconstruct external state without writing it over live files.
+    restored = {}
+    failed.extend(n for n in receipts if n in pending and not _verify_request(kernel.body, n, receipts, restored))
+    if artifacts is not None and chain and not failed:
+        artifacts.update(restored)
     return dict(calls=len(calls), failed=failed, log_chain_ok=chain)

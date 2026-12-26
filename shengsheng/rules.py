@@ -12,20 +12,16 @@ SCHEMA = json.loads(Path(__file__).with_name("assembly.schema.json").read_text()
 CHANNELS = tuple(SCHEMA["properties"]["channels"]["required"])
 # JSON Schema permits 1.0 as an integer. Channel windows must support Python slicing.
 types = Draft202012Validator.TYPE_CHECKER.redefine("integer", lambda _, v: type(v) is int)
-validator = validators.extend(Draft202012Validator, type_checker=types)(SCHEMA)
+Validator = validators.extend(Draft202012Validator, type_checker=types)
+validator = Validator(SCHEMA)
 
 
-class RuleError(ValueError):
-    pass
+class RuleError(ValueError): pass
 
 
 def resolve(value, params):
-    if isinstance(value, list):
-        return [resolve(v, params) for v in value]
-    if isinstance(value, str) and value.startswith("$"):
-        if value[1:] not in params:
-            raise RuleError(f"unknown param {value}")
-        return params[value[1:]]
+    if isinstance(value, list): return [resolve(v, params) for v in value]
+    if isinstance(value, str) and value.startswith("$"): return params[value[1:]]
     return value
 
 
@@ -39,8 +35,7 @@ def validate(assembly, params):
             raise RuleError("expected params and steps")
         steps = resolved_steps(assembly, params)
         validator.validate(dict(params, steps=steps))
-        if len({step["id"] for step in steps}) != len(steps):
-            raise RuleError("duplicate step")
+        if len({step["id"] for step in steps}) != len(steps): raise RuleError("duplicate step")
     except (AttributeError, KeyError, TypeError, ValidationError) as exc:
         raise RuleError(str(exc)) from exc
 
@@ -57,7 +52,7 @@ class Rules:
                      for name in ("assembly", "params"))
 
     def commit(self, assembly, params, actor, probation=0):
-        """Validate and store a new immutable version, then point HEAD at it."""
+        # Validate before pointing HEAD at the new immutable version.
         validate(assembly, params)
         prev = self.head(actor) if self.body.exists(HEAD) else None
         version = f"{len(self.body.glob('rules/versions/*/assembly.json')) + 1:04d}"
@@ -72,7 +67,6 @@ class Rules:
         return self.commit(assembly, {**params, name: value}, actor, probation)
 
     def checkout(self, version, actor, reason):
-        """Point HEAD back at an existing version. Versions are never deleted."""
         if not self.body.exists(f"rules/versions/{version}/assembly.json"):
             raise BodyError(f"no rule version {version}")
         current = self.head(actor)

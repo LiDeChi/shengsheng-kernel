@@ -1,17 +1,13 @@
 """Model backends share the Desk's final text, deferred calls and usage envelope."""
 
-import asyncio
-import json
-import os
-from typing import Annotated
+import asyncio, json, os
 from urllib.parse import urlsplit
 
 import httpx
 import pydantic_ai
 from openai import AsyncOpenAI
-from pydantic import Field
-from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, ModelRetry, RunContext
-from pydantic_ai.messages import ImageUrl, ModelRequest, ModelResponse, SystemPromptPart, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults
+from pydantic_ai.messages import ImageUrl, ModelRequest, ModelResponse, SystemPromptPart, TextPart, TextPartDelta, UserPromptPart
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.tools import ToolDefinition
@@ -19,18 +15,15 @@ from pydantic_ai.toolsets import ExternalToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from tiktoken import get_encoding
 
-from .body import BodyError, canonical, sha256
+from .body import canonical, sha256
 from .pulse import SPEC
 
 INPUT_LIMIT = SPEC["metrics"]["runtime.dry_wake_pct"]["turn_token_cap"]
-BODY_TOOL_NAME = "body_write_or_evolve"
 
 
 class EchoModel:
     name = "echo"
-
-    def __init__(self):
-        self.calls = 0
+    calls = 0
 
     def complete(self, messages, tools=None):
         self.calls += 1
@@ -42,10 +35,8 @@ class EchoModel:
 
 def _message(message):
     role, content = message["role"], message["content"]
-    if role == "assistant":
-        return ModelResponse(parts=[TextPart(content)])
-    if role == "system":
-        return ModelRequest(parts=[SystemPromptPart(content)])
+    if role == "assistant": return ModelResponse(parts=[TextPart(content)])
+    if role == "system": return ModelRequest(parts=[SystemPromptPart(content)])
     if isinstance(content, list):
         content = [p["text"] if p["type"] == "text" else ImageUrl(url=p["image_url"]["url"]) for p in content]
     return ModelRequest(parts=[UserPromptPart(content)])
@@ -60,8 +51,6 @@ def count_prompt(messages, tools=None):
 
 
 class OpenAICompatModel:
-    """Pydantic AI tool runs against a configured OpenAI-compatible endpoint."""
-
     max_tokens = None
 
     def __init__(self, api_key=None, base_url=None, model=None, timeout=120):
@@ -76,78 +65,55 @@ class OpenAICompatModel:
     def complete(self, messages, tools=None, *, max_tokens=None):
         return asyncio.run(self.run(messages, tools, max_tokens=max_tokens))
 
-    async def run(self, messages, tools=None, *, read=None, evolve=None, record=None, max_tokens=None):
+    async def run(self, messages, tools=None, *, execute=None, record=None, delta=None, max_tokens=None):
         pydantic_ai.BANNER_ENABLED = False
+
         async def outgoing(request):
             payload = json.loads(request.content)
             if count_prompt(payload["messages"], payload.get("tools")) > INPUT_LIMIT:
                 raise ValueError("input exceeds local token ceiling")
-            if record:
-                record(dict(phase="request", request=payload))
+            if record: record(payload)
 
-        async def incoming(response):
-            if response.is_success:
-                await response.aread()
-                usage = response.json().get("usage") or {}
-                if record:
-                    record(dict(phase="response", prompt_tokens=usage.get("prompt_tokens", 0),
-                                completion_tokens=usage.get("completion_tokens", 0)))
+        async def stream(ctx, events):
+            async for event in events:
+                part, change = getattr(event, "part", None), getattr(event, "delta", None)
+                if isinstance(part, TextPart) and part.content:
+                    await asyncio.to_thread(delta, part.content)
+                if isinstance(change, TextPartDelta) and change.content_delta:
+                    await asyncio.to_thread(delta, change.content_delta)
 
-        functions = [tool["function"] for tool in tools or []]
-        external = [ToolDefinition(name=f["name"], parameters_json_schema=f.get("parameters", {}),
-                                   description=f.get("description")) for f in functions if f["name"] != BODY_TOOL_NAME]
-        hooks = dict(request=[outgoing], response=[incoming])
-        async with httpx.AsyncClient(follow_redirects=False, event_hooks=hooks, timeout=self.timeout) as http:
+        definitions = [ToolDefinition(name=f["name"], parameters_json_schema=f.get("parameters", {}),
+                                      description=f.get("description")) for f in (t["function"] for t in tools or [])]
+        async with httpx.AsyncClient(event_hooks=dict(request=[outgoing]), timeout=self.timeout) as http:
             sdk = AsyncOpenAI(base_url=self.base_url, api_key=self.api_key, http_client=http, max_retries=0)
             agent = Agent(OpenAIChatModel(self.name, provider=OpenAIProvider(openai_client=sdk)),
-                          toolsets=[ExternalToolset(external)] if external else [],
-                          output_type=[str, DeferredToolRequests] if external else str)
-            if evolve and any(f["name"] == BODY_TOOL_NAME for f in functions):
-                @agent.tool(sequential=True)
-                def body_write_or_evolve(ctx: RunContext, writes: dict[str, str] | None = None,
-                                         next_timer_s: Annotated[int, Field(ge=0, le=86400)] | None = None,
-                                         expectation: dict[str, str] | None = None) -> str:
-                    """Stage note or script writes under data/ or index/ and schedule a wake."""
-                    action = dict(writes=writes or {}, next_timer_s=next_timer_s, expectation=expectation)
-                    try:
-                        evolve(action)
-                    except (BodyError, ValueError) as error:
-                        raise ModelRetry(str(error)) from error
-                    return "Staged for commit after this turn."
-
-                @agent.tool(sequential=True)
-                def body_read(ctx: RunContext, path: str) -> str | None:
-                    """Read an existing note under data/ or index/."""
-                    try:
-                        return read(path) if read else None
-                    except (BodyError, ValueError) as error:
-                        raise ModelRetry(str(error)) from error
-
-            history = [_message(m) for m in messages]
-            usage, pending, calls, internal = RunUsage(), None, [], []
+                          toolsets=[ExternalToolset(definitions)] if tools else [],
+                          output_type=[str, DeferredToolRequests] if tools else str, retries=0)
+            history, usage, pending, calls, internal = list(map(_message, messages)), RunUsage(), None, [], []
             limits = UsageLimits(request_limit=4, per_request_input_tokens_limit=INPUT_LIMIT)
+            cap = max_tokens or self.max_tokens
             while True:
-                result = await agent.run(message_history=history, deferred_tool_results=pending,
-                                         model_settings={"max_tokens": max_tokens or self.max_tokens} if (max_tokens or self.max_tokens) else None,
-                                         usage_limits=limits, usage=usage)
-                output = result.output
-                internal.extend(dict(id=p.tool_call_id, name=p.tool_name, args=p.args_as_dict())
-                                for message in result.new_messages() if isinstance(message, ModelResponse)
-                                for p in message.parts if isinstance(p, ToolCallPart)
-                                and p.tool_name in (BODY_TOOL_NAME, "body_read"))
-                if isinstance(output, str):
-                    text = output
+                before = usage.input_tokens, usage.output_tokens
+                result = await agent.run(message_history=history, deferred_tool_results=pending, usage=usage,
+                                         model_settings={"max_tokens": cap} if cap else None, usage_limits=limits,
+                                         event_stream_handler=stream if delta else None)
+                if record:
+                    record(None, usage.input_tokens - before[0], usage.output_tokens - before[1])
+                if isinstance(result.output, str):
+                    text = result.output
                     break
-                calls.extend(dict(id=c.tool_call_id, name=c.tool_name, args=c.args_as_dict()) for c in output.calls)
                 text = "\n".join(p.content for p in result.response.parts if isinstance(p, TextPart))
-                if text.strip() or not internal:
-                    break
-                # A mixed turn can pause immediately after a private tool. Confirm
-                # only that the UI calls were queued, never that the UI ran them.
-                history = result.all_messages()
-                pending = DeferredToolResults(calls={c.tool_call_id: "Queued for Freestyle after this turn."
-                                                      for c in output.calls})
-        if not text.strip() and (internal or not calls):
-            raise ValueError("Empty model reply")
+                replies = {}
+                for part in result.output.calls:
+                    call = dict(id=part.tool_call_id, name=part.tool_name, args=part.args_as_dict())
+                    if execute and call["name"] in execute:
+                        internal.append(call)
+                        replies[call["id"]] = await asyncio.to_thread(execute[call["name"]], **call["args"])
+                    else:
+                        calls.append(call)
+                        replies[call["id"]] = "Queued for delivery."
+                if text.strip() and calls or not internal and not any(c["name"] == "upward_signal" for c in calls): break
+                history, pending = result.all_messages(), DeferredToolResults(calls=replies)
+        if not text.strip() and not calls: raise ValueError("Empty model reply")
         return dict(text=text, tool_calls=calls, internal_calls=internal,
                     prompt_tokens=usage.input_tokens, completion_tokens=usage.output_tokens)

@@ -1,65 +1,23 @@
-"""Freestyle desk protocol on loopback. Every turn is a metered, replayable wake."""
+"""Authenticated loopback Desk. Foreground turns have independent model flights."""
 
-import json
-import os
-import re
-import secrets
-import threading
-import tempfile
-import uuid
+import json, os, re, secrets, tempfile, threading, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
-from .body import DESIGNER, canonical, sha256
-from .kernel import BODY, CHANNELS, DEFAULT_ASSEMBLY, DEFAULT_PARAMS, OBSERVATION, TRIGGERS
+from .body import DESIGNER, BodyError, canonical, sha256
+from .kernel import PRIVATE, SIGNAL, OUTBOX, CHANNELS, OBSERVATION, TRIGGERS, LISTENER
 from .pulse import ROOT, pulse_payload
-from .rules import RuleError
+from .rules import Validator
 
-DESK = "desk"
-STATE = "desk/state.json"
-MIND_ID = "meta/mind.json"
-LIMIT = 1024 * 1024
+DESK, STATE, MIND_ID, LIMIT = "desk", "desk/state.json", "meta/mind.json", 1024 * 1024
 TURN_FIELDS = ("format", "user", "sources", "desk", "free", "anchored", "surfaceTools", "sessionId", "requestId")
 
 
+READING = Validator(json.loads(Path(__file__).with_name("reading.schema.json").read_text()))
+
+
 def valid_reading(item):
-    if not isinstance(item, dict):
-        return False
-    if item.get("kind") == "stage":
-        if set(item) != {"kind", "stageId", "revision", "at", "windowMs", "granularity", "events"}:
-            return False
-        events, window = item["events"], item["windowMs"]
-        if not (isinstance(item["stageId"], str) and re.fullmatch(r"[\w.-]{1,96}", item["stageId"], re.ASCII)
-                and all(type(item[k]) is int for k in ("revision", "at", "windowMs"))
-                and item["revision"] >= 1 and item["at"] >= 0 and 1000 <= window <= 30000
-                and item["granularity"] in ("coarse", "normal", "fine")
-                and isinstance(events, list) and 1 <= len(events) <= 32):
-            return False
-        tokens = {"scene", "mood", "target", "weather"}
-        numbers = {"light", "wind", "bpm", "value", "priority"}
-        required = {"tMs", "scene", "type"}
-        allowed = required | tokens | numbers | {"sceneMs"}
-        kinds = ("hesitation", "retry_loop", "audio_skip", "creator_tune", "complete", "replay", "cue", "interact")
-        for event in events:
-            if not isinstance(event, dict) or not required <= event.keys() <= allowed:
-                return False
-            if "sceneMs" in event and not (type(event["sceneMs"]) is int and 0 <= event["sceneMs"] <= 10**9):
-                return False
-            if not (type(event["tMs"]) is int and 0 <= event["tMs"] <= window and event["type"] in kinds
-                    and all(isinstance(event[k], str) and re.fullmatch(r"[\w.-]{1,64}", event[k], re.ASCII)
-                            for k in tokens & event.keys())
-                    and all(type(event[k]) in (int, float) and abs(event[k]) <= 1e9 for k in numbers & event.keys())):
-                return False
-        return True
-    match item:
-        case {"kind": "checklist", "name": "component", "type": "progress", "at": at, "sessionId": session,
-              "blockId": block, "completed": completed, "total": total} if len(item) == 8:
-            return (all(type(n) is int for n in (at, completed, total))
-                    and all(re.fullmatch(r"[\w.-]{1,96}", key) for key in (session, block)))
-        case {"softwareId": software, "revision": revision, "metrics": dict() as metrics} if len(item) == 3:
-            return (re.fullmatch(r"[\w.-]{1,120}", software) and type(revision) is int
-                    and metrics.keys() <= {"checked", "total", "passed", "failed", "value", "variant", "completed"}
-                    and all(isinstance(v, (int, float)) and abs(v) <= 1e9 for v in metrics.values()))
-    return False
+    return READING.is_valid(item) and all(e["tMs"] <= item["windowMs"] for e in item.get("events", []))
 
 
 class DeskError(Exception):
@@ -69,24 +27,19 @@ class DeskError(Exception):
 
 
 def require(condition, status=400, code="INVALID_REQUEST"):
-    if not condition:
-        raise DeskError(status, code)
+    if not condition: raise DeskError(status, code)
 
 
 class Desk:
     def __init__(self, kernel):
         self.kernel, self.body, self.lock = kernel, kernel.body, kernel.lock
         kernel.paired = True
-        self.receipts, self.recent = {}, {}
+        self.receipts, self.recent, self.cursor = {}, {}, {}
+        self.pending, self.ready = set(), threading.Condition(self.lock)
         for path in self.body.glob("calls/*.json"):
             self._index(self.body.read_json(path, DESK))
-        old, params = kernel.rules.load(kernel.rules.head(DESK), DESK)
-        if "channels" not in params:
-            if old["steps"] != DEFAULT_ASSEMBLY["steps"][:-3]:
-                raise ValueError("Custom assembly needs desk steps before pairing")
-            kernel.rules.commit(DEFAULT_ASSEMBLY, {**DEFAULT_PARAMS, **params}, DESIGNER)
-        if not self.body.exists(MIND_ID):
-            self.body.write_json(MIND_ID, {"mind_id": str(uuid.uuid4())}, DESIGNER)
+        if "channels" not in self._channels()[1]: raise ValueError("Desk requires channel rules")
+        if not self.body.exists(MIND_ID): self.body.write_json(MIND_ID, dict(mind_id=str(uuid.uuid4())), DESIGNER)
         self.mind_id = self.body.read_json(MIND_ID, DESK)["mind_id"]
 
     def bind_workspace(self, owner):
@@ -107,27 +60,50 @@ class Desk:
 
     def _index(self, call):
         for reason in call["trigger"]["reasons"]:
-            if reason.get("kind") != "desk_turn":
-                continue
+            if reason.get("kind") != "desk_turn": continue
             project, request = reason["project"], reason["request"]
             self.receipts[project, request] = (reason["digest"], call["call_id"], int(call["rules_version"]))
             trace = {"at": int(call["ts"] * 1000), "phase": "回合", "requestId": request,
                      "actions": [f"调用 {call['call_id']} 可重放"], "manifest": manifest(call)}
             self.recent[project] = [trace, *self.recent.get(project, [])[:7]]
 
-    def state(self, project):
+    def favorite(self, body):
+        self._channels(body)
+        obj = body.get("object", {k: v for k, v in body.items() if k not in ("op","owner","mindId","version","favorite")})
+        require(isinstance(obj, dict) and type(body.get("favorite", True)) is bool)
+        key = obj["object_id"]
+        require(isinstance(key, str) and re.fullmatch(r"[\w-][\w.-]{0,95}", key))
+        path, project = f"data/collection/{key}.json", body["projectId"]
+        require(self.body.read_json(path, DESK, {}).get("projectId", project) == project, 409, "PROJECT_CONFLICT")
+        data = None
+        if body.get("favorite", True) is not False:
+            require(all(isinstance(obj.get(k), str) and obj[k] for k in ("type", "appearance", "spec_path", "source_work", "history_pointer")))
+            self.body.private(obj["spec_path"])
+            data = canonical(dict(obj, projectId=project))
+        self.kernel.artifact("favorite", path, data, "user")
+
+    def state(self, project, cursor=None, poll=True):
         version, params = self._channels()
         desk = self._desk_state()
         share = desk["share"] and project == "proj-default"
-        return dict(mindId=self.mind_id, projectId=project, model=self.kernel.model.name,
+        favorites = [obj for path in self.body.glob("data/collection/*.json")
+                     if (obj := self.body.read_json(path, DESK))["projectId"] == project]
+        actions = [a for a in self.body.read_json(OUTBOX, DESK, []) if a["project"] == project]
+        start = self.cursor.get(project, 0) if cursor is None else cursor
+        require(type(start) is int and start >= 0)
+        if poll: self.cursor[project] = len(actions)
+        status = dict(channels=params["channels"], listener=self.body.read_json(LISTENER, DESK, {}).get("pointers", []),
+                      recentActions=actions[-4:], residuals={t["id"]:t["residual"] for t in self.body.read_json(TRIGGERS, DESK)
+                                                           if "residual" in t and t.get("enabled", True)})
+        return dict(mindStatus=status, favorites=favorites, outbox=actions[start:], cursor=len(actions),
+                    mindId=self.mind_id, projectId=project, model=self.kernel.model.name,
                     version=int(version), rules=params["channels"], pending=None, paused=desk["paused"],
-                    canUndo=bool(desk["undo"]),
-                    log=desk["log"][-20:][::-1], traces=self.recent.get(project, []),
+                    canUndo=bool(desk["undo"]), log=desk["log"][:-21:-1], traces=self.recent.get(project, []),
                     share=share, sharedIds=[], lastShared=desk["signals"][-4:] if share else [])
 
     def control(self, body):
         version, params = self._channels(body)
-        action, desk = body.get("action"), self._desk_state()
+        action, desk = body.get("action", body.get("control")), self._desk_state()
         channels = params["channels"]
         if action == "capture":
             channel, value = body.get("channel"), body.get("value")
@@ -142,44 +118,36 @@ class Desk:
                                         field="capture", risk="用户操作", cost=0, evidence="来源",
                                         reason="用户在上下文面板中切换", **change))
         elif action == "undo":
-            previous = desk["undo"].pop() if desk["undo"] else None
-            if isinstance(previous, dict):
-                previous = previous["previous"]
+            require(desk["undo"], 409, "DESK_BLOCKED")
+            previous = desk["undo"].pop()
             entry = next((row for row in reversed(desk["log"]) if row["status"] == "已采用"), None)
             require(entry and previous and channels[entry["channel"]]["capture"] == entry["after"], 409, "DESK_BLOCKED")
             if int(version) == entry["version"]:
-                self.kernel.rules.checkout(previous, "user", "desk undo")
+                self.kernel.rules.checkout(previous["previous"] if isinstance(previous, dict) else previous, "user", "desk undo")
             else:
                 channels[entry["channel"]]["capture"] = entry["before"]
                 self.kernel.rules.set_param("channels", channels, "user")
             entry["status"] = "已撤销"
-        elif action in ("veto", "preempt", "dismiss"):
-            if action != "dismiss":
-                self.kernel.preempt()
-            if action == "veto":
-                triggers = self.body.read_json(TRIGGERS, DESK)
-                for t in triggers:
-                    if t.get("origin") == "self":
-                        t["enabled"] = False
-                self.kernel.set_triggers(triggers, DESK)
+        elif action == "veto":
+            self.kernel.preempt()
+            triggers = self.body.read_json(TRIGGERS, DESK)
+            self.kernel.set_triggers([dict(t, enabled=False) if t.get("origin") == "self" else t for t in triggers], DESK)
         elif action in ("pause", "resume"):
             desk["paused"] = action == "pause"
         elif action == "share":
             require(body.get("projectId") == "proj-default" and body.get("value") in ("on", "off"))
             desk["share"] = body["value"] == "on"
-            if not desk["share"]:
-                desk["signals"] = []
+            if not desk["share"]: desk["signals"] = []
         elif action in ("approve", "reject"):
             raise DeskError(409, "STALE_PROPOSAL")
         else:
-            raise DeskError(400, "INVALID_REQUEST")
+            require(action == "dismiss")
         self.body.write_json(STATE, desk, DESK)
         if action in ("undo", "dismiss", "veto"):
             self.kernel.pain("veto" if action == "veto" else "human_friction", body.get("targetId", version), action, "human")
-        self.kernel.events.append("desk_control", {k: body[k] for k in ("action", "channel", "value") if k in body}, "user")
+        self.kernel.events.append("desk_control", dict(action=action, **{k: body[k] for k in ("channel","value") if k in body}), "user")
 
     def signal(self, body):
-        """Component readings arrive without waking the mind."""
         _, params = self._channels(body)
         if "layout_feedback" in body:
             feedback = body["layout_feedback"]
@@ -199,49 +167,48 @@ class Desk:
         return delivery
 
     def turn(self, body):
-        """One user turn = one wake. Returns the done payload."""
+        # The Python evaluator may address the mind directly before it delegates to a listener.
         with self.lock:
             return self._turn(body)
 
-    def _turn(self, body):
+    def _turn(self, body, delta=None):
         _, params = self._channels(body)
         project, request = body["projectId"], body.get("requestId")
+        require(project != "all" and re.fullmatch(r"[\w.-]{1,120}", project))
         user, submitted = body.get("user"), body.get("sources")
         require(user and request and isinstance(request, str) and isinstance(submitted, dict))
         require(isinstance(user, str) or isinstance(user, list) and all(
             isinstance(part, dict) and part.get("type") in ("text", "image_url") for part in user))
-        sources = {}
-        for name in CHANNELS:
-            values = submitted.get(name, [])
-            require(isinstance(values, list))
-            if params["channels"][name]["capture"] == "on" and (not body.get("anchored") or name == "history"):
-                sources[name] = values
+        require(all(isinstance(submitted.get(k, []), list) for k in CHANNELS))
+        sources = {k: submitted.get(k, []) for k, rule in params["channels"].items()
+                   if rule["capture"] == "on" and (not body.get("anchored") or k == "history")}
         observation = {k: body.get(k) for k in TURN_FIELDS} | dict(project=project, sources=sources)
-        if "workspace" not in sources:
-            observation.update(desk=[], free=False)
+        if "workspace" not in sources: observation.update(desk=[], free=False)
         digest = sha256(canonical(observation))
-        require(all(t.get("function", {}).get("name") not in (BODY, "body_read") for t in observation["surfaceTools"] or []),
+        require(all(t.get("function", {}).get("name") not in PRIVATE.keys() | {SIGNAL} for t in observation["surfaceTools"] or []),
                 400, "RESERVED_TOOL")
-        if receipt := self.receipts.get((project, request)):
+        key = project, request
+        self.ready.wait_for(lambda: key not in self.pending)
+        if receipt := self.receipts.get(key):
             previous_digest, call_id, version = receipt
             require(previous_digest == digest and version == body["version"], 409, "REQUEST_CONFLICT")
             return self._payload(self.body.read_json(f"calls/{call_id}.json", DESK), project)
-        if self.kernel.active:
-            current = self.kernel.active[0]
-            if (current.get("project"), current.get("request")) == (project, request):
-                raise DeskError(409, "BUSY" if current["digest"] == digest else "REQUEST_CONFLICT")
-            self.kernel.preempt()
-        reason = dict(trigger="desk", kind="desk_turn", project=project, request=request, digest=digest)
+        listener = bool(body.get("op") == "turn" or self.kernel.active or self.body.exists(LISTENER)
+                        or self.kernel.listener_model or os.getenv("SHENGSHENG_LISTENER_MODEL"))
+        event = self.kernel.events.append("user_message", dict(project=project, request=request, text=user), "user")
+        reason = dict(kind="desk_turn", project=project, request=request, digest=digest, event=event["seq"])
         if "history" in sources and self.recent.get(project):
             path = f"desk/history/{self.recent[project][0]['manifest']['callId']}.json"
-            if self.body.exists(path):
-                reason["previous"] = path
+            if self.body.exists(path): reason["previous"] = path
+        self.body.write_json(f"desk/surface/{project}.json", dict(surfaceTools=observation["surfaceTools"]), DESK)
         self.body.write_json(OBSERVATION, observation, DESK)
+        self.pending.add(key)
         try:
-            call_id = self.kernel._wake([reason])
+            call_id = self.kernel._wake([reason], listener, delta)
         finally:
-            if not self.kernel.active:
-                self.body.write_json(OBSERVATION, {}, DESK)
+            self.body.write_json(OBSERVATION, {}, DESK)
+            self.pending.remove(key)
+            self.ready.notify_all()
         require(call_id is not False, 499, "PREEMPTED")
         if call_id is None:
             require(self.kernel.events.read(DESK)[-1]["type"] != "fuse_tripped", 409, "BUDGET_EXHAUSTED")
@@ -255,16 +222,14 @@ class Desk:
 
     def _payload(self, call, project):
         allowed = {t["function"]["name"] for t in call["tools"] or []}
-        calls = [{"id": c["id"], "name": c["name"], "status": "done", "args": c["args"]}
-                 for c in call["tool_calls"] if c["name"] in allowed and c["name"] != BODY]
-        return dict(ok=True, mode="becoming", model=call["model"], manifest=manifest(call), state=self.state(project),
+        calls = [dict(c, status="done") for c in call["tool_calls"] if c["name"] in allowed - PRIVATE.keys() - {SIGNAL}]
+        return dict(ok=True, mode="becoming", model=call["model"], manifest=manifest(call), state=self.state(project, poll=False),
                     content=self.body.blob_get(call["response"], DESK).decode(),
                     toolCalls=[c for c in calls if c["name"] != "pangye_move_desk"],
                     deskActions=[c for c in calls if c["name"] == "pangye_move_desk"])
 
 
 def manifest(call):
-    """What Freestyle's context panel shows for a turn, derived from the replayable call record."""
     rows = next((s["audit"] for s in call["segments"] if "audit" in s), [])
     rows = [{**row, "evidence": f"{call['call_id']}:{row['channel']}"} for row in rows]
     history = next((r["delivered"] for r in rows if r["channel"] == "history"), 0)
@@ -283,8 +248,7 @@ def make_server(kernel, port=0):
 
         def verify_request(self, request, client_address):
             # The accept loop is the sole producer. Workers only discard sockets.
-            if len(connections) >= 16:
-                return False
+            if len(connections) >= 16: return False
             connections.add(request)
             return True
 
@@ -302,23 +266,26 @@ def make_server(kernel, port=0):
     class Handler(BaseHTTPRequestHandler):
         timeout = 10
 
-        def log_message(self, fmt, *args):
-            pass
+        def log_message(self, fmt, *args): pass
 
-        def reply(self, status, payload, stream=False):
-            if stream:
-                events = (dict(type="content_delta", delta=payload["content"]), dict(type="done", payload=payload))
-                data = b"".join(b"data: " + json.dumps(event, ensure_ascii=False).encode() + b"\n\n" for event in events)
-            else:
-                data = json.dumps(payload, ensure_ascii=False).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8" if stream else "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            if stream:
+        streaming = False
+
+        def emit(self, **event):
+            if not self.streaming:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
-                self.send_header("Connection", "close")
+                self.end_headers()
+                self.streaming = True
+            self.wfile.write(b"data: " + canonical(event) + b"\n\n")
+            self.wfile.flush()
+
+        def reply(self, status, payload):
+            if self.streaming: return self.emit(type="error", **payload)
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(data)
+            self.wfile.write(canonical(payload))
 
         def do_POST(self):
             try:
@@ -329,17 +296,22 @@ def make_server(kernel, port=0):
                 require(0 < length <= LIMIT)
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 op, project, owner = (body[key] for key in ("op", "projectId", "owner"))
-                require(op in ("state", "turn", "control", "signal", "pulse") and isinstance(owner, str) and owner)
+                require(op in ("state", "turn", "control", "signal", "pulse", "favorite") and isinstance(owner, str) and owner)
                 require(project != "all" and re.fullmatch(r"[\w.-]{1,120}", project))
                 with desk.lock:
                     desk.bind_workspace(owner)
-                    if op in ("control", "signal"):
+                    if op in ("control", "signal", "favorite"):
                         getattr(desk, op)(body)
-                    payload = desk._turn(body) if op == "turn" else desk.state(project) if op != "pulse" else None
-                self.reply(200, pulse_payload(ROOT) if op == "pulse" else payload, stream=op == "turn")
+                    delta = lambda text: self.emit(type="content_delta", delta=text)
+                    if op == "turn": payload = desk._turn(body, delta)
+                    elif op != "pulse": payload = desk.state(project, body.get("cursor"), op == "state")
+                if op == "turn":
+                    if not self.streaming: delta(payload["content"])
+                    return self.emit(type="done", payload=payload)
+                self.reply(200, pulse_payload(ROOT) if op == "pulse" else payload)
             except DeskError as exc:
                 self.reply(exc.status, {"error": exc.code})
-            except (RuleError, ValueError, KeyError, TypeError):
+            except (BodyError, ValueError, KeyError, TypeError, AttributeError):
                 self.reply(400, {"error": "INVALID_REQUEST"})
 
     server = DeskServer(("127.0.0.1", port), Handler)
@@ -356,7 +328,7 @@ def make_server(kernel, port=0):
 
 
 def write_link(path, port, token):
-    """Freestyle only accepts a 0600 regular file owned by the same user."""
+    # Freestyle only accepts a 0600 regular file owned by the same user.
     with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)), delete=False) as tmp:
         tmp.write(canonical({"port": port, "environment": "freestyle", "capabilities": ["desk"], "token": token}))
     os.replace(tmp.name, path)
