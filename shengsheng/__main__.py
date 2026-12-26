@@ -61,8 +61,7 @@ def main(argv=None):
                 with suppress(KeyboardInterrupt): server.serve_forever()
             finally:
                 with suppress(OSError, ValueError):
-                    if json.loads(args.link.read_text()).get("token") == server.token:
-                        args.link.unlink()
+                    if json.loads(args.link.read_text()).get("token") == server.token: args.link.unlink()
     elif cmd == "replay":
         report = replay_call(kernel, args.call_id) if args.call_id else replay_all(kernel)
         print(json.dumps(report, ensure_ascii=not args.call_id, indent=2))

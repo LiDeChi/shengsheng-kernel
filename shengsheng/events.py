@@ -25,14 +25,12 @@ class EventLog:
         self.seq, self._last = event["seq"], event["hash"]
         return event
 
-    def read(self, actor, upto=None):
-        return json_rows(self.body.read(LOG, actor), upto) if self.body.exists(LOG) else []
+    def read(self, actor, upto=None): return json_rows(self.body.read(LOG, actor), upto) if self.body.exists(LOG) else []
 
     def verify(self, actor):
         prev = GENESIS
         for n, event in enumerate(self.read(actor), 1):
             digest = event.pop("hash")
-            if event["seq"] != n or event["prev"] != prev or digest != sha256(canonical(event)):
-                return False
+            if event["seq"] != n or event["prev"] != prev or digest != sha256(canonical(event)): return False
             prev = digest
         return True

@@ -28,8 +28,7 @@ def deviation(name, samples):
         start -= 1
     worsening = len(values) - 1 - start >= policy["min_monotonic_steps"]
     status = "NEAR_LIMIT" if margin <= 20 and not (rule["green"] == rule["red"] and gap >= 0) else "GREEN"
-    if worsening and eta is not None and eta <= policy["eta_warn_runs"]:
-        status = "TREND_DRIFT"
+    if worsening and eta is not None and eta <= policy["eta_warn_runs"]: status = "TREND_DRIFT"
     return dict(status="RED_BREACH" if gap < 0 else status, headroom_pct=margin, slope_5=slope, eta_runs=eta,
                 inflection_version=list(samples)[start] if worsening else None)
 
@@ -54,15 +53,13 @@ def record(root, git_sha, measurements, **metadata):
         samples = {version: value}
         for past in history:
             previous = past["metrics"].get(name, {}).get("value")
-            if previous is not None:
-                samples.setdefault(past.get("git_sha") or past.get("rules_version"), previous)
+            if previous is not None: samples.setdefault(past.get("git_sha") or past.get("rules_version"), previous)
         rows[name] = dict(value=value, culprits=item.get("culprits") or [f"{source}#{name}"],
                           **deviation(name, dict(reversed(samples.items()))))
     latest = dict(git_sha=git_sha, metrics=rows, **metadata)
     line = json.dumps(latest, ensure_ascii=False, allow_nan=False) + "\n"
     (Path(root) / "metrics").mkdir(exist_ok=True)
-    with (Path(root) / "metrics/pulse_history.jsonl").open("a") as stream:
-        stream.write(line)
+    with (Path(root) / "metrics/pulse_history.jsonl").open("a") as stream: stream.write(line)
     (directory / "deviation_latest.json").write_text(line)
     return latest
 
@@ -71,16 +68,14 @@ def format_agent_pulse(latest):
     metrics = {k: latest.get("metrics", {}).get(k, MISSING) for k in SPEC["metrics"]}
     statuses = [row["status"] for row in metrics.values()]
     lines = [f"GREEN {statuses.count('GREEN')} MISSING {statuses.count('MISSING')}"]
-    if "busy_409_pct" in latest:
-        lines.append(f"busy_409={latest['busy_409_pct']}% requests={latest['desk_turns']}")
+    if "busy_409_pct" in latest: lines.append(f"busy_409={latest['busy_409_pct']}% requests={latest['desk_turns']}")
     if latest.get("gate_failed"):
         lines.append(f"GATE FAILED net={latest['net_loc']} outside={latest['out_of_scope']} frozen={latest['frozen_changes']}")
     for name, row in metrics.items():
         slope = row["slope_5"]
         trend = f"{slope:.4g}" if slope is not None else "n/a"
         line = f"{name} {row['status']} {row['value']} slope_5={trend} eta={row['eta_runs']}"
-        if row["status"] not in ("GREEN", "MISSING"):
-            line += f" inflection_version={row['inflection_version']} {row['culprits']}"
+        if row["status"] not in ("GREEN", "MISSING"): line += f" inflection_version={row['inflection_version']} {row['culprits']}"
         lines.append(line)
     return "\n".join(lines)
 
@@ -92,5 +87,4 @@ def print_pulse(root, agent):
     print(format_agent_pulse(latest) if agent else json.dumps(payload, ensure_ascii=False))
 
 
-if __name__ == "__main__":
-    print_pulse(Path.cwd(), "--agent" in sys.argv)
+if __name__ == "__main__": print_pulse(Path.cwd(), "--agent" in sys.argv)

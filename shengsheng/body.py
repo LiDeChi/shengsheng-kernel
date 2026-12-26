@@ -20,8 +20,7 @@ def resolve_origin(actor, origin):
     return origin
 
 
-def sha256(data):
-    return hashlib.sha256(data).hexdigest()
+def sha256(data): return hashlib.sha256(data).hexdigest()
 
 
 def canonical(obj):
@@ -54,8 +53,7 @@ class Body:
         return p
 
     @staticmethod
-    def timer():
-        return time.perf_counter_ns(), time.process_time_ns()
+    def timer(): return time.perf_counter_ns(), time.process_time_ns()
 
     def meter(self, actor, op, rel, nbytes, origin=None, started=None, **extra):
         # Append directly so metering cannot recurse.
@@ -92,8 +90,7 @@ class Body:
                 or write and (path + "/").startswith(("data/world/", "data/collection/"))):
             raise ValueError(f"invalid private path: {path}")
 
-    def exists(self, rel):
-        return self.path(rel).is_file()
+    def exists(self, rel): return self.path(rel).is_file()
 
     def read(self, rel, actor, origin=None):
         origin = resolve_origin(actor, origin)
@@ -117,8 +114,7 @@ class Body:
         if actor != DESIGNER and norm.startswith("meta/"): raise BodyError(f"{norm} is read-only for {actor}")
         if path.exists() and norm.startswith(IMMUTABLE): raise BodyError(f"{norm} is immutable")
 
-    def append(self, rel, data, actor, origin=None):
-        self.write(rel, data, actor, origin, append=True)
+    def append(self, rel, data, actor, origin=None): self.write(rel, data, actor, origin, append=True)
 
     def write(self, rel, data, actor, origin=None, *, append=False):
         op = "append" if append else "write"
@@ -129,8 +125,7 @@ class Body:
         if append: self._append(p, data)
         else:
             p.parent.mkdir(parents=True, exist_ok=True)
-            with NamedTemporaryFile(dir=p.parent, suffix=".tmp", delete=False) as tmp:
-                tmp.write(data)
+            with NamedTemporaryFile(dir=p.parent, suffix=".tmp", delete=False) as tmp: tmp.write(data)
             os.replace(tmp.name, p)
         self.meter(actor, op, rel, len(data), origin, started)
 
@@ -138,11 +133,9 @@ class Body:
         origin = resolve_origin(actor, origin)
         return json.loads(self.read(rel, actor, origin)) if self.exists(rel) else default
 
-    def write_json(self, rel, obj, actor, origin=None):
-        self.write(rel, canonical(obj), actor, origin)
+    def write_json(self, rel, obj, actor, origin=None): self.write(rel, canonical(obj), actor, origin)
 
-    def glob(self, pattern):
-        return sorted(p.relative_to(self.root).as_posix() for p in self.root.glob(pattern) if p.is_file())
+    def glob(self, pattern): return sorted(p.relative_to(self.root).as_posix() for p in self.root.glob(pattern) if p.is_file())
 
     def blob_put(self, data, actor, origin=None):
         origin = resolve_origin(actor, origin)
@@ -151,5 +144,4 @@ class Body:
         if not self.exists(rel): self.write(rel, data, actor, origin)
         return digest
 
-    def blob_get(self, digest, actor, origin=None):
-        return self.read(f"blobs/{digest}", actor, origin)
+    def blob_get(self, digest, actor, origin=None): return self.read(f"blobs/{digest}", actor, origin)

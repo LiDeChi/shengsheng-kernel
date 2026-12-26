@@ -65,10 +65,8 @@ def _start():
             proc = subprocess.Popen([sys.executable, "-m", "shengsheng.sandbox", str(fd)],
                                     cwd=Path(__file__).resolve().parents[1], env={}, pass_fds=(fd,))
         _worker = proc, pipe
-        try:
-            ready = pipe.poll(5) and pipe.recv_bytes(5) == b"ready"
-        except (EOFError, OSError):
-            ready = False
+        try: ready = pipe.poll(5) and pipe.recv_bytes(5) == b"ready"
+        except (EOFError, OSError): ready = False
         if not ready:
             _stop()
             raise SandboxFault("runtime", "sandbox worker failed to start")
@@ -92,11 +90,9 @@ def _execute(code, inputs, readers, usage):
                     usage["cpu_ms"] = cpu
                     return name, value
                 data = readers[name](*value)
-                if monotonic() < deadline:
-                    pipe.send_bytes(canonical(data.decode() if isinstance(data, bytes) else data))
+                if monotonic() < deadline: pipe.send_bytes(canonical(data.decode() if isinstance(data, bytes) else data))
         finally:
-            if "cpu_ms" not in usage:
-                _stop()
+            if "cpu_ms" not in usage: _stop()
         raise SandboxFault("timeout", f"{SANDBOX_MAX_WALL_MS}ms")
 
 
@@ -121,18 +117,15 @@ def _run(code, inputs, readers, body):
                     raise SandboxFault("writes", path)
         failed = False
         return result
-    except SandboxFault:
-        raise
-    except Exception as exc:
-        raise SandboxFault("runtime", str(exc)) from exc
+    except SandboxFault: raise
+    except Exception as exc: raise SandboxFault("runtime", str(exc)) from exc
     finally:
         if body is not None:
             body.meter("sandbox", "sandbox", next(iter(inputs)), len(code.encode()),
                        failed=failed, wall_ms=(monotonic() - start) * 1000, **usage)
 
 
-def run_process_script(code, params, state, read, body):
-    return _run(code, dict(params=params, state=state), dict(read=read), body)
+def run_process_script(code, params, state, read, body): return _run(code, dict(params=params, state=state), dict(read=read), body)
 
 
 def run_signal_script(code, signal, state, read_fn, *, body=None, inputs=None) -> SignalOutcome:
@@ -151,5 +144,4 @@ def run_assemble_script(code, trigger, view, params=None) -> list[dict]:
     return _run(code, inputs, readers, getattr(view, "body", None))
 
 
-if __name__ == "__main__":
-    _serve(Connection(int(sys.argv[1])))
+if __name__ == "__main__": _serve(Connection(int(sys.argv[1])))

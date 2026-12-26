@@ -12,6 +12,10 @@
     "id": {
       "type": "string",
       "pattern": "^[\\w.-]{1,96}\\Z"
+    },
+    "key": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,95}\\Z"
     }
   },
   "oneOf": [
@@ -186,6 +190,184 @@
           }
         }
       }
+    },
+    {
+      "type": "object",
+      "required": [
+        "source",
+        "kind",
+        "target_id",
+        "ts",
+        "payload"
+      ],
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/key"
+        },
+        "kind": {
+          "$ref": "#/$defs/key"
+        },
+        "target_id": {
+          "$ref": "#/$defs/key"
+        },
+        "ts": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "payload": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {
+            "$ref": "#/$defs/key"
+          },
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/key"
+              },
+              {
+                "$ref": "#/$defs/number"
+              },
+              {
+                "type": "boolean"
+              }
+            ]
+          }
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "param_change"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "type": "object",
+                "required": [
+                  "instanceId",
+                  "stageId",
+                  "paramKey",
+                  "prevValue",
+                  "nextValue"
+                ],
+                "properties": {
+                  "instanceId": {
+                    "$ref": "#/$defs/key"
+                  },
+                  "stageId": {
+                    "$ref": "#/$defs/key"
+                  },
+                  "paramKey": {
+                    "$ref": "#/$defs/key"
+                  },
+                  "prevValue": {
+                    "$ref": "#/$defs/number"
+                  },
+                  "nextValue": {
+                    "$ref": "#/$defs/number"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "object_move"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "type": "object",
+                "required": [
+                  "instanceId",
+                  "stageId",
+                  "x",
+                  "y"
+                ],
+                "properties": {
+                  "instanceId": {
+                    "$ref": "#/$defs/key"
+                  },
+                  "stageId": {
+                    "$ref": "#/$defs/key"
+                  },
+                  "x": {
+                    "$ref": "#/$defs/number"
+                  },
+                  "y": {
+                    "$ref": "#/$defs/number"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "attention_pin"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "type": "object",
+                "required": [
+                  "instanceId",
+                  "stageId",
+                  "pinned",
+                  "edge",
+                  "morphLevel"
+                ],
+                "properties": {
+                  "instanceId": {
+                    "$ref": "#/$defs/key"
+                  },
+                  "stageId": {
+                    "$ref": "#/$defs/key"
+                  },
+                  "pinned": {
+                    "type": "boolean"
+                  },
+                  "edge": {
+                    "enum": [
+                      "left",
+                      "right",
+                      "top",
+                      "bottom"
+                    ]
+                  },
+                  "morphLevel": {
+                    "enum": [
+                      "L0",
+                      "L1",
+                      "L2",
+                      "L3"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      ]
     }
   ]
 }

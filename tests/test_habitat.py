@@ -58,8 +58,15 @@ class HabitatTest(unittest.TestCase):
         for field in event:
             incomplete = {key:value for key,value in event.items() if key != field}
             self.assertFalse(valid_reading(dict(base, events=[incomplete])))
-        for extra in [dict(tMs=1001), dict(weather="rain"), dict(bpm=90), dict(value="private")]:
+        for extra in [dict(tMs=1001), dict(extra="test"), dict(extra=90), dict(value="private")]:
             self.assertFalse(valid_reading(dict(base, events=[event | extra])))
+
+        for kind in ("unknown_control","future_gesture"):
+            reading = dict(source="paper", kind=kind, target_id="hero", ts=500, payload=dict(position=1))
+            self.assertTrue(valid_reading(reading))
+            self.assertFalse(valid_reading(dict(reading, payload={"extra": [1]})))
+            self.desk.signal(dict(self.ids, reading=reading))
+            self.assertEqual(self.kernel.events.read("test")[-1]["data"]["reading"], reading)
 
     def test_overlapping_dwell_requests(self):
         def focus(stage, at, duration):

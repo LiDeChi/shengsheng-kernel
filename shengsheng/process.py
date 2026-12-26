@@ -64,8 +64,7 @@ class Tools:
 
     def execute(self, name, **args):
         with self.kernel.lock:
-            if self.kernel.active is not self.flight or self.flight.cancelled():
-                raise asyncio.CancelledError
+            if self.kernel.active is not self.flight or self.flight.cancelled(): raise asyncio.CancelledError
             try:
                 if name == "body_read": return dereference(args["path"], lambda p: self.read(p, "mind"))
                 if name == "body_write_or_evolve":
@@ -79,9 +78,13 @@ class Tools:
     def world_fetch(self, url, slug):
         if not re.fullmatch(r"[\w-]{1,96}", slug): raise ValueError("invalid slug")
         path = f"data/world/{slug}.md"
-        text = self.kernel.wait(fetch(url, self.kernel.transport))
-        self.kernel.artifact("world_fetch", path, text.encode(), KERNEL, url=url)
-        return path
+        intent = f"desk/fetch/{slug}.json"
+        self.body.write_json(intent, dict(replay="safe", url=url, slug=slug), KERNEL)
+        try:
+            text = self.kernel.wait(fetch(url, self.kernel.transport))
+            self.kernel.artifact("world_fetch", path, text.encode(), KERNEL, url=url)
+            return path
+        finally: self.body.path(intent).unlink(missing_ok=True)
 
     def body_run_process(self, template_path, params, output_path):
         self.body.private(output_path, write=True)
@@ -90,8 +93,7 @@ class Tools:
         if not isinstance(params, dict) or not all(type(n) in (int, float) and math.isfinite(n) for n in params.values()):
             raise ValueError("numeric params required")
         threshold = params.get("threshold", params.get("residual_threshold", 1))
-        if not 0 <= threshold <= 1 or params.get("interval_s", 0) < 0:
-            raise ValueError("invalid threshold or interval")
+        if not 0 <= threshold <= 1 or params.get("interval_s", 0) < 0: raise ValueError("invalid threshold or interval")
         code = (self.read(template_path) or b"").decode()
         read = lambda p: dereference(p, self.read)
         job = dict(template_path=template_path, params=params, output_path=output_path)
@@ -126,6 +128,5 @@ class Tools:
         if template_path.endswith(".js"):
             self.kernel._install(output_path, "process", due=self.body.clock() + params.get("interval_s", 0), **job)
             previous = state.get("residual", 0) if isinstance(state, dict) else 0
-            if previous <= threshold < job.get("residual", 0):
-                self.kernel.enqueue(dict(kind="residual", **job))
+            if previous <= threshold < job.get("residual", 0): self.kernel.enqueue(dict(kind="residual", **job))
         return output_path

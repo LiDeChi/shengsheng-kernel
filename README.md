@@ -159,3 +159,32 @@ python3 evals/habitat_e2e.py --run-dir ".telemetry/live-$(date +%s)"
 - 默认模式使用配置的真实模型，按实际生成的工具调用和作品验收。不要把两种模式的成绩合并。
 
 旧题库静态校验器及其输入归档于 `scripts/legacy_cases/`。
+
+## 纸面生长与恢复
+
+新 body 在初始化时安装 seed。已有 body 会继续运行自身保存的规则，升级程序不会重写用户的演化记录。可把同一 body 的当前版本、账本和作品目录一起备份，再使用新建的隔离 body 验收。
+
+- 连续手势仍走原有采样窗。离散操作走 Desk 的 `signal.reading`，包含 `source`、`kind`、`target_id`、毫秒时间 `ts` 和结构化 `payload`。组件停采对两条路径均生效。针对此操作的问答从最近一次实际变更读取参数名与前后值。
+- 流式模型输出合法的标题、对象和完整 HTML 后，纸面按同一个 stageId 投递设定、草图与成作。早期阶段只解析已经闭合的元数据。非流式模型在收到成品后按顺序投递。通过 outbox 的 callId 和每个作品递增的 revision 去重。旧收藏的来源始终指向当时的版本。
+- 写入时先提交 `desk/commit.json`，随后生成工作文件和 outbox。服务重启时补完未完成的本地写入。仅恢复明确标为 safe 的待完成 HTTPS 文档抓取，重复启动会跳过已完成任务。离线 replay 全程不访问模型或资料站。
+- 纸边和收藏分别持有引用。只有两者都解除，相关舞台才会回到普通的注意力衰减。普通事件保留在账本，窗口触发重试时可重新聚焦。作品 A 的可收藏对象由真实点击写入收藏。新作品读取相同的 object_id 和来源指针。
+
+## 信号演化
+
+对于新信号，QuickJS 限频呈现摘要，每累计三次生成一份字段建议。规则以数据表示，不执行信号中携带的代码。停服后执行下列命令对完整轨迹配对诊断。第二条命令需要真实模型配置和浏览器环境。它为基线和候选各创建一个独立的 body 副本，各自回放与启动双仓服务，用原始 UI 探针复测。
+
+```sh
+PYTHONPATH=. python scripts/evolve_signals.py "$BODY" --project proj-default
+PYTHONPATH=. python scripts/evolve_signals.py "$BODY" --project proj-default --contrast
+```
+
+审计目录在 `desk/evolution/<project-hash>/`，包含只读 start、candidate、按内容哈希封存的 selected、trials.jsonl 和 lineage.csv。没有足够的对照、针脚和收藏证据，或调用回放、精简前后结果及界面复测有回退时，当前选择保持不变。连续两次没有增益时返回 change_structure。现有工具仅演化信号投影规则，不能发布新的任意组件代码。
+
+完成正式双仓验收、两端均停止后，可对同一运行目录继续执行补充测试。它会重启两个服务，实测角色动画，执行一次右边固定和取消，再拨动三次参数并逐次提问。
+
+```sh
+PYTHONPATH=. python ../freestyle/qa/habitat_gestures.py --hold-windows 25 --kernel "$PWD" --run-dir "$RUN"
+PYTHONPATH=. python -m shengsheng --body "$RUN/body" replay
+```
+
+所用的兼容网关支持省略工具调用后的中间推理。设置 `SHENGSHENG_COMPACT_TOOLS=1` 可让 Pydantic AI 在后续请求只保留公开消息、工具调用与结果。若供应商要求传回推理字段，保留默认设置。压缩率仍按供应商回报的全部请求输入计算。

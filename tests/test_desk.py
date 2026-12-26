@@ -229,8 +229,7 @@ class DeskTest(unittest.TestCase):
         self.assertTrue(self.post({"op": "control", "action": "share", "value": "on", **ids})[1]["share"])
         for bad in [{"unknown": 1}, {"windowMs": 1000}, {"revision": True}, {"events": [event] * 33},
                     {"events": [{**event, "type": "unknown"}]}, {"events": [{**event, "value": True}]},
-                    *({"events": [{**event, key: value}]} for key, value in
-                      (("weather", "rain"), ("light", .35), ("wind", .55), ("bpm", 84), ("mood", "tense"))),
+                    *({"events": [{**event, "unexpected": v}]} for v in ("text", .35, 84, [], {})),
                     {"events": [{**event, "note": "私有草稿"}]}, {"events": [{**event, "extra": "x"}]}]:
             self.assertEqual(self.post({**signal, "component": [{**reading, **bad}]})[0], 400)
         self.assertEqual(self.post(signal)[1]["lastShared"], [reading])

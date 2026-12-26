@@ -13,8 +13,7 @@ types = Draft202012Validator.TYPE_CHECKER.redefine("integer", lambda _, v: type(
 Validator = validators.extend(Draft202012Validator, type_checker=types)
 
 
-def schema(name):
-    return Validator(json.loads(Path(__file__).with_name(f"{name}.schema.json").read_text()))
+def schema(name): return Validator(json.loads(Path(__file__).with_name(f"{name}.schema.json").read_text()))
 
 
 validator = schema("assembly")
@@ -30,27 +29,22 @@ def resolve(value, params):
     return value
 
 
-def resolved_steps(assembly, params):
-    return [{k: resolve(v, params) for k, v in step.items()} for step in assembly["steps"]]
+def resolved_steps(assembly, params): return [{k: resolve(v, params) for k, v in step.items()} for step in assembly["steps"]]
 
 
 def validate(assembly, params):
     try:
-        if not isinstance(params, dict) or not isinstance(assembly["steps"], list):
-            raise RuleError("expected params and steps")
+        if not isinstance(params, dict) or not isinstance(assembly["steps"], list): raise RuleError("expected params and steps")
         steps = resolved_steps(assembly, params)
         validator.validate(dict(params, steps=steps))
         if len({step["id"] for step in steps}) != len(steps): raise RuleError("duplicate step")
-    except (AttributeError, KeyError, TypeError, ValidationError) as exc:
-        raise RuleError(str(exc)) from exc
+    except (AttributeError, KeyError, TypeError, ValidationError) as exc: raise RuleError(str(exc)) from exc
 
 
 class Rules:
-    def __init__(self, body, events):
-        self.body, self.events = body, events
+    def __init__(self, body, events): self.body, self.events = body, events
 
-    def head(self, actor):
-        return self.body.read(HEAD, actor).decode().strip()
+    def head(self, actor): return self.body.read(HEAD, actor).decode().strip()
 
     def load(self, version, actor):
         return tuple(self.body.read_json(f"rules/versions/{version}/{name}.json", actor)
@@ -72,8 +66,7 @@ class Rules:
         return self.commit(assembly, {**params, name: value}, actor, probation)
 
     def checkout(self, version, actor, reason):
-        if not self.body.exists(f"rules/versions/{version}/assembly.json"):
-            raise BodyError(f"no rule version {version}")
+        if not self.body.exists(f"rules/versions/{version}/assembly.json"): raise BodyError(f"no rule version {version}")
         current = self.head(actor)
         self.body.write(HEAD, version.encode(), KERNEL)
         self.events.append("rule_rollback", {"from": current, "to": version, "reason": reason}, actor)

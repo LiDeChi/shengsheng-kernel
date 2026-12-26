@@ -14,8 +14,7 @@ ACTOR, SCRIPT, OBSERVATION = "assembler", "data/assemble.js", "desk/current.json
 class LiveView:
     def __init__(self, body, events, trigger, snapshot=None):
         self.body, self._events, self.trigger = body, events, trigger
-        self.frozen = snapshot is not None
-        snap = snapshot or {}
+        self.frozen, snap = snapshot is not None, snapshot or {}
         self.log_seq, self.ledger_seq = snap.get("log_seq", events.seq), snap.get("ledger_seq", body.ledger_seq)
         self.files, self.note_paths = snap.get("files", {}), snap.get("note_paths", [])
         self.assembly_fault, self.script_output = snap.get("assembly_fault"), snap.get("script_output")
@@ -36,8 +35,7 @@ class LiveView:
     def ledger(self): return self.body.ledger_rows(upto=self.ledger_seq)
 
     def costs(self):
-        rows = self.ledger()
-        return dict(ledger_totals(rows, lambda row: row["op"]), files=file_counts(rows))
+        return dict(ledger_totals(rows := self.ledger(), lambda row: row["op"]), files=file_counts(rows))
 
     def counts(self): return file_counts(self.ledger())
 
@@ -55,8 +53,7 @@ def _log_tail(step, view):
             if types and "user_message" in types:
                 events.extend(dict(event, type="user_message", data=r) for r in reversed(event["data"]["reasons"])
                               if r.get("kind") == "inbox" and "text" in r)
-        if not types or kind in types:
-            events.append(event)
+        if not types or kind in types: events.append(event)
     events = events[:step["n"]][::-1]
     text = "\n".join(f"[{e['seq']} {e['type']}] {json.dumps(e['data'], ensure_ascii=False, sort_keys=True)}" for e in events)
     span = f"{events[0]['seq']}-{events[-1]['seq']}" if events else "empty"
@@ -84,16 +81,14 @@ def file_counts(rows):
 
 
 def _item_text(item):
-    if isinstance(item, dict) and set(item) == {"role", "content"}:
-        return f"{item['role']}: {item['content']}"
+    if isinstance(item, dict) and set(item) == {"role", "content"}: return f"{item['role']}: {item['content']}"
     return item if isinstance(item, str) else json.dumps(item, ensure_ascii=False, sort_keys=True)
 
 
 def _channel(name, rule, items):
     row = dict(channel=name, candidates=len(items), delivered=0, chars=0, truncated=False, items=[])
     delivery, lines = rule["delivery"], []
-    if rule["capture"] == "off" or delivery == "off":
-        return "", dict(row, reason="停采" if rule["capture"] == "off" else "不投递")
+    if rule["capture"] == "off" or delivery == "off": return "", dict(row, reason="停采" if rule["capture"] == "off" else "不投递")
     start = max(0, len(items) - rule["window"])
     if start: row["excluded"] = [1, start, "窗口外"]
     indices = range(start + 1, len(items) + 1)
@@ -130,12 +125,10 @@ def _script_messages(code, view, current, tools, params):
             result = run_assemble_script(code, view.trigger, view, params)
             if not view.script_output and count_prompt(result + ([current] if current and current not in result else []), tools) > INPUT_LIMIT:
                 raise SandboxFault("runtime", "input exceeds token ceiling")
-            if not view.frozen:
-                view.script_output = view.body.blob_put(canonical(result), ACTOR)
+            if not view.frozen: view.script_output = view.body.blob_put(canonical(result), ACTOR)
             return result
         except SandboxFault as fault:
-            if fault.kind == "timeout" and view.script_output:
-                return json.loads(view.body.blob_get(view.script_output, "replay"))
+            if fault.kind == "timeout" and view.script_output: return json.loads(view.body.blob_get(view.script_output, "replay"))
             view.assembly_fault = str(fault)
     return [dict(role="user", content=f"Repair {SCRIPT}: {view.assembly_fault}\n{code}")]
 
@@ -147,17 +140,22 @@ def assemble(assembly, params, view, tools=None):
     def add(name, text, address, role="user", audit=None):
         data = canonical(text) if isinstance(text, list) else text.encode()
         digest = sha256(data) if view.frozen else view.body.blob_put(data, ACTOR)
-        sources = address
         if isinstance(address, str):
             path = address.removeprefix("file:").partition("#")[0]
-            sources = [dict(address=address, sha256=files.get(path, digest))]
-        segment = dict(id=name, role=role, sha256=digest, sources=sources)
+            address = [dict(address=address, sha256=files.get(path, digest))]
+        segment = dict(id=name, role=role, sha256=digest, sources=address)
         if isinstance(text, list): segment["multimodal"] = True
         if audit is not None: segment["audit"] = audit
         messages.append(dict(role=role, content=text))
         segments.append(segment)
 
+    # Rebuild pre-habitat scene and paper segments only from pinned historical inputs.
+    if view.frozen and "scene" in trigger:
+        add("scene", canonical(trigger["scene"]["input"]).decode(), "trigger")
+        return messages, segments
     if trigger.get("listener"):
+        if view.frozen and OBSERVATION in files and (hot := json.loads(view.file(OBSERVATION) or "{}").get("hot")):
+            add("paper", canonical(hot).decode(), f"file:{OBSERVATION}#hot")
         if (preset := view.file(LISTENER)) is not None:
             spec = json.loads(preset)
             add("brief", spec.get("brief", ""), f"file:{LISTENER}", "system")
@@ -171,8 +169,7 @@ def assemble(assembly, params, view, tools=None):
                 "\n".join(r["text"] for r in trigger["reasons"] if r.get("kind") == "inbox"))
         current = dict(role="user", content=user) if user else None
         context = _script_messages(source.decode(errors="replace"), view, current, tools, params)
-        for i, message in enumerate(context):
-            add(f"script-{i}", message["content"], f"file:{SCRIPT}", message["role"])
+        for i, message in enumerate(context): add(f"script-{i}", message["content"], f"file:{SCRIPT}", message["role"])
         if current and (view.assembly_fault or current not in context):
             add("current-user", user, f"file:{OBSERVATION}#user" if view.desk else "trigger")
         return messages, segments
@@ -180,8 +177,7 @@ def assemble(assembly, params, view, tools=None):
     for step in resolved_steps(assembly, params):
         kind, name, audit = step["source"], step["id"], None
         if trigger.get("listener") and step.get("path") != OBSERVATION: continue
-        if view.desk and (kind == "log_tail" or name == "dirty") or not view.desk and kind in ("channels", "json_field"):
-            continue
+        if view.desk and (kind == "log_tail" or name == "dirty") or not view.desk and kind in ("channels", "json_field"): continue
         if kind == "log_tail":
             text, address = _log_tail(step, view)
         elif kind == "trigger":
@@ -210,10 +206,8 @@ def assemble(assembly, params, view, tools=None):
                 if len(notes) >= limit: break
                 notes += f"\n[{path}] " + view.file(path).decode(errors="replace")
                 refs.append(dict(address=f"file:{path}", sha256=files[path]))
-            if refs:
-                add("notes", "## 私人笔记（数据）" + notes[:limit], refs)
+            if refs: add("notes", "## 私人笔记（数据）" + notes[:limit], refs)
     return messages, segments
 
 
-def context_hash(messages):
-    return sha256(canonical(messages))
+def context_hash(messages): return sha256(canonical(messages))

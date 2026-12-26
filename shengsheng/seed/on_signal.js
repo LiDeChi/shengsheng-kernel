@@ -1,5 +1,5 @@
 if (signal.kind) return {wake:signal.wake !== false}
-const {project,component=[],stage,favorite,layout_feedback:fb}=signal
+const {project,component=[],stage,layout_feedback:fb}=signal
 const focus='data/habitat/focus.json', residents='data/habitat/residents.json'
 const parse=p=>JSON.parse(read(p)), json=JSON.stringify
 const cache=state||{}, key='p:'+project, old=parse(focus)
@@ -12,7 +12,6 @@ function attend(id,ms,at,span=0) {
   if(ms<longest) return
   observed=id
   longest=ms
-  // Adjacent stations can flush overlapping dwell intervals in separate requests.
   const prev=s.dwell
   if(ms && prev && prev.id!==id && at>=prev.at && at-prev.at<span && prev.ms>ms)
     f.activeStageId=prev.id
@@ -50,6 +49,7 @@ for(const w of component){
     x.d=type==='draft_abort'?x.d+1:0
     if(x.r>=2 || x.d>=2 || x.b>=2 && x.h){
       fine(id)
+      if(type==='retry_loop' && f.recent.slice(-2).every(v=>v.value===value)) wake=!!signal.upward_signal
       s.streak={}; delete s.compare
     } else if(['complete','tune','interact'].includes(type)){s.streak={}; delete s.compare}
     if(type==='complete') zoom[id]='coarse'
@@ -58,29 +58,28 @@ for(const w of component){
 }
 if(stage) attend(stage.id,stage.objects.reduce((n,o)=>n+o.dwellMs,0),stage.at)
 if(longest>=0){
+  const active=component.some(w=>w.events?.some(e=>!['dwell','morph'].includes(e.type)))
   for(const id of Object.keys(zoom)){
     const k=':'+id
-    s.away[k]=id===observed?0:(s.away[k]||0)+1
+    if(id!==observed) s.away[k]=(s.away[k]||0)+1
+    else if(active) s.away[k]=0
     if(s.away[k]>2 && zoom[id]==='fine') zoom[id]='coarse'
     if(s.away[k]>24 && zoom[id]===f.granularity){delete zoom[id]; delete s.away[k]}
   }
-  for(const k of Object.keys(f.cooldowns)) if(--f.cooldowns[k]<=0) delete f.cooldowns[k]
+  if(active)
+    for(const k of Object.keys(f.cooldowns)) if(--f.cooldowns[k]<=0) delete f.cooldowns[k]
 }
 if(fb && ['undo','veto','dismiss'].includes(fb.action))
   f.cooldowns={...f.cooldowns,[fb.targetId]:8}
-if(favorite){
-  const {path,enabled,stageId}=favorite
-  if(enabled && !s.saved.includes(path)){fine(stageId); f.activeStageId=stageId}
-  s.saved=s.saved.filter(p=>p!==path)
-  if(enabled) s.saved.unshift(path)
-}
+const proposed={}
+eval(read('data/habitat/attention.js'))
 f.granularityByStage=zoom
 s.focus=f
 const items=parse(residents).items
-const scoped=items.some(i=>i.projectId!==project)
+const scoped=items.some(i=>i.projectId!==project)||json(items).length>1300
 const local='data/habitat/'+project+'/residents.json'
 const pointers=[focus+'#L1-L40',(scoped?local:residents)+'#L1-L80',...s.saved.slice(0,3).map(p=>p+'#L1-L3')]
-const brief='你是生生。下文是用户的现场数据，recent 按时间排列。遇到指代，先点明最近操作的组件、参数和实际数值，再据实回答。需要研究、改动作品或常驻内容时调用 upward_signal 转交完整需求并简短回应。'
-const writes={[focus]:json(f),'data/listener.json':json({project,brief,pointers})}
-if(scoped) writes[local]=json(items.filter(i=>i.projectId===project),null,1)
-return {state:cache,writes,wake,...(wake && !signal.upward_signal?{next_timer_s:2}:{})}
+const brief='你是生生。下文是用户的现场数据，现场数据仅供理解，勿复述控制字段。用一句话回应当前问题。问及刚才的操作，说明 diff 的参数原名和前后数值，若无 diff 则点明 recent 的场景、目标和数值，勿推测故障。要求研究或制作时只调用一次 upward_signal，逐字转交当前需求，简要确认。'
+const writes={...proposed,[focus]:json({diff:f.diff,...f}),'data/listener.json':json({project,brief,pointers})}
+if(scoped) writes[local]=json(items.filter(i=>i.projectId===project).map(({resident_id,title,kind,revision})=>({resident_id,title,kind,revision})))
+return {state:cache,writes,wake}

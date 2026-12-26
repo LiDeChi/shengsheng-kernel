@@ -230,9 +230,6 @@
             "title": {
               "type": "string"
             },
-            "html": {
-              "type": "string"
-            },
             "permanence": {
               "type": "string",
               "enum": [
@@ -275,6 +272,9 @@
                 },
                 "additionalProperties": false
               }
+            },
+            "html": {
+              "type": "string"
             }
           },
           "additionalProperties": false
@@ -396,6 +396,8 @@
     }
   ],
   "local_inputs": [
+    "data/habitat/attention.js",
+    "data/habitat/signals.json",
     "data/habitat/residents.json",
     "data/habitat/focus.json"
   ]

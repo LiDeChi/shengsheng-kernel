@@ -17,8 +17,7 @@ READING, STAGE = schema("reading"), schema("stage")
 PROVENANCE = ("type", "appearance", "spec_path", "source_work", "history_pointer")
 
 
-def valid_reading(item):
-    return READING.is_valid(item) and all(e["tMs"] <= item["windowMs"] for e in item.get("events", []))
+def valid_reading(item): return READING.is_valid(item) and all(e["tMs"] <= item["windowMs"] for e in item.get("events", []))
 
 
 class DeskError(Exception):
@@ -34,6 +33,7 @@ def require(condition, status=400, code="INVALID_REQUEST"):
 class Desk:
     def __init__(self, kernel):
         self.kernel, self.body, self.lock, kernel.paired = kernel, kernel.body, kernel.lock, self
+        kernel._commit()
         self.receipts, self.recent, self.cursor, self.stages = {}, {}, {}, {}
         self.pending, self.ready = set(), threading.Condition(self.lock)
         for path in self.body.glob("calls/*.json"): self._index(self.body.read_json(path, DESK))
@@ -174,20 +174,23 @@ class Desk:
 
     def signal(self, body):
         (_, params), project = self._channels(body), body["projectId"]
+        require(sum(k in body for k in ("reading","component","stage","layout_feedback")) == 1)
         if (feedback := body.get("layout_feedback")) is not None:
-            require(not {"component","stage"}.intersection(body) and feedback["action"] in ("undo", "skip", "keep", "dismiss", "veto") and isinstance(feedback["targetId"], str))
+            require(feedback["action"] in ("undo", "skip", "keep", "dismiss", "veto") and isinstance(feedback["targetId"], str))
             self.kernel.pain("human_friction", feedback["targetId"], "layout_feedback:" + feedback["action"], "human")
-            require(self.kernel.on_signal(dict(project=project, layout_feedback=feedback)) is not False,503,"SIGNAL_UNPROCESSED")
-            return
+            return require(self.kernel.on_signal(dict(project=project, layout_feedback=feedback)) is not False,503,"SIGNAL_UNPROCESSED")
         require(params["channels"]["component"]["capture"] == "on", 409, "SHARING_DISABLED")
+        if "reading" in body:
+            require(valid_reading(r := body["reading"]) and "target_id" in r)
+            self.kernel.events.append("paper_signal", signal := dict(project=project, reading=r), DESK)
+            return require(self.kernel.on_signal(signal, queue=False) is not False, 503, "SIGNAL_UNPROCESSED")
         if (stage := body.get("stage")) is not None:
-            require("component" not in body and STAGE.is_valid(stage))
+            require(STAGE.is_valid(stage))
             require(len({o["object_id"] for o in stage["objects"]}) == len(stage["objects"]))
             mark = dict(id=stage["id"], at=stage["at"])
             if self.stages.get(project,(None,None))[1] == mark: return
             # Only the local gate gets the window. Never queue or journal its object rows.
-            delivery = self.kernel.on_signal(dict(project=project, stage=stage), queue=False)
-            require(delivery is not False, 503, "STAGE_UNPROCESSED")
+            require((delivery := self.kernel.on_signal(dict(project=project, stage=stage), queue=False)) is not False, 503, "STAGE_UNPROCESSED")
             if self.kernel.signal_wake: self.kernel.enqueue(dict(project=project, stage=sha256(canonical(stage))))
             if len(self.stages) >= 256: self.stages.pop(next(iter(self.stages)))
             self.stages[project] = self.body.clock(), mark
@@ -348,10 +351,14 @@ def make_server(kernel, port=0):
     server.desk, server.token, server.stopped = desk, token, stopped
 
     def schedule():
+        for path in kernel.body.glob("desk/fetch/*.json"):
+            job = kernel.body.read_json(path, DESK)
+            if job.get("replay") == "safe":
+                try: kernel.world_fetch(job["url"],job["slug"])
+                except Exception as exc: kernel.pain("fetch_error",path,exc)
         while not stopped.wait(1):
             with desk.lock:
-                if not stopped.is_set() and not kernel.active and not desk._desk_state()["paused"]:
-                    kernel._tick()
+                if not stopped.is_set() and not kernel.active and not desk._desk_state()["paused"]: kernel._tick()
 
     threading.Thread(target=schedule, daemon=True).start()
     return server
