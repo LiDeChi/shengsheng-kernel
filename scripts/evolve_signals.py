@@ -3,6 +3,7 @@ import argparse
 import csv
 import io
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -21,13 +22,17 @@ ACTIVE = "data/habitat/signals.json"
 CORE = {"attention_pin", "object_move", "param_change"}
 
 
-def measure(freestyle, body, policy, replay):
+def measure(freestyle, body, policy, replay, workspace):
     """Compare isolated copies. The live body stays stopped through both UI checks."""
     sys.path.insert(0, str(freestyle.resolve() / "qa"))
     from paired_desk_e2e import paired
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         copy = shutil.copytree(body.root, root / "body")
+        # The paired server binds Desk to the real local workspace. Never
+        # manufacture a replacement owner or carry account/session files.
+        (root / "paper").mkdir()
+        (root / "paper/local-workspace.json").write_bytes(workspace)
         clone = Kernel(copy, EchoModel())
         clone.body.write_json(ACTIVE, policy, KERNEL)
         if replay_all(clone) != replay:
@@ -35,14 +40,16 @@ def measure(freestyle, body, policy, replay):
         with paired(Path(__file__).resolve().parents[1], root, probe=False) as (page, _):
             origin = page.url
             page.close()
+            local = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LD_LIBRARY_PATH", "CHROMIUM_PATH")
+                     if k in os.environ}
             result = subprocess.run(["node", "qa/ui_coherence.mjs", origin], cwd=freestyle, timeout=150,
-                                    capture_output=True, text=True, check=True)
+                                    capture_output=True, text=True, env=local)
         if json.loads((copy / ACTIVE).read_bytes()) != policy:
             raise ValueError("policy changed during contrast")
     report = json.loads(result.stdout.splitlines()[-1])
-    if report["failures"]:
-        raise ValueError(report["failures"])
-    return {k: report[k] for k in ("scroll_drop_rate", "morph_drop_rate", "iframe_remounts", "focus_drift_px")}
+    if result.returncode and not report["failures"]:
+        raise ValueError("UI probe failed")
+    return {k: report[k] for k in ("scroll_drop_rate", "morph_drop_rate", "iframe_remounts", "focus_drift_px", "failures")}
 
 
 def evolve(kernel, project, freestyle=None, contrast=False):
@@ -141,12 +148,21 @@ def evolve(kernel, project, freestyle=None, contrast=False):
         gain += len(coverage(new)) - len(coverage(old))
     if gain <= 0:
         return record("no_gain")
+    paper = body.root.parent / "paper/local-workspace.json"
+    if not paper.is_file():
+        return record("missing_workspace")
+    workspace = paper.read_bytes()
+    if json.loads(workspace)["instanceId"] != body.read_json("meta/mind.json", KERNEL).get("owner"):
+        return record("workspace_mismatch")
     try:
-        first = measure(freestyle, body, before, replay)
-        second = measure(freestyle, body, simple, replay)
+        first = measure(freestyle, body, before, replay, workspace)
+        second = measure(freestyle, body, simple, replay, workspace)
     except Exception as error:
         return record("contrast_failed", reason=type(error).__name__)
-    if any(second[k] > first[k] for k in first) or protected() != initial or body.read_json(ACTIVE,KERNEL) != before:
+    if first["failures"] or second["failures"]:
+        return record("contrast_failed", first=first, second=second)
+    if (any(second[k] > first[k] for k in first if k != "failures") or protected() != initial
+            or paper.read_bytes() != workspace or body.read_json(ACTIVE,KERNEL) != before):
         return record("regression", first=first, second=second)
     selected = base + "selected/" + sha256(canonical(simple)) + ".json"
     body.write_json(selected, simple, KERNEL)

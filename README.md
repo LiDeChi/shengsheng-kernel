@@ -171,7 +171,7 @@ python3 evals/habitat_e2e.py --run-dir ".telemetry/live-$(date +%s)"
 
 ## 信号演化
 
-对于新信号，QuickJS 限频呈现摘要，每累计三次生成一份字段建议。规则以数据表示，不执行信号中携带的代码。停服后执行下列命令对完整轨迹配对诊断。第二条命令需要真实模型配置和浏览器环境。它为基线和候选各创建一个独立的 body 副本，各自回放与启动双仓服务，用原始 UI 探针复测。
+对于新信号，QuickJS 限频呈现摘要，每累计三次生成一份字段建议。规则以数据表示，不执行信号中携带的代码。停服后执行下列命令对完整轨迹配对诊断。第二条命令需要真实模型配置和浏览器环境。需要保留与 body 同级的 paper/local-workspace.json，原始工作区标识不匹配时停止对照。它为基线和候选各创建一个独立的 body 和纸面副本，各自回放与启动双仓服务，用原始 UI 探针复测。
 
 ```sh
 PYTHONPATH=. python scripts/evolve_signals.py "$BODY" --project proj-default
