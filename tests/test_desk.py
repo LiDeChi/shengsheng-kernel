@@ -193,7 +193,7 @@ class DeskTest(unittest.TestCase):
         rule = {**state["rules"]["history"], "budget": 2}
         text, row = _channel("history", rule, ["a", "b"])
         self.assertEqual((text, row["chars"]), ("a", 1))
-        self.assertEqual(_channel("history", rule, ["a", "b"], 1)[0], "a\nb")
+        self.assertEqual(_channel("history", dict(rule, budget=3), ["a", "b"])[0], "a\nb")
         self.post({"op": "control", "action": "capture", "channel": "history", "value": "off",
                    "version": 1, "mindId": state["mindId"]})
         version = self.kernel.rules.set_param("recent_events_n", 5, "user")
@@ -214,7 +214,7 @@ class DeskTest(unittest.TestCase):
     def test_stage_signal_reaches_gatekeeper_and_replays(self):
         self.kernel.evolve = True
         script = "const r = signal.component[0]; return {state: {id: r.stageId, events: r.events}};"
-        self.kernel._evolve(json.dumps({"evolve": {"on_signal": script}}))
+        self.kernel._evolve({"writes": {"data/on_signal.js": script}})
         s = self.state()
         ids = {"mindId": s["mindId"], "version": s["version"]}
         event = {"tMs": 1420, "sceneMs": 34120, "scene": "courtyard", "type": "hesitation", "target": "gate",

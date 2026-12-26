@@ -96,39 +96,7 @@ class Desk:
             self.body.write_json(MIND_ID, {**identity, "owner": owner}, DESIGNER)
 
     def _desk_state(self):
-        desk = self.body.read_json(STATE, DESK, default=dict(paused=False, share=False, undo=[], log=[], signals=[]))
-        if any(isinstance(entry, str) for entry in desk["undo"]):
-            self._migrate_undo(desk)
-        return desk
-
-    def _migrate_undo(self, desk):
-        # A legacy undo could leave a stale adopted label after a parameter edit.
-        changes = {row["version"]: row for row in desk["log"]}
-        pending, last_undo = [], None
-        for event in self.kernel.events.read(DESK):
-            kind, data = event["type"], event["data"]
-            if kind == "rule_change":
-                last_undo = None
-                if row := changes.get(int(data["version"])):
-                    pending.append(dict(previous=data["prev"], adopted=data["version"],
-                                        **{key: row[key] for key in ("channel", "before", "after")}))
-            elif kind == "rule_rollback" and data["reason"] == "desk undo" and data["from"] != data["to"]:
-                if not pending or pending[-1]["previous"] != data["to"]:
-                    return
-                last_undo = pending.pop()
-        saved = desk["undo"]
-        # An interrupted undo can leave the checked-out version ahead of desk state.
-        if (last_undo and len(saved) == len(pending) + 1
-                and saved[-1] == last_undo["previous"] == self.kernel.rules.head(DESK)):
-            saved = saved[:-1]
-        expected = [change["previous"] if isinstance(entry, str) else change for entry, change in zip(saved, pending)]
-        if len(saved) != len(pending) or saved != expected:
-            return
-        active = {int(change["adopted"]) for change in pending}
-        for version, row in changes.items():
-            row["status"] = "已采用" if version in active else "已撤销"
-        desk["undo"] = pending
-        self.body.write_json(STATE, desk, DESK)
+        return self.body.read_json(STATE, DESK, default=dict(paused=False, share=False, undo=[], log=[], signals=[]))
 
     def _channels(self, body=None):
         version = self.kernel.rules.head(DESK)
@@ -153,7 +121,7 @@ class Desk:
         share = desk["share"] and project == "proj-default"
         return dict(mindId=self.mind_id, projectId=project, model=self.kernel.model.name,
                     version=int(version), rules=params["channels"], pending=None, paused=desk["paused"],
-                    canUndo=bool(desk["undo"]) and isinstance(desk["undo"][-1], dict),
+                    canUndo=bool(desk["undo"]),
                     log=desk["log"][-20:][::-1], traces=self.recent.get(project, []),
                     share=share, sharedIds=[], lastShared=desk["signals"][-4:] if share else [])
 
@@ -174,18 +142,17 @@ class Desk:
                                         field="capture", risk="用户操作", cost=0, evidence="来源",
                                         reason="用户在上下文面板中切换", **change))
         elif action == "undo":
-            entry = desk["undo"].pop() if desk["undo"] else None
-            require(isinstance(entry, dict) and channels[entry["channel"]]["capture"] == entry["after"],
-                    409, "DESK_BLOCKED")
-            if version == entry["adopted"]:
-                self.kernel.rules.checkout(entry["previous"], "user", "desk undo")
+            previous = desk["undo"].pop() if desk["undo"] else None
+            if isinstance(previous, dict):
+                previous = previous["previous"]
+            entry = next((row for row in reversed(desk["log"]) if row["status"] == "已采用"), None)
+            require(entry and previous and channels[entry["channel"]]["capture"] == entry["after"], 409, "DESK_BLOCKED")
+            if int(version) == entry["version"]:
+                self.kernel.rules.checkout(previous, "user", "desk undo")
             else:
                 channels[entry["channel"]]["capture"] = entry["before"]
                 self.kernel.rules.set_param("channels", channels, "user")
-            for change in reversed(desk["log"]):
-                if change["version"] == int(entry["adopted"]):
-                    change["status"] = "已撤销"
-                    break
+            entry["status"] = "已撤销"
         elif action in ("veto", "preempt", "dismiss"):
             if action != "dismiss":
                 self.kernel.preempt()

@@ -44,11 +44,11 @@ def replay_call(kernel, call_id, receipts=None, pending=None):
     derived, segments = assemble(*kernel.rules.load(manifest["rules_version"], ACTOR), view, tools)
     driver = manifest.get("driver_input")
     timeout = (view.assembly_fault or "").startswith("timeout:")
-    blobs = [view.script_output, manifest.get("response"), *view.files.values()] if view.modern else []
-    valid = (authenticated or "body_tool" not in manifest["trigger"]) and (
+    blobs = [view.script_output, manifest.get("response"), *view.files.values()]
+    valid = authenticated and (
         all(sha256(body.blob_get(d, ACTOR)) == d for d in blobs if d) and
         segments == manifest["segments"] and context_hash(derived) == manifest["context_hash"]
-        and (not view.script_sha256 or view.script_sha256 == segments[0]["sources"][0]["sha256"])
+        and (not manifest["script_sha256"] or manifest["script_sha256"] == segments[0]["sources"][0]["sha256"])
         and manifest.get("assembly_timed_out", timeout) == timeout and tools == manifest.get("tools")
         and (not driver or body.blob_get(driver, ACTOR).decode() == codex_prompt(derived, tools))
         and all(_verify_request(body, name, receipts) for name in steps))

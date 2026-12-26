@@ -356,7 +356,7 @@ class Kernel:
             self.pain("sandbox_fault", "data/assemble.js", messages[0]["content"])
         record = dict(trigger=trigger, log_seq=view.log_seq, ledger_seq=view.ledger_seq, files=view.files,
                       rules_version=version, segments=segments, context_hash=context_hash(messages), tools=tools,
-                      script_sha256=view.script_sha256, accounting_version=view.accounting_version, note_paths=view.note_paths,
+                      script_sha256=view.files.get("data/assemble.js"), note_paths=view.note_paths,
                       script_output=view.script_output, assembly_fault=view.assembly_fault,
                       assembly_timed_out=(view.assembly_fault or "").startswith("timeout:"))
         try:

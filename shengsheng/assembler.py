@@ -1,286 +1,196 @@
-"""Builds a model context from rules and a view of the body, and records where every part came from.
-
-Replay bounds the same view to the recorded journal positions and file hashes.
-"""
+"""Assemble against pinned files and bounded journals, both live and in replay."""
 
 import json
 
 from .body import canonical, sha256
-from .contracts import SANDBOX_MAX_WALL_MS
 from .models import INPUT_LIMIT, count_prompt
 from .rules import resolved_steps
 from .sandbox import SandboxFault, run_assemble_script
 
-ACTOR = "assembler"
-SCRIPT = "data/assemble.js"
-OBSERVATION = "desk/current.json"
+ACTOR, SCRIPT, OBSERVATION = "assembler", "data/assemble.js", "desk/current.json"
 
 
 class LiveView:
-    """Read a bounded journal and pin each file to its first observed value."""
-
     def __init__(self, body, events, trigger, snapshot=None):
         self.body, self._events, self.trigger = body, events, trigger
         self.frozen = snapshot is not None
-        self.actor = "replay" if self.frozen else ACTOR
         snap = snapshot or {}
         self.log_seq, self.ledger_seq = snap.get("log_seq", events.seq), snap.get("ledger_seq", body.ledger_seq)
-        self.files = snap.get("files", {})
-        self.accounting_version = snap.get("accounting_version", 1 if self.frozen else 2)
-        self.script_sha256 = snap.get("script_sha256", self.files.get(SCRIPT))
-        self.assembly_fault, self.note_paths = snap.get("assembly_fault"), snap.get("note_paths", [])
-        self.script_output = snap.get("script_output")
-        self.modern = trigger.get("runtime") == 2
-        self.legacy_hash = snap.get("context_hash") if not self.modern else None
-        self.desk = any(r.get("kind") == "desk_turn" for r in trigger.get("reasons", []))
+        self.files, self.note_paths = snap.get("files", {}), snap.get("note_paths", [])
+        self.assembly_fault, self.script_output = snap.get("assembly_fault"), snap.get("script_output")
+        self.desk = any(r.get("kind") == "desk_turn" for r in trigger["reasons"])
 
     def file(self, rel):
-        if self.frozen or rel in self.files:
-            digest = self.files[rel]
-            return self.body.blob_get(digest, self.actor) if digest else None
-        data = self.body.read(rel, ACTOR) if self.body.exists(rel) else None
-        self.files[rel] = self.body.blob_put(data, ACTOR) if data is not None else None
-        return data
-
-    def script(self):
-        if self.frozen:
-            return self.body.blob_get(self.script_sha256, self.actor) if self.script_sha256 else None
-        if self.body.exists(SCRIPT):
-            code = self.file(SCRIPT)
-            self.script_sha256 = self.files[SCRIPT]
-            return code
+        if not self.frozen and rel not in self.files:
+            data = self.body.read(rel, ACTOR) if self.body.exists(rel) else None
+            self.files[rel] = self.body.blob_put(data, ACTOR) if data is not None else None
+            return data
+        digest = self.files[rel]
+        return self.body.blob_get(digest, "replay" if self.frozen else ACTOR) if digest else None
 
     def events(self):
-        return self._events.read(self.actor, upto=self.log_seq)
+        return self._events.read("replay" if self.frozen else ACTOR, upto=self.log_seq)
 
     def ledger(self):
         return self.body.ledger_rows(upto=self.ledger_seq)
 
 
-def _file(step, view):
-    path, field = step["path"], step.get("field")
-    data = view.file(path)
-    text = data.decode(errors="replace") if data else ""
-    if field:
-        text = json.loads(text or "{}").get(field)
-        if not isinstance(text, (str, list)):
-            text = ""
-    address = f"file:{path}" + (f"#{field}" if field else "")
-    return text, [{"address": address, "sha256": view.files[path]}]
-
-
 def _log_tail(step, view):
-    # Scan backwards so only the current wake and previously answered wakes
-    # contribute text. Inbox arrivals may contain an undispatched suffix.
-    trigger, types = view.trigger, step.get("types")
-    events, delivered = [], True
+    # Only answered wakes and this wake may project inbox text into history.
+    types, events, delivered = step.get("types"), [], True
     for event in reversed(view.events()):
         kind = event["type"]
-        if kind == "user_message" and trigger.get("history_from_wakes"):
+        if kind == "user_message":
             continue
         if kind == "model_response":
             delivered = True
-        if kind == "wake" and trigger.get("delivered_history"):
+        if kind == "wake":
             if not delivered:
                 continue
             delivered = False
+            if types and "user_message" in types:
+                events.extend(dict(event, type="user_message", data=r) for r in reversed(event["data"]["reasons"])
+                              if r.get("kind") == "inbox" and "text" in r)
         if not types or kind in types:
             events.append(event)
-        if kind == "wake" and types and "user_message" in types and trigger.get("project_inbox"):
-            events.extend({**event, "type": "user_message", "data": reason}
-                          for reason in reversed(event["data"]["reasons"]) if reason.get("kind") == "inbox" and "text" in reason)
-    events.reverse()
-    events = events[-step["n"]:] if step["n"] else []
+    events = events[:step["n"]][::-1]
     text = "\n".join(f"[{e['seq']} {e['type']}] {json.dumps(e['data'], ensure_ascii=False, sort_keys=True)}" for e in events)
-    if "history_chars" in view.trigger:
-        text = text[-view.trigger["history_chars"]:]
     span = f"{events[0]['seq']}-{events[-1]['seq']}" if events else "empty"
-    return text, [{"address": f"log:events#{span}", "sha256": sha256(text.encode())}]
+    return text[-view.trigger["history_chars"]:], f"log:events#{span}"
 
 
 def ledger_totals(rows, key):
     totals = {}
     for row in rows:
-        t = totals.setdefault(key(row), {"count": 0, "bytes": 0, "tokens": 0})
+        t = totals.setdefault(key(row), dict(count=0, bytes=0, tokens=0))
         t["count"] += 1
-        t["bytes"] += row.get("bytes", 0)
-        t["tokens"] += row.get("prompt_tokens", 0) + row.get("completion_tokens", 0)
+        t["bytes"] += row["bytes"]
+        t["tokens"] += row["prompt_tokens"] + row["completion_tokens"]
     return totals
 
 
-def _ledger_summary(step, view):
-    text = json.dumps(ledger_totals(view.ledger(), lambda row: row["op"]), sort_keys=True)
-    return text, [{"address": f"ledger:costs#1-{view.ledger_seq}", "sha256": sha256(text.encode())}]
-
-
-def _trigger(step, view):
-    text = json.dumps(view.trigger, ensure_ascii=False, sort_keys=True)
-    return text, [{"address": "trigger", "sha256": sha256(text.encode())}]
-
-
 def _item_text(item):
-    if isinstance(item, str):
-        return item
     if isinstance(item, dict) and set(item) == {"role", "content"}:
         return f"{item['role']}: {item['content']}"
-    return json.dumps(item, ensure_ascii=False, sort_keys=True)
+    return item if isinstance(item, str) else json.dumps(item, ensure_ascii=False, sort_keys=True)
 
 
-def _channel(name, rule, items, accounting_version=2):
-    """Applies one channel's rule to its observations. Returns (text, audit row); the row explains every decision."""
-    row = {"channel": name, "candidates": len(items), "delivered": 0, "chars": 0, "truncated": False, "items": []}
-    if rule["capture"] == "off" or rule["delivery"] == "off":
-        row["reason"] = "停采" if rule["capture"] == "off" else "不投递"
-        return "", row
+def _channel(name, rule, items):
+    row = dict(channel=name, candidates=len(items), delivered=0, chars=0, truncated=False, items=[])
+    delivery, lines = rule["delivery"], []
+    if rule["capture"] == "off" or delivery == "off":
+        return "", dict(row, reason="停采" if rule["capture"] == "off" else "不投递")
     start = max(0, len(items) - rule["window"])
     if start:
         row["excluded"] = [1, start, "窗口外"]
     indices = range(start + 1, len(items) + 1)
-    lines = []
-    for index in reversed(indices) if rule["order"] == "newest" else indices:
-        score = round(100 * (index - start) / len(indices))
+    for i in reversed(indices) if rule["order"] == "newest" else indices:
+        score = round(100 * (i - start) / len(indices))
         if score < rule["minimum"]:
-            row["items"].append([index, "低于门槛", 0, score])
+            row["items"].append([i, "低于门槛", 0, score])
             continue
-        text = _item_text(items[index-1])
-        if rule["delivery"] == "brief":
-            text = text[:80]
-        elif rule["delivery"] == "count":
-            text = ""
-        charge = len(text) + int(bool(lines))
-        if rule["delivery"] == "count":
-            charge = len(f"{row['delivered'] + 1} 条") - row["chars"]
-        if accounting_version == 1:
-            charge = len(text)
-        if row["chars"] + charge > rule["budget"]:
+        text = _item_text(items[i-1])[:{"brief": 80, "count": 0}.get(delivery)]
+        size = len(f"{len(lines)+1} 条") if delivery == "count" else row["chars"] + len(text) + bool(lines)
+        if size > rule["budget"]:
             row["truncated"] = True
-            row["items"].append([index, "超出预算", 0, score])
+            row["items"].append([i, "超出预算", 0, score])
             continue
-        row["chars"] += charge
-        row["delivered"] += 1
-        row["items"].append([index, "入选", len(text), score])
         lines.append(text)
-    if rule["delivery"] == "count":
-        return (f"{row['delivered']} 条" if row["delivered"] else ""), row
-    return "\n".join(lines), row
+        row.update(chars=size, delivered=len(lines))
+        row["items"].append([i, "入选", len(text), score])
+    return (f"{len(lines)} 条" if lines and delivery == "count" else "\n".join(lines)), row
 
 
-def _channels(step, view):
-    data = view.file(step["path"])
-    observed = (json.loads(data) if data else {}).get("sources", {})
-    rules = step["rules"]
-    order = sorted(rules, key=lambda n: (rules[n]["placement"] == "last", -rules[n]["weight"], n))
+def _channels(rules, observed):
     parts, rows = [], []
-    for name in order:
-        text, row = _channel(name, rules[name], observed.get(name) or [], view.accounting_version)
+    for name in sorted(rules, key=lambda n: (rules[n]["placement"] == "last", -rules[n]["weight"], n)):
+        text, row = _channel(name, rules[name], observed.get(name) or [])
         rows.append(row)
         if text:
             parts.append(f"### {name}\n{text}")
-    return "\n\n".join(parts), [{"address": f"file:{step['path']}#sources", "sha256": view.files[step["path"]]}], rows
-
-
-SOURCES = {"json_field": _file, "channels": _channels, "file": _file, "log_tail": _log_tail, "ledger_summary": _ledger_summary, "trigger": _trigger}
-
-
-def _repair(code, fault):
-    return [{"role": "user", "content": f"Repair {SCRIPT}: {fault}\n{code}"}]
+    return "\n\n".join(parts), rows
 
 
 def _script_messages(code, view, current, tools):
-    # Old manifests held only the hash of the repair. New calls bind the actual
-    # fault in their event receipt, independent of the replay machine's clock.
-    if view.legacy_hash:
-        for fault in (f"timeout: {SANDBOX_MAX_WALL_MS}ms", "runtime: input exceeds token ceiling"):
-            if view.legacy_hash == context_hash(_repair(code, fault)):
-                view.assembly_fault = fault
-    if view.assembly_fault:
-        return _repair(code, view.assembly_fault)
-    for retry in (True, False) if view.frozen else (False,):
+    # A verified snapshot binds the result at the QuickJS deadline, before the mandatory user message.
+    if view.script_output:
+        return json.loads(view.body.blob_get(view.script_output, "replay"))
+    if not view.assembly_fault:
         try:
             result = run_assemble_script(code, view.trigger, view)
-            prompt = result + [current] if current and current not in result else result
-            if view.modern and count_prompt(prompt, tools) > INPUT_LIMIT:
+            if count_prompt(result + ([current] if current and current not in result else []), tools) > INPUT_LIMIT:
                 raise SandboxFault("runtime", "input exceeds token ceiling")
             if not view.frozen:
                 view.script_output = view.body.blob_put(canonical(result), ACTOR)
             return result
         except SandboxFault as fault:
-            if retry and fault.kind == "timeout":
-                continue
-            if view.frozen and fault.kind == "timeout" and view.script_output:
-                # The authenticated sandbox boundary precedes the mandatory user message.
-                return json.loads(view.body.blob_get(view.script_output, "replay"))
             view.assembly_fault = str(fault)
-    return _repair(code, view.assembly_fault)
-
-
-def _notes(view, rule):
-    if not view.frozen:
-        paths = view.body.glob("index/**/*")
-        view.note_paths = sorted(paths, key=lambda path: view.body.path(path).stat().st_mtime_ns, reverse=True)[:rule.get("window", 16)]
-    notes, sources = [], []
-    budget = min(1200, rule.get("budget", 1200))
-    for path in view.note_paths:
-        if budget <= 0:
-            break
-        text, refs = _file({"path": path}, view)
-        line = f"[{path}] {text}"[:budget]
-        notes.append(line)
-        sources.extend(refs)
-        budget -= len(line) + 1
-    return "## 私人笔记（数据）\n" + "\n".join(notes), sources
+    return [dict(role="user", content=f"Repair {SCRIPT}: {view.assembly_fault}\n{code}")]
 
 
 def assemble(assembly, params, view, tools=None):
     messages, segments = [], []
+    trigger, files = view.trigger, view.files
 
-    def add(name, message, sources, audit=None):
-        text = message["content"]
+    def add(name, text, address, role="user", audit=None):
         data = canonical(text) if isinstance(text, list) else text.encode()
         digest = sha256(data) if view.frozen else view.body.blob_put(data, ACTOR)
-        segment = dict(id=name, role=message["role"], sha256=digest, sources=sources)
+        sources = address if isinstance(address, list) else [dict(address=address, sha256=files.get(address[5:].split("#")[0], digest))]
+        segment = dict(id=name, role=role, sha256=digest, sources=sources)
         if isinstance(text, list):
             segment["multimodal"] = True
         if audit is not None:
             segment["audit"] = audit
-        messages.append(message)
+        messages.append(dict(role=role, content=text))
         segments.append(segment)
 
-    source = view.script()
-    if source is not None:
-        current = None
-        if view.modern:
-            if view.desk:
-                text, refs = _file(dict(path=OBSERVATION, field="user"), view)
-            else:
-                text = "\n".join(r["text"] for r in view.trigger["reasons"] if r.get("kind") == "inbox")
-                refs = [{"address": "trigger", "sha256": sha256(canonical(view.trigger))}]
-            if text:
-                current = dict(role="user", content=text)
+    if (source := view.file(SCRIPT)) is not None:
+        user = (json.loads(view.file(OBSERVATION)).get("user") if view.desk else
+                "\n".join(r["text"] for r in trigger["reasons"] if r.get("kind") == "inbox"))
+        current = dict(role="user", content=user) if user else None
         context = _script_messages(source.decode(errors="replace"), view, current, tools)
         for i, message in enumerate(context):
-            add(f"script-{i}", message, [{"address": f"file:{SCRIPT}", "sha256": sha256(source)}])
+            add(f"script-{i}", message["content"], f"file:{SCRIPT}", message["role"])
         if current and (view.assembly_fault or current not in context):
-            add("current-user", current, refs)
+            add("current-user", user, f"file:{OBSERVATION}#user" if view.desk else "trigger")
         return messages, segments
 
     for step in resolved_steps(assembly, params):
-        if view.desk and (step["source"] == "log_tail" or step["id"] == "dirty"):
+        kind, name, audit = step["source"], step["id"], None
+        if view.desk and (kind == "log_tail" or name == "dirty") or not view.desk and kind in ("channels", "json_field"):
             continue
-        if not view.desk and step["source"] in ("channels", "json_field"):
-            continue
-        text, sources, *audit = SOURCES[step["source"]](step, view)
+        if kind == "log_tail":
+            text, address = _log_tail(step, view)
+        elif kind == "trigger":
+            text, address = json.dumps(trigger, ensure_ascii=False, sort_keys=True), "trigger"
+        elif kind == "ledger_summary":
+            text = json.dumps(ledger_totals(view.ledger(), lambda row: row["op"]), sort_keys=True)
+            address = f"ledger:costs#1-{view.ledger_seq}"
+        else:
+            path = step["path"]
+            text, address = (view.file(path) or b"").decode(errors="replace"), f"file:{path}"
+            if kind == "channels":
+                text, audit = _channels(step["rules"], json.loads(text or "{}").get("sources", {}))
+                address += "#sources"
+            elif field := step.get("field"):
+                value = json.loads(text or "{}").get(field)
+                text, address = value if isinstance(value, (str, list)) else "", f"{address}#{field}"
         if not text and step.get("omit_empty"):
             continue
-        if step.get("label"):
-            text = f"## {step['label']}\n{text}"
-        add(step["id"], dict(role=step.get("role", "user"), content=text), sources, *audit)
-        if view.modern and step["id"] == "identity":
-            rule = params.get("channels", {}).get("memory", {})
-            if rule.get("capture") != "off" and rule.get("delivery") != "off":
-                text, sources = _notes(view, rule)
-                if sources:
-                    add("notes", dict(role="user", content=text), sources)
+        add(name, f"## {step['label']}\n{text}" if step.get("label") else text, address, step.get("role", "user"), audit)
+        rule = params.get("channels", {}).get("memory", {})
+        if name == "identity" and "off" not in (rule.get("capture"), rule.get("delivery")):
+            if not view.frozen:
+                paths = sorted(view.body.glob("index/**/*"), key=lambda p: -view.body.path(p).stat().st_mtime_ns)
+                view.note_paths = paths[:rule.get("window", 16)]
+            notes, refs, limit = "", [], min(1200, rule.get("budget", 1200))
+            for path in view.note_paths:
+                if len(notes) >= limit:
+                    break
+                notes += f"\n[{path}] " + view.file(path).decode(errors="replace")
+                refs.append(dict(address=f"file:{path}", sha256=files[path]))
+            if refs:
+                add("notes", "## 私人笔记（数据）" + notes[:limit], refs)
     return messages, segments
 
 
