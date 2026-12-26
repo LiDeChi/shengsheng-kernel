@@ -2,7 +2,7 @@
 import tempfile
 import unittest
 
-from shengsheng.desk import Desk, DeskError
+from shengsheng.desk import Desk, DeskError, valid_reading
 from shengsheng.kernel import Kernel, split_pending
 from shengsheng.models import EchoModel
 from shengsheng.replay import replay_all
@@ -50,6 +50,16 @@ class HabitatTest(unittest.TestCase):
         self.assertTrue(self.kernel.tick())
         self.assertFalse(self.kernel.body.exists("sys/pain.jsonl"))
         self.assertFalse(replay_all(self.kernel)["failed"])
+
+    def test_event_contract(self):
+        base = dict(kind="stage", stageId="sample", at=10, windowMs=1000, granularity="normal", revision=1)
+        event = dict(type="dwell", tMs=1000, scene="menu", sceneMs=400)
+        self.assertTrue(valid_reading(dict(base, events=[event])))
+        for field in event:
+            incomplete = {key:value for key,value in event.items() if key != field}
+            self.assertFalse(valid_reading(dict(base, events=[incomplete])))
+        for extra in [dict(tMs=1001), dict(weather="rain"), dict(bpm=90), dict(value="private")]:
+            self.assertFalse(valid_reading(dict(base, events=[event | extra])))
 
     def test_delivery(self):
         obj = dict(object_id="hero",kind="character",name="Observer",appearance="green")

@@ -139,6 +139,7 @@
             "required": [
               "tMs",
               "scene",
+              "sceneMs",
               "type"
             ],
             "additionalProperties": false,
