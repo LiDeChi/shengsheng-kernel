@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .process import Tools, dereference
 from .body import DESIGNER, BodyError, canonical, sha256
-from .kernel import PRIVATE, SIGNAL, OUTBOX, CHANNELS, OBSERVATION, TRIGGERS, LISTENER
+from .kernel import PRIVATE, SIGNAL, OUTBOX, CHANNELS, OBSERVATION, TRIGGERS, LISTENER, DEFAULTS
 from .pulse import ROOT, pulse_payload
 from .rules import schema
 
@@ -33,12 +33,10 @@ def require(condition, status=400, code="INVALID_REQUEST"):
 
 class Desk:
     def __init__(self, kernel):
-        self.kernel, self.body, self.lock = kernel, kernel.body, kernel.lock
-        kernel.paired = True
+        self.kernel, self.body, self.lock, kernel.paired = kernel, kernel.body, kernel.lock, self
         self.receipts, self.recent, self.cursor, self.stages = {}, {}, {}, {}
         self.pending, self.ready = set(), threading.Condition(self.lock)
-        for path in self.body.glob("calls/*.json"):
-            self._index(self.body.read_json(path, DESK))
+        for path in self.body.glob("calls/*.json"): self._index(self.body.read_json(path, DESK))
         if "channels" not in self._channels()[1]: raise ValueError("Desk requires channel rules")
         if not self.body.exists(MIND_ID): self.body.write_json(MIND_ID, dict(mind_id=str(uuid.uuid4())), DESIGNER)
         self.mind_id = self.body.read_json(MIND_ID, DESK)["mind_id"]
@@ -91,6 +89,8 @@ class Desk:
         require(self.body.read_json(path, DESK, {}).get("projectId", project) == project, 409, "PROJECT_CONFLICT")
         self.kernel.artifact("favorite", path, canonical(dict(obj, projectId=project)) if save else None, "user")
 
+        self.kernel.on_signal(dict(project=project, favorite=dict(stageId=stage or key, enabled=save, path=path)))
+
     def state(self, project, cursor=None, poll=True):
         (version, params), desk = self._channels(), self._desk_state()
         share = desk["share"] and project == "proj-default"
@@ -100,7 +100,11 @@ class Desk:
         start = self.cursor.get(project, 0) if cursor is None else cursor
         require(type(start) is int and start >= 0)
         if poll: self.cursor[project] = len(actions)
-        status = dict(channels=params["channels"], listener=self.body.read_json(LISTENER, DESK, {}).get("pointers", []),
+        focus, book, brief = (self.body.read_json(p, DESK, {}) for p in ("data/habitat/focus.json", "data/habitat/residents.json", LISTENER))
+        if focus.get("projectId", project) != project: focus = (self.body.read_json("wake/signal.json", DESK) or {}).get("p:"+project, {}).get("focus", {})
+        status = dict(channels=params["channels"], listener=brief.get("pointers", []) if brief.get("project",project)==project else [],
+                      granularity=focus.get("granularity","coarse"), granularityByStage=focus.get("granularityByStage",{}),
+                      world=self.body.glob("data/world/*.md")[-8:], appearance=book.get("appearance",{}), residents=[r for r in book.get("items", []) if r.get("projectId")==project],
                       localStage=True, stageSignals=params["channels"]["component"]["capture"]=="on",
                       stage=self.stages.get(project,(None,None))[1], recentActions=[a for a in actions[-4:] if not a.get("stopped")],
                       residuals={t["id"]:t["residual"] for t in self.body.read_json(TRIGGERS, DESK)
@@ -111,32 +115,36 @@ class Desk:
                     canUndo=bool(desk["undo"]), log=desk["log"][:-21:-1], traces=self.recent.get(project, []),
                     share=share, sharedIds=[], lastShared=desk["signals"][-4:] if share else [])
 
-    def control(self, body):
-        version, params = self._channels(body)
-        action, desk = body.get("action", body.get("control")), self._desk_state()
-        channels = params["channels"]
-        if action == "capture":
+    def control(self, body, actor="user"):
+        version, params = self._channels(body if actor=="user" else None)
+        action, desk, channels = body.get("action", body.get("control")), self._desk_state(), params["channels"]
+        if action == "pin":
+            project = body["projectId"]
+            path = "data/collection/~" + sha256(canonical([project,body["stageId"],body["object_id"]])) + ".json"
+            require(self.body.read_json(path, DESK, {}).get("linked"),409,"UNLINKED")
+            return self.kernel.publish(project, uuid.uuid4().hex, [dict(name="pin", args=dict(path=path), status="done")])
+        if action == "capture" or actor=="mind" and action=="budget":
             channel, value = body.get("channel"), body.get("value")
-            require(channel in CHANNELS and value in ("on", "off"))
-            before = channels[channel]["capture"]
+            require(channel in CHANNELS and (value in ("on","off") if action=="capture" else type(value) is int and 0<=value<=20000))
+            before = channels[channel][action]
             if before != value:
-                if channel == "component": self.stages.clear()
-                channels[channel]["capture"] = value
-                new = self.kernel.rules.set_param("channels", channels, "user")
-                change = dict(channel=channel, before=before, after=value)
-                desk["undo"].append(dict(previous=version, adopted=new, **change))
-                desk["log"].append(dict(at=int(self.body.clock() * 1000), version=int(new), status="已采用",
-                                        field="capture", risk="用户操作", cost=0, evidence="来源",
-                                        reason="用户在上下文面板中切换", **change))
+                if channel == "component" and action=="capture": self.stages.clear()
+                channels[channel][action] = value
+                new = self.kernel.rules.set_param("channels", channels, actor)
+                desk["undo"].append(version)
+                desk["log"].append(dict(at=int(self.body.clock()*1000),version=int(new),status="已采用",field=action,
+                    risk="用户操作" if actor=="user" else "心智",cost=0,evidence="来源",channel=channel,before=before,after=value,
+                    reason=body.get("reason","用户在上下文面板中切换")))
         elif action == "undo":
             require(desk["undo"], 409, "DESK_BLOCKED")
-            previous = desk["undo"].pop()
-            entry = next((row for row in reversed(desk["log"]) if row["status"] == "已采用"), None)
-            require(entry and previous and channels[entry["channel"]]["capture"] == entry["after"], 409, "DESK_BLOCKED")
-            if int(version) == entry["version"]:
+            active = [row for row in desk["log"] if row["status"]=="已采用"][-len(desk["undo"]):]
+            entry = next((r for r in reversed(active) if str(r["version"])==body.get("targetId",str(r["version"]))),None)
+            require(entry and channels[entry["channel"]][entry["field"]] == entry["after"], 409, "DESK_BLOCKED")
+            previous = desk["undo"].pop(active.index(entry))
+            if int(version) == entry["version"] and "targetId" not in body:
                 self.kernel.rules.checkout(previous["previous"] if isinstance(previous, dict) else previous, "user", "desk undo")
             else:
-                channels[entry["channel"]]["capture"] = entry["before"]
+                channels[entry["channel"]][entry["field"]] = entry["before"]
                 self.kernel.rules.set_param("channels", channels, "user")
             entry["status"] = "已撤销"
         elif action == "stop":
@@ -160,21 +168,23 @@ class Desk:
         else: require(action == "dismiss")
         self.body.write_json(STATE, desk, DESK)
         if action in ("undo", "dismiss", "veto"):
+            self.kernel.on_signal(dict(project=body["projectId"], layout_feedback=dict(action=action,targetId=body.get("targetId",version))))
             self.kernel.pain("veto" if action == "veto" else "human_friction", body.get("targetId", version), action, "human")
-        self.kernel.events.append("desk_control", dict(action=action, **{k: body[k] for k in ("channel","value","targetId") if k in body}), "user")
+        self.kernel.events.append("desk_control", dict(action=action, **{k: body[k] for k in ("channel","value","targetId") if k in body}), actor)
 
     def signal(self, body):
         (_, params), project = self._channels(body), body["projectId"]
         if (feedback := body.get("layout_feedback")) is not None:
-            require(feedback["action"] in ("undo", "skip", "keep") and isinstance(feedback["targetId"], str))
+            require(not {"component","stage"}.intersection(body) and feedback["action"] in ("undo", "skip", "keep", "dismiss", "veto") and isinstance(feedback["targetId"], str))
             self.kernel.pain("human_friction", feedback["targetId"], "layout_feedback:" + feedback["action"], "human")
-            return self.kernel.on_signal(dict(project=project, layout_feedback=feedback))
+            require(self.kernel.on_signal(dict(project=project, layout_feedback=feedback)) is not False,503,"SIGNAL_UNPROCESSED")
+            return
         require(params["channels"]["component"]["capture"] == "on", 409, "SHARING_DISABLED")
         if (stage := body.get("stage")) is not None:
             require("component" not in body and STAGE.is_valid(stage))
             require(len({o["object_id"] for o in stage["objects"]}) == len(stage["objects"]))
             mark = dict(id=stage["id"], at=stage["at"])
-            if project in self.stages and self.stages[project][1] == mark: return
+            if self.stages.get(project,(None,None))[1] == mark: return
             # Only the local gate gets the window. Never queue or journal its object rows.
             delivery = self.kernel.on_signal(dict(project=project, stage=stage), queue=False)
             require(delivery is not False, 503, "STAGE_UNPROCESSED")
@@ -210,8 +220,8 @@ class Desk:
         observation = {k: body.get(k) for k in TURN_FIELDS} | dict(project=project, sources=sources)
         if "workspace" not in sources: observation.update(desk=[], free=False)
         digest = sha256(canonical(observation))
-        require(all(t.get("function", {}).get("name") not in PRIVATE.keys() | {SIGNAL} for t in observation["surfaceTools"] or []),
-                400, "RESERVED_TOOL")
+        reserved = PRIVATE.keys() | {SIGNAL,"pin"} | {t["function"]["name"] for t in DEFAULTS["habitat"]}
+        require(all(t.get("function", {}).get("name") not in reserved for t in observation["surfaceTools"] or []),400,"RESERVED_TOOL")
         key = project, request
         self.ready.wait_for(lambda: key not in self.pending)
         if receipt := self.receipts.get(key):

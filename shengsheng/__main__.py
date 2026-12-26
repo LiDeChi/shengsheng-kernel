@@ -33,17 +33,12 @@ def main(argv=None):
     desk.add_argument("--port", type=int, default=0)
     args = parser.parse_args(argv)
     cmd = args.cmd
-    if cmd == "pulse":
-        print_pulse(ROOT, args.agent)
-        return 0
+    if cmd == "pulse": return print_pulse(ROOT, args.agent)
 
     model = MODELS[args.model]() if cmd in ("desk", "run", "tick") else EchoModel()
     if isinstance(model, CodexModel):
         try: model.check_login()
-        except FileNotFoundError:
-            parser.error("Install @openai/codex and run codex login")
-        except (LoginRequired, OSError, subprocess.TimeoutExpired) as error:
-            parser.error(str(error))
+        except (LoginRequired, OSError, subprocess.TimeoutExpired) as error: parser.error(str(error))
     kernel = Kernel(args.body, model, evolve=args.evolve)
     if cmd == "init":
         kernel.init()
@@ -53,15 +48,12 @@ def main(argv=None):
         while True:
             call_id = kernel.tick()
             output = kernel.body.path(f"outbox/{call_id}.txt").read_text() if call_id else "asleep"
-            if cmd == "tick":
-                print(output)
-                break
+            if cmd == "tick": return print(output)
             if call_id: print(f"[{call_id}] {output}", flush=True)
             time.sleep(args.interval)
     elif cmd == "desk":
         from .desk import make_server, write_link
-        if not kernel.body.exists("rules/HEAD"):
-            parser.error("Initialize this body with init before pairing")
+        if not kernel.body.exists("rules/HEAD"): parser.error("Initialize this body with init before pairing")
         with make_server(kernel, args.port) as server:
             write_link(args.link, server.server_port, server.token)
             print(f"desk on 127.0.0.1:{server.server_port}, link file {args.link}", flush=True)

@@ -8,5 +8,5 @@ dependencies = ["httpx>=0.28.1,<1", "quickjs==1.19.4", "pydantic-ai-slim[openai]
 packages = ["shengsheng", "metrics"]
 
 [tool.setuptools.package-data]
-shengsheng = ["defaults.json", "*.schema.json"]
+shengsheng = ["defaults.json", "*.schema.json", "seed/*.js", "seed/habitat/*.json", "seed/habitat/*.js"]
 metrics = ["spec.json"]

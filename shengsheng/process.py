@@ -1,5 +1,5 @@
 """Private capability set for a single mind turn."""
-import asyncio, ipaddress, json, math, os, re
+import asyncio, ipaddress, json, math, os, re, ssl
 
 import httpx
 from .body import KERNEL, BodyError, canonical
@@ -31,13 +31,14 @@ async def fetch(url, transport=None):
     if (target.scheme != "https" or target.userinfo or target.port or target.fragment
             or host not in os.getenv("SHENGSHENG_WORLD_HOSTS", HOSTS).split(",")):
         raise ValueError("expected an allowed HTTPS origin")
-    async with asyncio.timeout(8), httpx.AsyncClient(trust_env=False, transport=transport, timeout=5) as client:
+    proxy = None if transport else os.getenv("SHENGSHENG_WORLD_PROXY")
+    async with asyncio.timeout(8), httpx.AsyncClient(trust_env=False, transport=transport, proxy=proxy, verify=ssl.create_default_context() if proxy else True, timeout=5) as client:
         records = await asyncio.get_running_loop().getaddrinfo(host, 443)
         ip = ipaddress.ip_address(records[0][4][0])
         if not ip.is_global or ip.is_multicast: raise ValueError("non-public address")
         # Pin the checked address for transport, preserving TLS and HTTP identity.
         headers = {"Host": host, "Accept-Encoding": "identity"}
-        async with client.stream("GET", target.copy_with(host=str(ip)), headers=headers, extensions={"sni_hostname": host}) as response:
+        async with client.stream("GET", target if proxy else target.copy_with(host=str(ip)), headers=headers, extensions={"sni_hostname": host}) as response:
             response.raise_for_status()
             mime = response.headers.get("Content-Type", "").partition(";")[0].lower()
             if mime not in ("text/plain", "text/markdown", "text/html", "application/json", "application/xml", "text/xml"):

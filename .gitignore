@@ -3,3 +3,6 @@ __pycache__/
 /body/
 /.telemetry/
 /mlruns/
+
+*.egg-info/
+/desk.link

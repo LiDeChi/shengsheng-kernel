@@ -154,42 +154,32 @@
               },
               "type": {
                 "enum": [
-                  "hesitation",
+                  "dwell",
+                  "backtrack",
+                  "morph",
+                  "draft_abort",
+                  "anchor_select",
+                  "interact",
+                  "tune",
                   "retry_loop",
-                  "audio_skip",
-                  "creator_tune",
-                  "complete",
-                  "replay",
-                  "cue",
-                  "interact"
+                  "hesitation",
+                  "complete"
                 ]
               },
               "scene": {
                 "$ref": "#/$defs/token"
               },
-              "mood": {
-                "$ref": "#/$defs/token"
-              },
               "target": {
                 "$ref": "#/$defs/token"
-              },
-              "weather": {
-                "$ref": "#/$defs/token"
-              },
-              "light": {
-                "$ref": "#/$defs/number"
-              },
-              "wind": {
-                "$ref": "#/$defs/number"
-              },
-              "bpm": {
-                "$ref": "#/$defs/number"
               },
               "value": {
                 "$ref": "#/$defs/number"
               },
               "priority": {
                 "$ref": "#/$defs/number"
+              },
+              "fromTarget": {
+                "$ref": "#/$defs/token"
               }
             }
           }

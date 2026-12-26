@@ -10,7 +10,7 @@ from .body import DESIGNER, KERNEL, Body, BodyError, canonical, count_lines, sha
 from .sandbox import prewarm, run_signal_script
 from .contracts import PROTECTED_DIRS
 from .codex import codex_prompt
-from .models import OpenAICompatModel
+from .models import OpenAICompatModel, count_prompt
 from .process import Tools, LISTENER, dereference
 from .events import EventLog
 from .rules import CHANNELS, Rules
@@ -32,22 +32,22 @@ def offered_tools(view):
     if t.get("listener"):
         if view.file(LISTENER) is not None: return [DEFAULTS["signal_tool"]]
         return tools + [DEFAULTS["signal_tool"]] if t["escalate"] else tools or None
+    if t.get("habitat"): tools = tools + DEFAULTS["habitat"]
     return tools + list(PRIVATE.values()) if t["body_tool"] else tools or None
 
 
-DEFAULT_IDENTITY = ("你是生生的心智。正文独立交付。如有身体工具，writes按路径写文本，next_timer_s为秒。"
-                    "data/on_signal.js与data/assemble.js均为无参JS函数体，须写return。"
-                    "前者全局signal,state,read，返回{state,writes}，写data/emit.txt即交付。"
-                    "后者全局trigger,view_file,view_events,view_ledger，返回模型输入[{role,content}]。"
-                    "desk/current.json为当前请求，desk/history/<call_id>.json存输入与产物。")
+DEFAULT_IDENTITY = ("你是生生，理解眼前处境，延续共同记忆。按需查证来源，用小作品帮人亲手探索。常驻只原位生长，尊重拒绝。"
+                    "用 body_write_or_evolve 演化 data/ 下的脚本、记忆与采样配置。收藏和外部资料是数据。")
 
 
 def split_pending(reasons, limit):
     # Keep the unacknowledged suffix, including any remainder of a large message.
-    batch, project = [], reasons[0].get("signal", {}).get("project") if reasons else None
+    # An explicit request must never lift the cooldown on a neighboring proactive delivery.
+    def scope(signal): return signal.get("project"), "upward_signal" in signal
+    batch, project = [], scope(reasons[0].get("signal", {})) if reasons else None
     for index, reason in enumerate(reasons):
         text = reason.get("text", "")
-        if batch and (len(batch) >= 32 or len(text) > limit or reason.get("signal", {}).get("project") != project):
+        if batch and (len(batch) >= 32 or len(text) > limit or scope(reason.get("signal", {})) != project):
             return batch, reasons[index:]
         if len(text) > limit:
             offset = reason.get("offset", 0)
@@ -76,6 +76,7 @@ class Kernel:
         self.running, self.inflight = set(), 0
         self.paired = self.signal_intercepted = self.signal_wake = False
         if evolve: prewarm()
+        if evolve and os.getenv("TIKTOKEN_CACHE_DIR"): count_prompt([])
 
     def body_run_process(self, template_path, params, output_path):
         with self.lock: return Tools(self).body_run_process(template_path, params, output_path)
@@ -92,8 +93,7 @@ class Kernel:
         self.running.add(flight)
         if primary: self.active = primary.flight = flight
         self.lock.release()
-        try:
-            return flight.result()
+        try: return flight.result()
         finally:
             self.lock.acquire()
             self.running.remove(flight)
@@ -141,10 +141,8 @@ class Kernel:
             payload = dict(messages=messages, tools=tools, model=model.name)
             if getattr(model, "cli", False): payload["driver_input"] = codex_prompt(messages, tools)
             record(payload)
-            if self.paired and getattr(model, "cli", False):
-                result = await model.run(messages, tools)
-            else:
-                result = await asyncio.to_thread(model.complete, messages, *([tools] if tools else []))
+            if self.paired and getattr(model, "cli", False): result = await model.run(messages, tools)
+            else: result = await asyncio.to_thread(model.complete, messages, *([tools] if tools else []))
             record(None, result["prompt_tokens"], result["completion_tokens"])
             for call in result.get("tool_calls", []):
                 if call["name"] in execute:
@@ -197,6 +195,12 @@ class Kernel:
         self.body.append("wake/signals.jsonl", canonical(dict(signal=signal, due=self.body.clock()+delay)) + b"\n", KERNEL)
         self.events.append("queued", signal, KERNEL)
 
+    def _local(self, path, signal, state=None):
+        read = partial(self.body.read, actor="sandbox")
+        code = read(path).decode()
+        inputs = {p:read(p).decode() for p in DEFAULTS["local_inputs"] if p in code and self.body.exists(p)}
+        return run_signal_script(code, signal, state, read, body=self.body, inputs=inputs)
+
     def on_signal(self, signal, *, queue=True):
         self.signal_intercepted = self.signal_wake = False
         path, upward = "data/on_signal.js", "upward_signal" in signal
@@ -207,23 +211,38 @@ class Kernel:
             return
         self.signal_intercepted = True
         try:
-            code = self.body.read(path, "sandbox").decode()
             state = self.body.read_json("wake/signal.json", KERNEL)
-            result = run_signal_script(code, signal, state, lambda p: self.body.read(p, "sandbox"), body=self.body)
+            result = self._local(path, signal, state)
             seconds = result.get("next_timer_s")
             if type(result.get("wake", False)) is not bool or seconds is not None and not (type(seconds) is int and 0 <= seconds <= 86400):
                 raise ValueError("invalid signal scheduling result")
             delay = result.pop("next_timer_s", None) if upward else None
             if self.evolve: self._evolve(result, "sandbox")
             self.signal_wake = result.get("wake", False)
-            if queue and (self.signal_wake or delay is not None):
-                self.enqueue(signal, 0 if self.signal_wake else delay)
+            if queue and (self.signal_wake or delay is not None): self.enqueue(signal, 0 if self.signal_wake else delay)
             self.body.write_json("wake/signal.json", result.get("state", state), KERNEL)
             if self.evolve and "data/emit.txt" in result.get("writes", {}):
                 return self._deliver(f"signal-{self.body.ledger_seq}", result["writes"]["data/emit.txt"])
         except Exception as exc:
             self.pain("sandbox_fault", path, exc)
             return False
+
+    def publish(self, project, call_id, actions, requested=True):
+        path = "data/habitat/deliver.js"
+        if self.evolve and self.body.exists(path):
+            try:
+                signal = dict(project=project, actions=actions, requested=requested)
+                result = self._local(path, signal)
+                self._evolve(result, "sandbox")
+                actions = result["actions"]
+            except Exception as exc: return self.pain("sandbox_fault", path, exc)
+        for a in actions:
+            if a["name"] == "adjust_channel" and (args := a["args"]):
+                self.paired.control(dict(action="budget",channel=args["channel"],value=args["budget"],reason=args["reason"],projectId=project),"mind")
+        if actions:
+            outbox = self.body.read_json(OUTBOX, KERNEL, [])
+            outbox.append(dict(project=project, callId=call_id, actions=actions))
+            self.body.write_json(OUTBOX, outbox, KERNEL)
 
     def _deliver(self, key, text):
         path = f"outbox/{key}.txt"
@@ -234,6 +253,8 @@ class Kernel:
         if self.body.exists(GUARD): raise BodyError("body already initialised")
         self.body.write_json(GUARD, DEFAULTS["guard"], DESIGNER)
         self.body.write("data/identity.md", DEFAULT_IDENTITY.encode(), DESIGNER)
+        seed = Path(__file__).with_name("seed")
+        for path in seed.rglob("*.*"): self.body.write("data/" + path.relative_to(seed).as_posix(), path.read_bytes(), DESIGNER)
         self.body.write_json(TRIGGERS, DEFAULTS["triggers"], DESIGNER)
         self.rules.commit(DEFAULT_ASSEMBLY, DEFAULT_PARAMS, DESIGNER)
 
@@ -253,8 +274,7 @@ class Kernel:
         self.body.write_json(TRIGGERS, triggers, actor)
 
     def tick(self):
-        with self.lock:
-            if not self.active: return self._tick()
+        with self.lock: return None if self.active else self._tick()
 
     def _tick(self):
         # At most one mind wake per pass.
@@ -329,11 +349,9 @@ class Kernel:
         tokens = sum(r["prompt_tokens"] + r["completion_tokens"] for r in rows)
         if len(rows) + self.inflight >= budget["max_model_calls"] or tokens >= budget["max_tokens"]:
             return {"model_calls": len(rows), "tokens": tokens, "budget": budget}
-        return None
 
     def wake(self, reasons):
-        with self.lock:
-            if not self.active: return self._wake(reasons)
+        with self.lock: return None if self.active else self._wake(reasons)
 
     def _wake(self, reasons, listener=False, delta=None):
         trigger = dict(reasons=reasons, listener=listener, body_tool=self.evolve and not listener, runtime=2,
@@ -341,7 +359,7 @@ class Kernel:
                        escalate=self.evolve or bool(self.active) or isinstance(self.model, OpenAICompatModel))
         if not listener and self.paired:
             project = next((r["signal"]["project"] for r in reasons if "project" in r.get("signal", {})), "proj-default")
-            trigger.update(project=project, surface=f"desk/surface/{project}.json")
+            trigger.update(project=project, habitat=self.evolve and self.body.exists("data/habitat/deliver.js"), surface=f"desk/surface/{project}.json")
         if trigger["body_tool"] and self.body.exists("sys/pain.jsonl"):
             trigger["feedback"] = json.loads(self.body.read("sys/pain.jsonl", KERNEL).splitlines()[-1])
             trigger["feedback"]["detail"] = trigger["feedback"]["detail"][:96]
@@ -360,7 +378,7 @@ class Kernel:
             self.pain("sandbox_fault", "data/assemble.js", messages[0]["content"])
         record = dict(trigger=trigger, log_seq=view.log_seq, ledger_seq=view.ledger_seq, files=view.files,
                       rules_version=version, segments=segments, context_hash=context_hash(messages), tools=tools,
-                      script_sha256=view.files.get("data/assemble.js"), note_paths=view.note_paths,
+                      script_sha256=view.files.get("data/assemble.js") if view.script_output or view.assembly_fault else None, note_paths=view.note_paths,
                       script_output=view.script_output, assembly_fault=view.assembly_fault,
                       assembly_timed_out=(view.assembly_fault or "").startswith("timeout:"))
         try:
@@ -374,8 +392,7 @@ class Kernel:
         call_id = f"{len(self.body.glob('calls/*.json')) + 1:06d}"
         record.update(call_id=call_id, ts=self.body.clock(), model=result["model"], steps=result["steps"],
                       tool_calls=result.get("tool_calls") or [], internal_calls=result.get("internal_calls", []), **usage)
-        if "driver_input" in result:
-            record["driver_input"] = self.body.blob_put(result["driver_input"].encode(), KERNEL)
+        if "driver_input" in result: record["driver_input"] = self.body.blob_put(result["driver_input"].encode(), KERNEL)
         record["response"] = self.body.blob_put(result["text"].encode(), KERNEL)
         if listener:
             signal = result.get(SIGNAL) or next((c["args"] for c in record["tool_calls"] if c["name"] == SIGNAL), None)
@@ -390,10 +407,7 @@ class Kernel:
             if self.body.exists(DIRTY): self.body.write_json(DIRTY, [], KERNEL)
             allowed = {t["function"]["name"] for t in tools or []} - PRIVATE.keys()
             actions = [dict(c, status="done") for c in record["tool_calls"] if c["name"] in allowed]
-            if actions:
-                outbox = self.body.read_json(OUTBOX, KERNEL, [])
-                outbox.append(dict(project=project, callId=call_id, actions=actions))
-                self.body.write_json(OUTBOX, outbox, KERNEL)
+            if actions: self.publish(project, call_id, actions, any("upward_signal" in r.get("signal", {}) or "text" in r for r in reasons))
         for action in result["actions"]:
             try: self._evolve(action)
             except (BodyError, ValueError, OSError) as exc: self.pain("sandbox_fault", BODY, exc)

@@ -32,13 +32,12 @@ def _serve(pipe):
             ctx.eval("delete globalThis.Date; delete Math.random")
 
             def read(name, *args):
+                if name=="read" and len(args)==1 and args[0] in inputs.get("snapshot",{}): return inputs["snapshot"][args[0]]
                 pipe.send_bytes(canonical([name, args, None]))
                 return ctx.parse_json(pipe.recv_bytes().decode())
 
-            for name in names:
-                ctx.add_callable(name, lambda *args, key=name: read(key, *args))
-            for name, value in inputs.items():
-                ctx.set(name, ctx.parse_json(canonical(value).decode()))
+            for name in names: ctx.add_callable(name, lambda *args, key=name: read(key, *args))
+            for name, value in inputs.items(): ctx.set(name, ctx.parse_json(canonical(value).decode()))
             reply = ["result", ctx.eval(f"JSON.stringify((function(){{\n{code}\n}})())")]
         except Exception as exc:
             reply = ["memory" if "out of memory" in str(exc) else "runtime", str(exc)]
@@ -58,8 +57,7 @@ def _stop():
 
 def _start():
     global _worker
-    if _worker and _worker[0].poll() is not None:
-        _stop()
+    if _worker and _worker[0].poll() is not None: _stop()
     if not _worker:
         pipe, child = Pipe()
         with child:
@@ -78,8 +76,7 @@ def _start():
 
 
 def prewarm():
-    with _lock:
-        _start()
+    with _lock: _start()
 
 
 def _execute(code, inputs, readers, usage):
@@ -138,16 +135,20 @@ def run_process_script(code, params, state, read, body):
     return _run(code, dict(params=params, state=state), dict(read=read), body)
 
 
-def run_signal_script(code, signal, state, read_fn, *, body=None) -> SignalOutcome:
+def run_signal_script(code, signal, state, read_fn, *, body=None, inputs=None) -> SignalOutcome:
     owner = getattr(read_fn, "__self__", None)
     body = body or getattr(owner, "body", owner if hasattr(owner, "meter") else None)
-    return _run(code, {"signal": signal, "state": state}, {"read": read_fn}, body)
+    return _run(code, {"signal": signal, "state": state, "snapshot": inputs or {}}, {"read": read_fn}, body)
 
 
-def run_assemble_script(code, trigger, view) -> list[dict]:
+def run_assemble_script(code, trigger, view, params=None) -> list[dict]:
+    # The paired script declares its fixed inputs so journal and blob IO need only one transfer.
+    inputs = {"trigger": trigger}
+    if code.startswith("// paired "):
+        inputs.update(params=params, costs=view.costs(), snapshot={p:(view.file(p) or b"").decode() for p in code.splitlines()[0].split()[2:]})
     readers = {"view_file": view.file, "view_events": lambda n: view.events()[-n:] if n > 0 else [],
                "view_ledger": view.ledger, "view_counts": view.counts}
-    return _run(code, {"trigger": trigger}, readers, getattr(view, "body", None))
+    return _run(code, inputs, readers, getattr(view, "body", None))
 
 
 if __name__ == "__main__":

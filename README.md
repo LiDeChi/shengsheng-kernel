@@ -10,10 +10,6 @@ source .venv/bin/activate
 uv pip install -r pyproject.toml
 ```
 
-## 研究与复现
-
-[信息分层和对照实验](research/README.md)记录原文如何进入前台，分开报告检索、动作和失败原因。[陈隅试验](research/chenyu.md)分别考察修稿、纠正后的介入和读者理解。额外评测依赖只安装到独立环境。
-
 ## 运行机制
 
 - **身体**：一个目录保存全部状态。每次读、写、模型调用都记入成本账本 `ledger/costs.jsonl`。
@@ -90,27 +86,26 @@ BECOMING_DESK=1 BECOMING_LINK_FILE="$HOME/.shengsheng/freestyle.json" bash start
 - `.js` 模板是 QuickJS 函数体。常驻工作进程使用独立上下文，提供 `params`、上次 JSON 输出 `state` 和 `read(pointer)`。`interval_s` 大于 0 时每次到期在 tick 执行，按同一输出路径重新运行并设为 0 可停止周期执行。状态解释器返回 `{states:{a:0.4},residual:0.6,pointer:"data/raw#L1-L3"}` 时，每个概率须在 0 到 1 之间，概率之和加残差须为 1。残差从阈值以内升至 `params.threshold` 以上时，内核将原始指针和残差排队。默认阈值为 1。
 - JSON 模板如 `{"mode":"model","brief":"整理局部资料","pointers":["data/worlds/a/raw#L1-L2"],"steps":["提取事实","写出结果"]}`。每次执行独立组装上下文，只读授权片段，逐步累积本次对话，最后一条回复写到输出路径。步骤为 1 至 8 个字符串。位于 `data/worlds/<id>/` 的模板只能引用该目录内的文件。子代理没有父级工具。
 - 默认组装和定时唤醒附带原始资源消耗及 `files[path].write/read`。自定义组装脚本可调用 `view_counts()`。只有主心智组装或显式读取数据文件计入采纳，前台、派生进程、门控、轮询和离线重放的读取均排除。
-- `world_fetch(url, slug)` 接受公开 HTTPS 文本，原始 UTF-8 字节按 `env` 写入 `data/world/<slug>.md`。默认主机为 `docs.python.org`、`www.rfc-editor.org`、`developer.mozilla.org`、`www.w3.org`。操作者可用 `SHENGSHENG_WORLD_HOSTS` 覆盖为逗号分隔的可信主机全名。仅允许 443 端口、直连已解析的公网地址和 GET，不跟随重定向。总超时 8 秒，响应上限 512 KiB。网页原文作为数据保留。
+- `world_fetch(url, slug)` 接受公开 HTTPS 文本，原始 UTF-8 字节按 `env` 写入 `data/world/<slug>.md`。默认主机为 `docs.python.org`、`www.rfc-editor.org`、`developer.mozilla.org`、`www.w3.org`。操作者可用 `SHENGSHENG_WORLD_HOSTS` 覆盖为逗号分隔的可信主机全名。仅允许 443 端口与 GET，默认直连已解析的公网地址，不跟随重定向。总超时 8 秒，响应上限 512 KiB。网页原文作为数据保留。
 
 ## 收藏与验收
 
-在已有的 Desk 认证、工作区、项目、`mindId` 与版本字段之外，收藏请求增加以下字段。额外的实例属性也会保留。
+纸面沿用已认证的 Desk 会话。收藏时传作品和对象标识，服务端从作品登记表解析外形、作品来源、规格路径与历史指针。下例省略由宿主填入的项目、心智标识和版本。
 
 ```json
 {
   "op": "favorite",
+  "enabled": true,
   "object": {
+    "stageId": "work-a",
     "object_id": "item-1",
-    "type": "person",
-    "appearance": "外形描述",
-    "spec_path": "data/worlds/a/agent.json",
-    "source_work": "work-1",
-    "history_pointer": "data/worlds/a/history.md#L2-L5"
+    "kind": "item",
+    "name": "音叉"
   }
 }
 ```
 
-`state.favorites` 返回本项目的实例。使用 `{"op":"favorite","object_id":"item-1","favorite":false}` 移出持久库。未收藏的对象不会自动入库。网页、进程输出和收藏变更都由事件链绑定 `calls/requests/` 收据与 `blobs/` 快照。离线 `replay_all(kernel, artifacts)` 在核验成功后将还原的文件字节填入传入的空字典，保留现场文件不变。取消收藏会移除当前实例，历史快照仍用于回放。旧版 v1 计费与撤销迁移已移除。
+`state.favorites` 只返回本项目已收藏的对象。用同一对象和 `"enabled": false` 取消收藏。已钉住的常驻项保留自己的位置和记忆。网页、进程输出和收藏变更都由事件链绑定 `calls/requests/` 收据与 `blobs/` 快照。离线 `replay_all(kernel, artifacts)` 在核验成功后将还原的文件字节填入传入的空字典，保留现场文件不变。取消收藏会移除当前实例，历史快照仍用于回放。旧版 v1 计费与撤销迁移已移除。
 
 ```sh
 python3 -m unittest
@@ -122,26 +117,36 @@ python3 -m shengsheng pulse --agent
 
 `pulse` 读取最新记录。上述本地检查复用仓库行数和提示词规则，检查冻结文件哈希与 0444 权限，在本机通过 HTTP 发送 12 个前台请求并校验阻塞中的后台任务。它使用本地模型和网页测试服务，不衡量公网延迟。Git 不保存普通文件的只读位，新检出环境需要恢复两份冻结文件的 0444 权限。
 
-## 双臂评测
+## 共同成长环境
 
-`--evolve` 允许模型通过内部工具读写 `index/` 和 `data/`、设置脚本及定时唤醒。每次唤醒至多请求四次。私有操作在回合完成时提交。Freestyle 的界面调用保留原始 ID 和参数并交给前端。脚本返回 `wake: false` 时可直接更新状态和写出 `data/emit.txt`，返回 `wake: true` 时交给调度器。
+新建身体时从包内 `seed/` 复制 JS 和 JSON 到 `data/`，重连已有身体不会覆盖心智演化过的文件。用 `--evolve` 启用本地信号消化、后台工具和调度。显式设置两个模型，宿主只读权限为 0600 的配对文件。
 
-在环境中配置 `SHENGSHENG_API_KEY`、`SHENGSHENG_BASE_URL` 和 `SHENGSHENG_MODEL`。在仓库根目录执行以下命令。每个模型独立运行一次，先选 `deepseek/deepseek-v4.1-flash-1214`，再选 `openai/gpt-6.3-astra`（Vercel AI Gateway 模型名）。
+```sh
+export SHENGSHENG_MODEL=主模型名 SHENGSHENG_LISTENER_MODEL=快模型名
+# SHENGSHENG_API_KEY 由密钥管理器提供，可另设 SHENGSHENG_BASE_URL
+python3 -m shengsheng --body ./body init
+python3 -m shengsheng --body ./body --model openai --evolve desk --link "$PWD/desk.link"
+```
+
+另一个终端从同一仓库目录启动相邻的 Freestyle。不要将密钥或配对文件提交到版本库。
+
+```sh
+BECOMING_DESK=1 BECOMING_LINK_FILE="$PWD/desk.link" python3 ../freestyle/work/pangye-server.py \
+  --dev-work ../freestyle/work --host 127.0.0.1 --port 39765 --no-open-browser
+```
+
+- 默认项目在上下文面板中明确开启共享后，`signal.component[]` 才接受交互窗口。停采 component 后两类读数均关闭。`signal.stage` 只进本地门控，入队时只保留摘要哈希。请求格式分别见 `reading.schema.json` 和 `stage.schema.json`。
+- `data/on_signal.js` 写焦点、冷却窗口和前台行号指针。普通操作不计模型调用。后台按项目读取 `data/assemble.js` 声明的文件快照和成本摘要，使用 `adjust_channel` 修改字符预算。撤销可用 `targetId` 指定日志版本号。
+- `stage_work` 默认静默投递，`evolve_resident` 复用锚点并追加版本。作品通过 `LightnessStage.emit` 和 `LightnessStage.touchObject` 报告操作。收藏传 `enabled` 与包含 `stageId/object_id/name/kind` 的 `object`，内核从作品登记表解析引用。只有已关联收藏可以用 `control` 的 `pin` 钉住。
+- 默认直连已检查的资料站点地址。仅在部署者信任网络代理及其 DNS 策略时设置 `SHENGSHENG_WORLD_PROXY`，通过该代理请求允许的 HTTPS 域名。
+
+## 两套评测
 
 ```sh
 uv pip install -r evals/requirements.txt
-PLAYWRIGHT_SKIP_BROWSER_GC=1 python3 -m playwright install chromium
-python3 evals/check_gates.py
-python3 evals/run.py --heldout-only
-python3 -m shengsheng pulse --agent
+python3 evals/mem_health.py --check-data
+python3 evals/mem_health.py
+python3 evals/habitat_e2e.py --run-dir .telemetry/habitat-real
 ```
 
-每个样本包括 S4 裸对照都执行离线重放。每一步按服务端返回的 `prompt_tokens` 验证 6,000 上限，生成量另计。发送前的文本检查使用 tiktoken 的 o200k_base，图片及各供应商的计量差异以实际用量为准。每次发布都向 `metrics/pulse_history.jsonl` 追加一条记录。只有凑齐 S1–S4 各 5 个 heldout 样本且全部通过重放的实验臂，才会更新 `metrics/runs/<model_slug>-<arm>.json`。文件名沿用评测目录的模型名规则，例如 `openai_gpt-6.3-astra-frozen.json`。单样本或混合队列只追加标记为 `partial` 的历史记录。单样本审计与运行产物、Pulse 输入和最近一条记录分别留在本机的 `.telemetry/model-*/`、`.telemetry/inputs/` 和 `.telemetry/deviation_latest.json`，MLflow 数据留在 `mlruns/`。
-
-跨机器同步前，双方先锁定同一个内核源码提交，并核对评测记录使用相同的 `git_sha`。各自完成两个实验臂的 heldout 发布后，运行 `git pull --rebase --autostash`。历史文件通过 Git 的 `union` 合并保留两端追加。拉取后逐行解析 `metrics/pulse_history.jsonl` 并核对两端的记录是否齐全，再确认每份 `metrics/runs/` 快照对应相同源码版本和最新的完整实验臂。若双方首次生成了同名快照，先把本机未跟踪的快照移到工作树外，拉取后核对并选择最新的完整结果。最后只提交历史和成绩快照，再推送。
-
-## 陈隅的危机手记
-
-[双仓复跑说明、文章和盲审记录](examples/chenyu/README.md)展示了一次从纸面交互、后台提议、用户纠正到作者修订与回放的完整示例。测试读者由浏览器脚本模拟。
-
-本地纸面摘要通过 `signal.stage` 进入采集已开启的项目。窗口只交给本地门控，需唤醒时入队的是项目标识和摘要哈希。门控可以按所装脚本保存判断和后果。未处理成功的窗口返回 503。共享的 `signal.component` 仍要求默认项目单独授权。纸面收藏从 `data/stages/<project>/<stage>.json` 查规格和历史，缺少依据时标记未关联。`stop` 只停指定投递批次，`pause` 暂停调度，全局 `veto` 还会中断推理并停用自设触发器。
+记忆评测使用公开 LongMemEval-S cleaned 的知识更新与未知拒答样本，逐题记录输入量。配对评测启动真实服务和 Chromium，在同一运行目录中保留身体、纸面与调用证据。仅检查连通性的 `--probe` 不计入验收。旧题库静态校验器及其输入原样归档于 `scripts/legacy_cases/`，不再作为评测入口。

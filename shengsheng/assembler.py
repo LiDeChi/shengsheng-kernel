@@ -31,14 +31,15 @@ class LiveView:
         digest = self.files[rel]
         return self.body.blob_get(digest, "replay" if self.frozen else ACTOR) if digest else None
 
-    def events(self):
-        return self._events.read("replay" if self.frozen else ACTOR, upto=self.log_seq)
+    def events(self): return self._events.read("replay" if self.frozen else ACTOR, upto=self.log_seq)
 
-    def ledger(self):
-        return self.body.ledger_rows(upto=self.ledger_seq)
+    def ledger(self): return self.body.ledger_rows(upto=self.ledger_seq)
 
-    def counts(self):
-        return file_counts(self.ledger())
+    def costs(self):
+        rows = self.ledger()
+        return dict(ledger_totals(rows, lambda row: row["op"]), files=file_counts(rows))
+
+    def counts(self): return file_counts(self.ledger())
 
 
 def _log_tail(step, view):
@@ -122,11 +123,11 @@ def _channels(rules, observed):
     return "\n\n".join(parts), rows
 
 
-def _script_messages(code, view, current, tools):
+def _script_messages(code, view, current, tools, params):
     # Replay the JS against frozen inputs. A verified success already passed tokenization.
     if not view.assembly_fault:
         try:
-            result = run_assemble_script(code, view.trigger, view)
+            result = run_assemble_script(code, view.trigger, view, params)
             if not view.script_output and count_prompt(result + ([current] if current and current not in result else []), tools) > INPUT_LIMIT:
                 raise SandboxFault("runtime", "input exceeds token ceiling")
             if not view.frozen:
@@ -160,16 +161,16 @@ def assemble(assembly, params, view, tools=None):
         if (preset := view.file(LISTENER)) is not None:
             spec = json.loads(preset)
             add("brief", spec.get("brief", ""), f"file:{LISTENER}", "system")
-            for pointer in spec.get("pointers", []):
+            for pointer in spec.get("pointers", []) if spec.get("project", trigger["reasons"][0]["project"]) == trigger["reasons"][0]["project"] else []:
                 if not view.frozen: view.body.private(pointer.partition("#")[0])
                 add(pointer, dereference(pointer, view.file) or "", f"file:{pointer}")
             add("user", json.loads(view.file(OBSERVATION))["user"], f"file:{OBSERVATION}#user")
             return messages, segments
-    elif (source := view.file(SCRIPT)) is not None:
+    elif (source := view.file(SCRIPT)) is not None and ("project" in trigger or not source.startswith(b"// paired ")):
         user = (json.loads(view.file(OBSERVATION)).get("user") if view.desk else
                 "\n".join(r["text"] for r in trigger["reasons"] if r.get("kind") == "inbox"))
         current = dict(role="user", content=user) if user else None
-        context = _script_messages(source.decode(errors="replace"), view, current, tools)
+        context = _script_messages(source.decode(errors="replace"), view, current, tools, params)
         for i, message in enumerate(context):
             add(f"script-{i}", message["content"], f"file:{SCRIPT}", message["role"])
         if current and (view.assembly_fault or current not in context):
@@ -186,8 +187,7 @@ def assemble(assembly, params, view, tools=None):
         elif kind == "trigger":
             text, address = json.dumps(trigger, ensure_ascii=False, sort_keys=True), "trigger"
         elif kind == "ledger_summary":
-            rows = view.ledger()
-            text = canonical(dict(ledger_totals(rows, lambda row: row["op"]), files=file_counts(rows))).decode()
+            text = canonical(view.costs()).decode()
             address = f"ledger:costs#1-{view.ledger_seq}"
         else:
             path = step["path"]

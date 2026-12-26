@@ -207,5 +207,196 @@
         "additionalProperties": false
       }
     }
-  }
+  },
+  "habitat": [
+    {
+      "type": "function",
+      "function": {
+        "name": "stage_work",
+        "description": "交付可互动作品。内联脚本用 LightnessStage.emit(type,{scene,target,value}) 和 LightnessStage.touchObject(objectId,kind,action,dwellMs)。登记所有可收藏对象。",
+        "parameters": {
+          "type": "object",
+          "required": [
+            "stageId",
+            "title",
+            "html",
+            "objects"
+          ],
+          "properties": {
+            "stageId": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,95}$"
+            },
+            "title": {
+              "type": "string"
+            },
+            "html": {
+              "type": "string"
+            },
+            "permanence": {
+              "type": "string",
+              "enum": [
+                "ephemeral"
+              ]
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "objects": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "required": [
+                  "object_id",
+                  "kind",
+                  "name",
+                  "appearance"
+                ],
+                "properties": {
+                  "object_id": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,95}$"
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "character",
+                      "item"
+                    ]
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "appearance": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "evolve_resident",
+        "description": "按用户要求建立常驻，升级复用 resident_id 和位置，state 为作品状态增量。",
+        "parameters": {
+          "type": "object",
+          "required": [
+            "resident_id",
+            "title",
+            "kind"
+          ],
+          "properties": {
+            "resident_id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,95}$"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "character",
+                "item",
+                "thread",
+                "workbench"
+              ]
+            },
+            "title": {
+              "type": "string"
+            },
+            "anchor": {
+              "type": "object",
+              "required": [
+                "slot",
+                "order"
+              ],
+              "properties": {
+                "slot": {
+                  "type": "string",
+                  "enum": [
+                    "rail",
+                    "top",
+                    "stage"
+                  ]
+                },
+                "order": {
+                  "type": "integer"
+                }
+              },
+              "additionalProperties": false
+            },
+            "pinnedMorphLevel": {
+              "type": "string",
+              "enum": [
+                "L1",
+                "L2"
+              ]
+            },
+            "stageId": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,95}$"
+            },
+            "html": {
+              "type": "string"
+            },
+            "state": {
+              "type": "object"
+            },
+            "unread_note": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "adjust_channel",
+        "description": "调整已授权上下文通道的字符预算，说明原因。",
+        "parameters": {
+          "type": "object",
+          "required": [
+            "channel",
+            "budget",
+            "reason"
+          ],
+          "properties": {
+            "channel": {
+              "type": "string",
+              "enum": [
+                "history",
+                "memory",
+                "workspace",
+                "environment",
+                "interactions",
+                "component",
+                "tools"
+              ]
+            },
+            "budget": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 20000
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ],
+  "local_inputs": [
+    "data/habitat/residents.json",
+    "data/habitat/focus.json"
+  ]
 }
