@@ -48,6 +48,7 @@ class Body:
             if tmp.is_file() or tmp.is_symlink():
                 tmp.unlink(missing_ok=True)
         self.ledger_seq = count_lines(self.root / LEDGER)
+        self._window_cache = None
 
     def path(self, rel):
         p = (self.root / rel).resolve()
@@ -74,8 +75,17 @@ class Body:
 
     def window(self, window_s, op=None):
         now = self.clock()
-        return [r for r in self.ledger_rows() if now - window_s < r["ts"] <= now
-                and (op is None or r["op"] == op)]
+        if op is None: return [r for r in self.ledger_rows() if now - window_s < r["ts"] <= now]
+        # Validate the complete prefix before reusing parsed entries under the Desk lock.
+        # Retain all timestamps so a changed window or clock cannot hide an older charge.
+        path = self.path(LEDGER)
+        data = path.read_bytes() if path.exists() else b""
+        previous, offset, digest, rows = self._window_cache or (None, 0, None, [])
+        if op != previous or sha256(memoryview(data)[:offset]) != digest:
+            offset, rows = 0, []
+        rows = rows + [r for r in json_rows(data[offset:]) if r["op"] == op]
+        if data.endswith(b"\n"): self._window_cache = op, len(data), sha256(data), rows
+        return [r.copy() for r in rows if now - window_s < r["ts"] <= now]
 
     def ledger_rows(self, upto=None):
         p = self.path(LEDGER)
