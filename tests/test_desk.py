@@ -217,20 +217,25 @@ class DeskTest(unittest.TestCase):
         self.kernel._evolve({"writes": {"data/on_signal.js": script}})
         s = self.state()
         ids = {"mindId": s["mindId"], "version": s["version"]}
-        event = {"tMs": 1420, "sceneMs": 34120, "scene": "courtyard", "type": "hesitation", "target": "gate",
-                 "light": .35, "wind": .55, "weather": "rain", "mood": "tense", "bpm": 84}
-        reading = {"kind": "stage", "stageId": "rain-lantern", "revision": 2, "at": 1766658000000,
-                   "windowMs": 30000, "granularity": "fine", "events": [event]}
+        primitives = ("dwell", "backtrack", "morph", "draft_abort", "anchor_select",
+                      "interact", "tune", "retry_loop", "hesitation", "complete")
+        events = [dict(tMs=1420+i, sceneMs=34120+i, scene="courtyard", type=kind, target="gate",
+                       fromTarget="bridge", value=.35, priority=1) for i, kind in enumerate(primitives)]
+        event = events[0]
+        reading = {"kind": "stage", "stageId": "courtyard", "revision": 2, "at": 1766658000000,
+                   "windowMs": 30000, "granularity": "fine", "events": events}
         signal = {"op": "signal", "component": [reading], **ids}
         self.assertEqual(self.post(signal)[0], 409)
         self.assertTrue(self.post({"op": "control", "action": "share", "value": "on", **ids})[1]["share"])
         for bad in [{"unknown": 1}, {"windowMs": 1000}, {"revision": True}, {"events": [event] * 33},
-                    {"events": [{**event, "type": "unknown"}]}, {"events": [{**event, "light": True}]},
+                    {"events": [{**event, "type": "unknown"}]}, {"events": [{**event, "value": True}]},
+                    *({"events": [{**event, key: value}]} for key, value in
+                      (("weather", "rain"), ("light", .35), ("wind", .55), ("bpm", 84), ("mood", "tense"))),
                     {"events": [{**event, "note": "私有草稿"}]}, {"events": [{**event, "extra": "x"}]}]:
             self.assertEqual(self.post({**signal, "component": [{**reading, **bad}]})[0], 400)
         self.assertEqual(self.post(signal)[1]["lastShared"], [reading])
         self.assertEqual(self.kernel.body.read_json("wake/signal.json", "test"),
-                         {"id": reading["stageId"], "events": [event]})
+                         {"id": reading["stageId"], "events": events})
         self.assertEqual(self.model.calls, 0)
         self.assertEqual(self.turn(s, sources={"component": [reading]}, surfaceTools=[])[0], 200)
         self.assertEqual(replay_all(self.kernel), {"calls": 1, "failed": [], "log_chain_ok": True})

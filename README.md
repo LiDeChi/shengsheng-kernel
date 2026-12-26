@@ -146,7 +146,16 @@ BECOMING_DESK=1 BECOMING_LINK_FILE="$PWD/desk.link" python3 ../freestyle/work/pa
 uv pip install -r evals/requirements.txt
 python3 evals/mem_health.py --check-data
 python3 evals/mem_health.py
-python3 evals/habitat_e2e.py --run-dir .telemetry/habitat-real
+python3 -m playwright install chromium
+python3 evals/habitat_e2e.py --scripted --run-dir ".telemetry/protocol-$(date +%s)"
+python3 evals/habitat_e2e.py --run-dir ".telemetry/live-$(date +%s)"
 ```
 
-记忆评测使用公开 LongMemEval-S cleaned 的知识更新与未知拒答样本，逐题记录输入量。配对评测启动真实服务和 Chromium，在同一运行目录中保留身体、纸面与调用证据。仅检查连通性的 `--probe` 不计入验收。旧题库静态校验器及其输入原样归档于 `scripts/legacy_cases/`，不再作为评测入口。
+记忆评测使用公开 LongMemEval-S cleaned 的知识更新与未知拒答样本。知识更新的裁判分别检查最新答案、过时信息和无依据的断言。格式无效会重试一次，仍然无法判定则报告失败。答题与裁判的输入量分开记录。可加 `--limit-per-split 1` 检查每个子集的首题。
+
+配对评测默认使用同级目录的 Freestyle，可用 `--freestyle` 指定路径。两种模式都由 Chromium 操作实际纸面，经过 HTTP、Desk、QuickJS 和审计回放。每次完整验收使用新目录，35 步共用同一身体。目录下的 `paired.log` 记录逐步断言，成功后生成 `gates.json`。仅检查连通性的 `--probe` 不计入验收。
+
+- `--scripted` 用两个确定性模型验证协议路径，无需模型凭据。需要 OpenSSL、o200k_base 分词缓存，以及可解析两个资料域名的 DNS。内核执行正常的白名单和地址校验，测试传输层把两个指定的文档请求路由到回环 HTTPS 服务，材料是标有 Local fixture 的测试文本。`browser-ready` 同步浏览器就绪状态，`world.jsonl` 记录实际 GET 的时间区间。此模式不衡量在线模型推理质量或公网资料抓取能力。
+- 默认模式使用配置的真实模型，按实际生成的工具调用和作品验收。不要把两种模式的成绩合并。
+
+旧题库静态校验器及其输入归档于 `scripts/legacy_cases/`。

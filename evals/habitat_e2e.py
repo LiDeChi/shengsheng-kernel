@@ -1,7 +1,8 @@
 """Run the 35-step paired browser regression as one Inspect sample and one MLflow run.
 
 python evals/habitat_e2e.py --run-dir .telemetry/habitat-run
-Requires the sibling Freestyle checkout, Chromium and the same model environment as Desk.
+Requires the sibling Freestyle checkout and Chromium. The default uses real models.
+--scripted runs the same paired checks with deterministic decisions in a fresh body.
 """
 import argparse
 import asyncio
@@ -24,13 +25,15 @@ def paired():
     async def solve(state, generate):
         run = Path(state.metadata["directory"])
         test = Path(state.metadata["freestyle"]) / "qa/paired_desk_e2e.py"
-        with mlflow.start_run(run_name="paired-habitat"):
-            mlflow.log_params(dict(model=os.environ["SHENGSHENG_MODEL"],
-                                   listener=os.environ["SHENGSHENG_LISTENER_MODEL"]))
+        scripted = state.metadata["scripted"]
+        mode = "scripted" if scripted else "live"
+        with mlflow.start_run(run_name=f"paired-habitat-{mode}"):
+            mlflow.log_params(dict(mode=mode, model=state.metadata["mind"], listener=state.metadata["listener"]))
             log = run / "paired.log"
             with log.open("w") as output:
                 child = await asyncio.create_subprocess_exec(
                     sys.executable, str(test), "--kernel", str(ROOT), "--run-dir", str(run),
+                    *(["--scripted"] if scripted else []),
                     stdout=output, stderr=asyncio.subprocess.STDOUT)
                 try:
                     code = await child.wait()
@@ -40,7 +43,7 @@ def paired():
                         await child.wait()
             mlflow.log_artifact(str(log))
             if code:
-                raise RuntimeError(f"Live paired regression failed. See {log}")
+                raise RuntimeError(f"{mode} paired regression failed. See {log}")
             metrics = json.loads((run / "gates.json").read_text())
             mlflow.log_metrics(metrics)
             state.output = ModelOutput.from_content(model=str(state.model), content=json.dumps(metrics))
@@ -52,13 +55,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--freestyle", type=Path, default=ROOT.parent / "freestyle")
     parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("--scripted", action="store_true", help="Use scripted decisions with real Desk and Chromium")
     args = parser.parse_args()
     run = args.run_dir.resolve()
+    if args.scripted and (run / "body").exists():
+        parser.error("--scripted requires a fresh run directory without a body")
     run.mkdir(exist_ok=True, parents=True)
     mlflow.set_tracking_uri(f"sqlite:///{run}/mlflow.db")
-    sample = Sample(id="habitat", input="G3–G8", metadata=dict(directory=str(run), freestyle=str(args.freestyle.resolve())))
-    model = get_model("openai/" + os.environ["SHENGSHENG_MODEL"], api_key=os.environ["SHENGSHENG_API_KEY"],
-                      base_url=os.getenv("SHENGSHENG_BASE_URL"))
+    if args.scripted:
+        # Inspect manages the sample only. All inference and receipts belong to Desk.
+        mind, listener, model = "scripted-mind", "scripted-listener", get_model("none/none")
+    else:
+        mind, listener = os.environ["SHENGSHENG_MODEL"], os.environ["SHENGSHENG_LISTENER_MODEL"]
+        model = get_model("openai/" + mind, api_key=os.environ["SHENGSHENG_API_KEY"],
+                          base_url=os.getenv("SHENGSHENG_BASE_URL"))
+    metadata = dict(directory=str(run), freestyle=str(args.freestyle.resolve()), scripted=args.scripted,
+                    mind=mind, listener=listener)
+    sample = Sample(id="habitat", input="G3–G8", metadata=metadata)
     logs = eval(Task(dataset=[sample], solver=paired(), fail_on_error=True), model=model,
                 max_samples=1, log_dir=str(run / "inspect"))
     if not logs or any(log.status != "success" for log in logs):
