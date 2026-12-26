@@ -1,6 +1,6 @@
 """Exercise a fresh body via a real paired Freestyle page. Never point this at a user's body."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from hashlib import sha256
 from pathlib import Path
 import json
@@ -13,7 +13,7 @@ import tempfile
 import threading
 
 import httpx
-from playwright.sync_api import sync_playwright, expect
+from playwright.sync_api import Error as BrowserError, sync_playwright, expect
 
 from shengsheng.assembler import ledger_totals
 from shengsheng.desk import make_server, write_link
@@ -199,9 +199,11 @@ def run(output, work, writer):
             assert state["outbox"] == send("state",cursor=0).json()["outbox"]
             evidence.update(writer=writer,actions=driver.log,linked=state["favorites"][0]["linked"],
                             listener_requests=1,shared=False,errors=errors)
-        except Exception:
-            page.screenshot(path=output/"failure.png", full_page=True)
-            print(driver.log,errors,perception.inspect(k),flush=True)
+        except Exception as exc:
+            print(type(exc).__name__, str(exc), driver.log, errors, flush=True)
+            # A stalled renderer can also fail to take a screenshot. Preserve the first exception.
+            with suppress(BrowserError, OSError):
+                page.screenshot(path=output/"failure.png", full_page=True, timeout=4000)
             raise
         finally:
             browser.close()
