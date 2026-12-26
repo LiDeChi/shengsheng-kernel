@@ -35,8 +35,7 @@ def json_rows(data, upto=None):
 
 def count_lines(path):
     if not path.exists(): return 0
-    with path.open("rb") as stream:
-        return sum(1 for _ in stream)
+    with path.open("rb") as stream: return sum(1 for _ in stream)
 
 
 class Body:
@@ -45,10 +44,9 @@ class Body:
         self.clock = clock or time.time
         self.root.mkdir(parents=True, exist_ok=True)
         for tmp in self.root.rglob("*.tmp"):
-            if tmp.is_file() or tmp.is_symlink():
-                tmp.unlink(missing_ok=True)
+            if tmp.is_file() or tmp.is_symlink(): tmp.unlink(missing_ok=True)
         self.ledger_seq = count_lines(self.root / LEDGER)
-        self._window_cache = None
+        self._window_cache = (None, 0, None, [])
 
     def path(self, rel):
         p = (self.root / rel).resolve()
@@ -61,8 +59,7 @@ class Body:
 
     def meter(self, actor, op, rel, nbytes, origin=None, started=None, **extra):
         # Append directly so metering cannot recurse.
-        origin = resolve_origin(actor, origin)
-        row = {"seq": self.ledger_seq + 1, "ts": self.clock(), "actor": actor, "origin": origin,
+        row = {"seq": self.ledger_seq + 1, "ts": self.clock(), "actor": actor, "origin": resolve_origin(actor, origin),
                "op": op, "path": rel, "bytes": nbytes, "prompt_tokens": 0, "completion_tokens": 0}
         row.update(extra)
         if started is not None:
@@ -75,16 +72,14 @@ class Body:
 
     def window(self, window_s, op=None):
         now = self.clock()
-        if op is None: return [r for r in self.ledger_rows() if now - window_s < r["ts"] <= now]
         # Validate the complete prefix before reusing parsed entries under the Desk lock.
         # Retain all timestamps so a changed window or clock cannot hide an older charge.
         path = self.path(LEDGER)
         data = path.read_bytes() if path.exists() else b""
-        previous, offset, digest, rows = self._window_cache or (None, 0, None, [])
-        if op != previous or sha256(memoryview(data)[:offset]) != digest:
-            offset, rows = 0, []
-        rows = rows + [r for r in json_rows(data[offset:]) if r["op"] == op]
-        if data.endswith(b"\n"): self._window_cache = op, len(data), sha256(data), rows
+        previous, offset, digest, rows = self._window_cache
+        if op != previous or sha256(memoryview(data)[:offset]) != digest: offset, rows = 0, []
+        rows = rows + [r for r in json_rows(data[offset:]) if op is None or r["op"] == op]
+        if op and data.endswith(b"\n"): self._window_cache = op, len(data), sha256(data), rows
         return [r.copy() for r in rows if now - window_s < r["ts"] <= now]
 
     def ledger_rows(self, upto=None):
@@ -110,8 +105,7 @@ class Body:
     @staticmethod
     def _append(path, data):
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("ab") as stream:
-            stream.write(data)
+        with path.open("ab") as stream: stream.write(data)
 
     def _check_write(self, path, actor, origin, op):
         norm = path.relative_to(self.root).as_posix()
@@ -120,8 +114,7 @@ class Body:
         if norm == "sys/pain.jsonl" and (actor != KERNEL or op != "append"):
             raise BodyError("only the kernel can append pain records")
         if norm == LEDGER: raise BodyError("the ledger is written only by metering")
-        if actor != DESIGNER and norm.startswith("meta/"):
-            raise BodyError(f"{norm} is read-only for {actor}")
+        if actor != DESIGNER and norm.startswith("meta/"): raise BodyError(f"{norm} is read-only for {actor}")
         if path.exists() and norm.startswith(IMMUTABLE): raise BodyError(f"{norm} is immutable")
 
     def append(self, rel, data, actor, origin=None):
@@ -133,8 +126,7 @@ class Body:
         started = self.timer()
         p = self.path(rel)
         self._check_write(p, actor, origin, op)
-        if append:
-            self._append(p, data)
+        if append: self._append(p, data)
         else:
             p.parent.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(dir=p.parent, suffix=".tmp", delete=False) as tmp:
