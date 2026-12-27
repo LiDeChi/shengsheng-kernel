@@ -35,6 +35,9 @@ def measure(freestyle, body, policy, replay, workspace):
         # manufacture a replacement owner or carry account/session files.
         (root / "paper").mkdir()
         (root / "paper/local-workspace.json").write_bytes(workspace)
+        studio = body.root.parent / "paper/studio"
+        if studio.is_dir():
+            shutil.copytree(studio, root / "paper/studio")
         clone = Kernel(copy, EchoModel())
         clone.body.write_json(ACTIVE, policy, KERNEL)
         if replay_all(clone) != replay:
@@ -48,13 +51,17 @@ def measure(freestyle, body, policy, replay, workspace):
                                     capture_output=True, text=True, env=local)
         if json.loads((copy / ACTIVE).read_bytes()) != policy:
             raise ValueError("policy changed during contrast")
+    if not result.stdout.strip():
+        print(result.stderr[-1600:], file=sys.stderr)
+        raise ValueError("UI probe returned no report")
     report = json.loads(result.stdout.splitlines()[-1])
     if result.returncode and not report["failures"]:
         raise ValueError("UI probe failed")
-    if not report.get("actor"):
-        raise ValueError("paired actor unavailable")
-    actor = {k:v for k,v in report["actor"].items() if k != "styles"}
-    return {**{k:report[k] for k in PERFORMANCE}, "failures":report["failures"], "actor":actor,
+    subject = "studio" if studio.is_dir() and report.get("studio") else "actor"
+    if not report.get(subject):
+        raise ValueError("paired work unavailable")
+    detail = {k:v for k,v in report[subject].items() if k != "styles"}
+    return {**{k:report[k] for k in PERFORMANCE}, "failures":report["failures"], subject:detail,
             "focus":report.get("focus"), "scroll":report.get("scroll_samples"), "morph":report.get("morph_samples")}
 
 
@@ -228,9 +235,9 @@ def evolve(kernel, project, freestyle=None, contrast=False):
         first = measure(freestyle, body, before, replay, workspace)
         second = measure(freestyle, body, simple, replay, workspace)
     except Exception as error:
-        return record("contrast_failed", reason=type(error).__name__)
+        return record("contrast_failed", reason=type(error).__name__, samples=samples, gain=gain, replay=replay)
     if first["failures"] or second["failures"]:
-        return record("contrast_failed", first=first, second=second)
+        return record("contrast_failed", first=first, second=second, samples=samples, gain=gain, replay=replay)
     if (any(second[k] > first[k] for k in PERFORMANCE) or protected() != initial
             or paper.read_bytes() != workspace or body.read_json(ACTIVE,KERNEL) != before):
         return record("regression", first=first, second=second)

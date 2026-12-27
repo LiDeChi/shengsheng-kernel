@@ -108,7 +108,7 @@ for(const [index,action] of actions.entries()){
       objects=[{...prev.objects[0],...objects[0],object_id:prev.object_id},...objects.slice(1)]
     if(!objects.length && (order||resident)) objects.push({object_id:prev.object_id||id,
       name:title||id,kind:kind==='character'?'character':'item',appearance:setting||title||id})
-    a=action.args={stageId,title,kind,intent,setting,sources,anchor,pinnedMorphLevel,unread_note,objects,
+    a=action.args={stageId,sessionId:a.sessionId,requestId:a.requestId,focus:a.focus,invariants:a.invariants,user:a.user,guests:a.guests,title,kind,intent,setting,sources,anchor,pinnedMorphLevel,unread_note,objects,
       state:{...prev.state,...a.state},html:order?undefined:(html||prev.html)}
     if(resident) Object.assign(a,{resident_id:id,pinned:prev.pinned,object_id:prev.object_id||objects[0].object_id})
     if(order) {

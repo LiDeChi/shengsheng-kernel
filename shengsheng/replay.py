@@ -1,7 +1,7 @@
 """Validate recorded turns, including tool continuations, without contacting a provider."""
 import json
 
-from .assembler import LiveView, assemble, context_hash
+from .assembler import SCRIPT, LiveView, assemble, context_hash
 from .body import canonical, sha256
 from .codex import codex_prompt
 from .kernel import offered_tools
@@ -11,7 +11,7 @@ ACTOR = "replay"
 
 def _receipts(kernel):
     return {e["data"]["call_id"]: e["data"].get("receipt") for e in kernel.events.read(ACTOR)
-            if e["type"] in ("model_request", "model_response", "process", "world_fetch", "favorite", "studio_seal")}
+            if e["type"] in ("model_request", "model_response", "process", "world_fetch", "favorite", "facts", "studio_seal")}
 
 
 def _verify_request(body, name, receipts, artifacts=None):
@@ -20,7 +20,7 @@ def _verify_request(body, name, receipts, artifacts=None):
         if not entry or sha256(canonical(entry)) != receipts.get(name): return False
         hashes = [entry["request"], *entry.get("tool_reads", {}).values(), *entry.get("files", {}).values()]
         if any(sha256(body.blob_get(d, ACTOR)) != d for d in hashes if d): return False
-        if entry.get("kind") in ("world_fetch", "favorite", "process", "studio_seal") and artifacts is not None:
+        if entry.get("kind") in ("world_fetch", "favorite", "facts", "process", "studio_seal") and artifacts is not None:
             if entry["request"]: artifacts[entry["path"]] = body.blob_get(entry["request"], ACTOR)
             else: artifacts.pop(entry["path"], None)
         return True
@@ -28,8 +28,7 @@ def _verify_request(body, name, receipts, artifacts=None):
 
 
 def replay_call(kernel, call_id, receipts=None, pending=None):
-    body = kernel.body
-    manifest = body.read_json(f"calls/{call_id}.json", ACTOR)
+    manifest = (body := kernel.body).read_json(f"calls/{call_id}.json", ACTOR)
     if receipts is None: receipts = _receipts(kernel) if kernel.events.verify(ACTOR) else {}
     authenticated = sha256(canonical(manifest)) == receipts.get(call_id)
     steps = [step["id"] for step in manifest.get("steps", [])]
@@ -37,20 +36,17 @@ def replay_call(kernel, call_id, receipts=None, pending=None):
         pending.difference_update([call_id, *steps])
         if not authenticated: raise ValueError("unverified manifest")
     snap = manifest if authenticated else dict(manifest, assembly_fault=None, script_output=None, context_hash=None)
-    view = LiveView(body, kernel.events, manifest["trigger"], snap)
-    stored = []
+    view, stored = LiveView(body, kernel.events, manifest["trigger"], snap), []
     for segment in manifest["segments"]:
         content = body.blob_get(segment["sha256"], ACTOR).decode()
         stored.append(dict(role=segment["role"], content=json.loads(content) if segment.get("multimodal") else content))
     tools = manifest["tools"] if authenticated and view.trigger.get("habitat") and not view.trigger.get("studio") else offered_tools(view)
     derived, segments = assemble(*kernel.rules.load(manifest["rules_version"], ACTOR), view, tools)
-    driver = manifest.get("driver_input")
-    timeout = (view.assembly_fault or "").startswith("timeout:")
+    driver, timeout = manifest.get("driver_input"), (view.assembly_fault or "").startswith("timeout:")
     blobs = [view.script_output, manifest.get("response"), *view.files.values()]
-    valid = authenticated and (
-        all(sha256(body.blob_get(d, ACTOR)) == d for d in blobs if d) and
+    valid = authenticated and (all(sha256(body.blob_get(d, ACTOR)) == d for d in blobs if d) and
         segments == manifest["segments"] and context_hash(derived) == manifest["context_hash"]
-        and (not manifest["script_sha256"] or manifest["script_sha256"] == segments[0]["sources"][0]["sha256"])
+        and (not manifest["script_sha256"] or manifest["script_sha256"] == view.files.get(SCRIPT))
         and manifest.get("assembly_timed_out", timeout) == timeout and tools == manifest.get("tools")
         and (not driver or body.blob_get(driver, ACTOR).decode() == codex_prompt(derived, tools))
         and all(_verify_request(body, name, receipts) for name in steps))

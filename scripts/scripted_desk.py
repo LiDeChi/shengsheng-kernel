@@ -194,7 +194,9 @@ class Mind:
         reasons = section(messages, "请求", [])
         task = " ".join(r.get("request", "") for r in reasons if isinstance(r, dict))
         actions = []
-        if "森林乐队" in task:
+        if re.search("多渠道|排期|稿件|选题|素材", task):
+            actions.append(("stage_work", dict(stageId="studio-app", title="多渠道内容工作台", intent=task, objects=[])))
+        elif "森林乐队" in task:
             actions.append(work("grove", "森林乐队", actors("小狐", "小鹿", "小兔")))
         elif "8259" in task:
             deadline = time.monotonic() + 30
