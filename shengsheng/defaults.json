@@ -213,14 +213,14 @@
       "type": "function",
       "function": {
         "name": "stage_work",
-        "description": "交付可互动作品。内联脚本用 LightnessStage.emit(type,{scene,target,value}) 和 LightnessStage.touchObject(objectId,kind,action,dwellMs)。登记所有可收藏对象。",
+        "description": "为工坊派单。清楚写出场景、角色、交互目标和反馈，复用旧角色的 object_id。",
         "parameters": {
           "type": "object",
           "required": [
             "stageId",
             "title",
-            "html",
-            "objects"
+            "objects",
+            "intent"
           ],
           "properties": {
             "stageId": {
@@ -273,8 +273,20 @@
                 "additionalProperties": false
               }
             },
-            "html": {
+            "intent": {
               "type": "string"
+            },
+            "setting": {
+              "type": "string"
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "state": {
+              "type": "object"
             }
           },
           "additionalProperties": false
@@ -285,13 +297,14 @@
       "type": "function",
       "function": {
         "name": "evolve_resident",
-        "description": "按用户要求建立常驻，升级复用 resident_id 和位置，state 为作品状态增量。",
+        "description": "为用户要求的常驻对象或升级单独派单，复用 resident_id，说明新增形态、动作和玩法。",
         "parameters": {
           "type": "object",
           "required": [
             "resident_id",
             "title",
-            "kind"
+            "kind",
+            "intent"
           ],
           "properties": {
             "resident_id": {
@@ -342,14 +355,56 @@
               "type": "string",
               "pattern": "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,95}$"
             },
-            "html": {
-              "type": "string"
-            },
             "state": {
               "type": "object"
             },
             "unread_note": {
               "type": "string"
+            },
+            "intent": {
+              "type": "string"
+            },
+            "setting": {
+              "type": "string"
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "objects": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "required": [
+                  "object_id",
+                  "kind",
+                  "name",
+                  "appearance"
+                ],
+                "properties": {
+                  "object_id": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,95}$"
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "character",
+                      "item"
+                    ]
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "appearance": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
             }
           },
           "additionalProperties": false

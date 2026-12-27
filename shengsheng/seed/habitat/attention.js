@@ -5,7 +5,7 @@ if (favorite) {
   const {path,enabled,stageId}=favorite
   s.saved=s.saved.filter(p=>p!==path)
   if (enabled) {
-    if (!assets[path]) fine(stageId)
+    if (!assets[path] && zoom[stageId]!=='fine') fine(stageId)
     s.saved.unshift(path)
     assets[path]=stageId
     f.activeStageId=stageId
@@ -17,10 +17,27 @@ if (r) {
   if (kind==='attention_pin') {
     if (payload.pinned) pins[key]={...payload,stageId,target_id:id}
     else delete pins[key]
-  } else if (kind==='param_change') {
-    f.diff={...payload,stageId,target_id:id,ts}
-  } else if (kind==='object_move') {
-    f.move={...payload,stageId,target_id:id}
+  } else if (kind==='param_change'||kind==='object_move') {
+    const path='data/souls/'+project+'/'+id+'.json'
+    const soul=JSON.parse(read(path)||'null')
+    const targetName=soul?.name||id
+    const step={kind,stageId,target_id:id,targetName,ts}
+    if(kind==='object_move'){
+      const {x,y,prevX=soul?.state.x??0,prevY=soul?.state.y??0}=payload
+      f.move=Object.assign(step,{prevX,prevY,x,y})
+      if(soul) Object.assign(soul.state,{x,y})
+    }else{
+      const {paramKey,prevValue,nextValue}=payload
+      f.diff=Object.assign(step,{paramKey,prevValue,nextValue})
+      if(soul) soul.state={...soul.state,[paramKey]:nextValue}
+    }
+    f.actionTrail=[...f.actionTrail||[],step].slice(-5)
+    if(soul && soul.lineage.includes(stageId)){
+      soul.lastAction=step
+      proposed[path]=json(soul)
+    }
+    zoom[stageId]='fine'
+    s.away[':'+stageId]=0
   } else {
     const rules=JSON.parse(read('data/habitat/signals.json'))[':'+project]||{}
     const seen=s.unknown ||= {}
@@ -30,9 +47,10 @@ if (r) {
       if (Object.keys(seen).length>64) delete seen[Object.keys(seen)[0]]
     }
     // Keep every observation in the journal, limit model-facing text per project.
-    if (!s.lastBrief || ts-s.lastBrief>=3000) {
+    if (s.lastBrief==null || ts-s.lastBrief>=3000) {
       s.lastBrief=ts
-      const keys=(rules[':'+kind]||Object.keys(payload).slice(0,3)).filter(k=>Object.hasOwnProperty.call(payload,k))
+      const keys=(rules[':'+kind]||Object.keys(payload)
+        .sort((a,b)=>Number(typeof payload[b]==='number')-Number(typeof payload[a]==='number')).slice(0,3)).filter(k=>Object.hasOwnProperty.call(payload,k))
       f.observation=json([kind,id,keys.map(k=>[k,payload[k]])]).slice(0,180)
     }
   }

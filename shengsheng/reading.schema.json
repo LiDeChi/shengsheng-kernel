@@ -309,6 +309,12 @@
                   },
                   "y": {
                     "$ref": "#/$defs/number"
+                  },
+                  "prevX": {
+                    "$ref": "#/$defs/number"
+                  },
+                  "prevY": {
+                    "$ref": "#/$defs/number"
                   }
                 },
                 "additionalProperties": false

@@ -46,8 +46,7 @@ class Desk:
         require(identity.get("owner", owner) == owner, 403, "WORKSPACE_MISMATCH")
         if "owner" not in identity: self.body.write_json(MIND_ID, {**identity, "owner": owner}, DESIGNER)
 
-    def _desk_state(self):
-        return self.body.read_json(STATE, DESK, default=dict(paused=False, share=False, undo=[], log=[], signals=[]))
+    def _desk_state(self): return self.body.read_json(STATE, DESK, dict(paused=False, share=False, undo=[], log=[], signals=[]))
 
     def _channels(self, body=None):
         self.stages = {k:v for k,v in self.stages.items() if 0 <= self.body.clock() - v[0] < 120}
@@ -91,6 +90,25 @@ class Desk:
 
         self.kernel.on_signal(dict(project=project, favorite=dict(stageId=stage or key, enabled=save, path=path)))
 
+    def jobs(self, project):
+        # Read the append-only stream independently of the browser cursor. A stop,
+        # unpin or newer order supersedes the whole previous production.
+        latest = {(a.get("resident_id"),a.get("stageId")): item for row in self.body.read_json(OUTBOX,DESK,[])
+                  if row["project"]==project for item in row["actions"] if (a:=item.get("args")) and "stageId" in a}
+        return [j for j in latest.values() if j["args"].get("ticketId") and j["args"].get("phase") in ("outline","draft")]
+
+    def seal(self, body):
+        self._channels(body)
+        project, ticket, phase, html = (body[k] for k in ("projectId", "ticketId", "phase", "html"))
+        require(phase in ("draft","complete") and isinstance(html,str) and html.strip() and isinstance(body.get("scene",{}),dict))
+        require((digest := sha256(html.encode())) == body["artifact_sha256"])
+        key = sha256(canonical([project,ticket,phase,digest]))
+        if any(row["callId"] == key and row["project"] == project for row in self.body.read_json(OUTBOX,DESK,[])): return
+        job = next((j for j in self.jobs(project) if j["args"]["ticketId"] == ticket), None)
+        require(job and job["args"]["phase"] == ("outline" if phase=="draft" else "draft"),409,"STALE_DELIVERY")
+        args = dict(job["args"], phase=phase, html=html, scene=body.get("scene",{}), artifact_sha256=digest)
+        require(self.kernel.publish(project,key,[dict(job,args=args,status="sealed")]),409,"STALE_DELIVERY")
+
     def state(self, project, cursor=None, poll=True):
         (version, params), desk = self._channels(), self._desk_state()
         share = desk["share"] and project == "proj-default"
@@ -100,6 +118,9 @@ class Desk:
         start = self.cursor.get(project, 0) if cursor is None else cursor
         require(type(start) is int and start >= 0)
         if poll: self.cursor[project] = len(actions)
+        for item in (a for row in actions[start:] for a in row["actions"] if a["name"] in ("stage_work","evolve_resident")):
+            for key, values in item["args"].get("state",{}).get("objects",{}).items():
+                values.update(self.body.read_json(f"data/souls/{project}/{key}.json",DESK,{}).get("state",{}))
         focus, book, brief = (self.body.read_json(p, DESK, {}) for p in ("data/habitat/focus.json", "data/habitat/residents.json", LISTENER))
         if focus.get("projectId", project) != project: focus = (self.body.read_json("wake/signal.json", DESK) or {}).get("p:"+project, {}).get("focus", {})
         status = dict(channels=params["channels"], listener=brief.get("pointers", []) if brief.get("project",project)==project else [],
@@ -117,12 +138,12 @@ class Desk:
 
     def control(self, body, actor="user"):
         version, params = self._channels(body if actor=="user" else None)
-        action, desk, channels = body.get("action", body.get("control")), self._desk_state(), params["channels"]
-        if action == "pin":
-            project = body["projectId"]
-            path = "data/collection/~" + sha256(canonical([project,body["stageId"],body["object_id"]])) + ".json"
-            require(self.body.read_json(path, DESK, {}).get("linked"),409,"UNLINKED")
-            return self.kernel.publish(project, uuid.uuid4().hex, [dict(name="pin", args=dict(path=path), status="done")])
+        action, project, desk, channels = body.get("action",body.get("control")), body["projectId"], self._desk_state(), params["channels"]
+        if action in ("pin","unpin"):
+            stage, obj = body["stageId"], body["object_id"]
+            require(all(re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,95}", k) for k in (stage,obj)))
+            args = dict(stageId=stage,object_id=obj,resident_id="pin-"+sha256(canonical([project,stage,obj])))
+            return require(self.kernel.publish(project, uuid.uuid4().hex, [dict(name=action,args=args,status="done")]),409,"UNKNOWN_OBJECT")
         if action == "capture" or actor=="mind" and action=="budget":
             channel, value = body.get("channel"), body.get("value")
             require(channel in CHANNELS and (value in ("on","off") if action=="capture" else type(value) is int and 0<=value<=20000))
@@ -148,9 +169,11 @@ class Desk:
                 self.kernel.rules.set_param("channels", channels, "user")
             entry["status"] = "已撤销"
         elif action == "stop":
+            if job := next((j for j in self.jobs(project) if j["args"]["ticketId"] == body["targetId"]),None):
+                return self.kernel.publish(project,uuid.uuid4().hex,[dict(job,name="stop",status="done")])
             batches = self.body.read_json(OUTBOX, DESK, [])
             target = next((a for a in batches if a["project"] == body["projectId"] and a["callId"] == body["targetId"]), None)
-            require(target, 409, "STALE_DELIVERY")
+            require(target and not any(a.get("args",{}).get("ticketId") for a in target["actions"]), 409, "STALE_DELIVERY")
             target.update(stopped=True, actions=[])
             self.body.write_json(OUTBOX, batches, DESK)
         elif action == "veto":
@@ -161,7 +184,7 @@ class Desk:
             self.kernel.set_triggers([dict(t, enabled=False) if t.get("origin") == "self" else t for t in triggers], DESK)
         elif action in ("pause", "resume"): desk["paused"] = action == "pause"
         elif action == "share":
-            require(body.get("projectId") == "proj-default" and body.get("value") in ("on", "off"))
+            require(project == "proj-default" and body.get("value") in ("on", "off"))
             desk["share"] = body["value"] == "on"
             if not desk["share"]: desk["signals"] = []
         elif action in ("approve", "reject"): raise DeskError(409, "STALE_PROPOSAL")
@@ -182,11 +205,9 @@ class Desk:
         require(params["channels"]["component"]["capture"] == "on", 409, "SHARING_DISABLED")
         if "reading" in body:
             require(valid_reading(r := body["reading"]) and "target_id" in r)
-            self.kernel.events.append("paper_signal", signal := dict(project=project, reading=r), DESK)
-            return require(self.kernel.on_signal(signal, queue=False) is not False, 503, "SIGNAL_UNPROCESSED")
+            return require(self.kernel.on_signal(dict(project=project,reading=r),queue=False) is not False,503,"SIGNAL_UNPROCESSED")
         if (stage := body.get("stage")) is not None:
-            require(STAGE.is_valid(stage))
-            require(len({o["object_id"] for o in stage["objects"]}) == len(stage["objects"]))
+            require(STAGE.is_valid(stage) and len({o["object_id"] for o in stage["objects"]}) == len(stage["objects"]))
             mark = dict(id=stage["id"], at=stage["at"])
             if self.stages.get(project,(None,None))[1] == mark: return
             # Only the local gate gets the window. Never queue or journal its object rows.
@@ -195,8 +216,7 @@ class Desk:
             if len(self.stages) >= 256: self.stages.pop(next(iter(self.stages)))
             self.stages[project] = self.body.clock(), mark
             return delivery
-        desk = self._desk_state()
-        require(desk["share"] and project == "proj-default", 409, "SHARING_DISABLED")
+        require((desk := self._desk_state())["share"] and project == "proj-default", 409, "SHARING_DISABLED")
         require(isinstance(readings := body.get("component"), list) and all(map(valid_reading, readings)))
         desk["signals"] = (desk["signals"] + readings)[-16:]
         signal = dict(project=project, component=readings)
@@ -211,7 +231,7 @@ class Desk:
 
     def _turn(self, body, delta=None):
         (_, params), project, request = self._channels(body), body["projectId"], body.get("requestId")
-        require(project != "all" and re.fullmatch(r"[\w.-]{1,120}", project))
+        require(project not in ("all",".","..") and re.fullmatch(r"[\w.-]{1,120}", project))
         user, submitted = body.get("user"), body.get("sources")
         require(user and request and isinstance(request, str) and isinstance(submitted, dict))
         require(isinstance(user, str) or isinstance(user, list) and all(
@@ -223,7 +243,7 @@ class Desk:
         observation = {k: body.get(k) for k in TURN_FIELDS} | dict(project=project, sources=sources)
         if "workspace" not in sources: observation.update(desk=[], free=False)
         digest = sha256(canonical(observation))
-        reserved = PRIVATE.keys() | {SIGNAL,"pin"} | {t["function"]["name"] for t in DEFAULTS["habitat"]}
+        reserved = PRIVATE.keys() | {SIGNAL,"pin","unpin","stop"} | {t["function"]["name"] for t in DEFAULTS["habitat"]}
         require(all(t.get("function", {}).get("name") not in reserved for t in observation["surfaceTools"] or []),400,"RESERVED_TOOL")
         key = project, request
         self.ready.wait_for(lambda: key not in self.pending)
@@ -253,8 +273,7 @@ class Desk:
         call = self.body.read_json(f"calls/{call_id}.json", DESK)
         self._index(call)
         payload = self._payload(call, project)
-        if "history" in sources:
-            self.body.write_json(f"desk/history/{call_id}.json", dict(project=project, user=user, output=payload["content"]), DESK)
+        if "history" in sources: self.body.write_json(f"desk/history/{call_id}.json", dict(project=project, user=user, output=payload["content"]), DESK)
         return payload
 
     def _payload(self, call, project):
@@ -276,26 +295,22 @@ def manifest(call):
 
 
 def make_server(kernel, port=0):
-    desk, token = Desk(kernel), secrets.token_hex(32)
-    stopped, connections = threading.Event(), set()
+    desk, token, stopped = Desk(kernel), secrets.token_hex(32), threading.Event()
 
     class DeskServer(ThreadingHTTPServer):
         request_queue_size = 32
 
-        def verify_request(self, request, client_address):
-            # The accept loop is the sole producer. Workers only discard sockets.
-            if len(connections) >= 16: return False
-            connections.add(request)
-            return True
+        slots = threading.BoundedSemaphore(32)
 
-        def close_request(self, request):
-            connections.discard(request)
-            super().close_request(request)
+        def verify_request(self, request, client_address): return self.slots.acquire(blocking=False)
+
+        def process_request_thread(self, request, client_address):
+            try: super().process_request_thread(request, client_address)
+            finally: self.slots.release()
 
         def server_close(self):
-            if hasattr(self, "desk"):
-                stopped.set()
-                with desk.lock: kernel.preempt()
+            stopped.set()
+            with desk.lock: kernel.preempt()
             super().server_close()
 
     class Handler(BaseHTTPRequestHandler):
@@ -305,55 +320,49 @@ def make_server(kernel, port=0):
 
         streaming = False
 
-        def emit(self, **event):
-            if not self.streaming:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.streaming = True
-            self.wfile.write(b"data: " + canonical(event) + b"\n\n")
-            self.wfile.flush()
+        def emit(self, text=None, **event):
+            self.reply(200,dict(type="content_delta",delta=text) if text is not None else event,True)
 
-        def reply(self, status, payload):
-            if self.streaming: return self.emit(type="error", **payload)
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(canonical(payload))
+        def reply(self, status, payload, stream=False):
+            if self.streaming and not stream: return self.emit(type="error", **payload)
+            if not self.streaming:
+                self.send_response(status)
+                self.send_header("Content-Type","text/event-stream; charset=utf-8" if stream else "application/json")
+                self.send_header("Cache-Control","no-store")
+                self.end_headers()
+                self.streaming = stream
+            self.wfile.write(b"data: "+canonical(payload)+b"\n\n" if stream else canonical(payload))
+            self.wfile.flush()
 
         def do_POST(self):
             try:
-                auth = self.headers.get("Authorization", "").encode()
-                require(secrets.compare_digest(auth, f"Bearer {token}".encode()), 403, "UNAUTHORIZED")
+                require(secrets.compare_digest(self.headers.get("Authorization","").encode(), f"Bearer {token}".encode()),403,"UNAUTHORIZED")
                 require(self.path == "/environment/desk", 404, "NOT_FOUND")
-                length = int(self.headers.get("Content-Length") or 0)
-                require(0 < length <= LIMIT)
+                require(0 < (length:=int(self.headers.get("Content-Length") or 0)) <= LIMIT)
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 op, project, owner = (body[key] for key in ("op", "projectId", "owner"))
-                require(op in ("state", "turn", "control", "signal", "pulse", "favorite") and isinstance(owner, str) and owner)
-                require(project != "all" and re.fullmatch(r"[\w.-]{1,120}", project))
+                require(op in ("state", "turn", "control", "signal", "pulse", "favorite", "jobs", "seal") and isinstance(owner, str) and owner)
+                require(project not in ("all",".","..") and re.fullmatch(r"[\w.-]{1,120}", project))
                 with desk.lock:
                     desk.bind_workspace(owner)
-                    if op in ("control", "signal", "favorite"): getattr(desk, op)(body)
-                    delta = lambda text: self.emit(type="content_delta", delta=text)
-                    if op == "turn": payload = desk._turn(body, delta)
+                    if op in ("control", "signal", "favorite","seal"): getattr(desk, op)(body)
+                    if op == "jobs": payload = dict(mindId=desk.mind_id,version=int(kernel.rules.head(DESK)),projectId=project,jobs=desk.jobs(project))
+                    elif op == "seal": payload = dict(ok=True)
+                    elif op == "turn": payload = desk._turn(body,self.emit)
                     elif op != "pulse": payload = desk.state(project, body.get("cursor"), op == "state")
                 if op == "turn":
-                    if not self.streaming: delta(payload["content"])
+                    if not self.streaming: self.emit(payload["content"])
                     return self.emit(type="done", payload=payload)
                 self.reply(200, pulse_payload(ROOT) if op == "pulse" else payload)
             except DeskError as exc: self.reply(exc.status, {"error": exc.code})
-            except (BodyError, ValueError, KeyError, TypeError, AttributeError):
-                self.reply(400, {"error": "INVALID_REQUEST"})
+            except (BodyError, ValueError, KeyError, TypeError, AttributeError): self.reply(400, {"error": "INVALID_REQUEST"})
 
     server = DeskServer(("127.0.0.1", port), Handler)
     server.desk, server.token, server.stopped = desk, token, stopped
 
     def schedule():
         for path in kernel.body.glob("desk/fetch/*.json"):
-            job = kernel.body.read_json(path, DESK)
-            if job.get("replay") == "safe":
+            if (job := kernel.body.read_json(path, DESK)).get("replay") == "safe":
                 try: kernel.world_fetch(job["url"],job["slug"])
                 except Exception as exc: kernel.pain("fetch_error",path,exc)
         while not stopped.wait(1):

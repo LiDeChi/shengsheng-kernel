@@ -119,25 +119,30 @@ python3 -m shengsheng pulse --agent
 
 ## 共同成长环境
 
-新建身体时从包内 `seed/` 复制 JS 和 JSON 到 `data/`，重连已有身体不会覆盖心智演化过的文件。用 `--evolve` 启用本地信号消化、后台工具和调度。显式设置两个模型，宿主只读权限为 0600 的配对文件。
+新建身体时从包内 `seed/` 复制 JS 和 JSON 到 `data/`，重连已有身体不会覆盖心智演化过的文件。用 `--evolve` 启用本地信号消化、后台工具和调度。双仓请同时切换到 `feat/living-paper-studio`，首次体验使用新建目录。宿主只读权限为 0600 的配对文件。
 
 ```sh
 export SHENGSHENG_MODEL=主模型名 SHENGSHENG_LISTENER_MODEL=快模型名
 # SHENGSHENG_API_KEY 由密钥管理器提供，可另设 SHENGSHENG_BASE_URL
-python3 -m shengsheng --body ./body init
-python3 -m shengsheng --body ./body --model openai --evolve desk --link "$PWD/desk.link"
+mkdir -p .telemetry/studio
+python3 -m shengsheng --body .telemetry/studio/body init
+python3 -m shengsheng --body .telemetry/studio/body --model openai --evolve desk --link "$PWD/desk.link"
 ```
 
-另一个终端从同一仓库目录启动相邻的 Freestyle。不要将密钥或配对文件提交到版本库。
+另一个终端从同一仓库目录启动相邻的 Freestyle。请在该终端也配置模型和凭据。工坊优先读取 `STUDIO_MODEL`、`STUDIO_API_KEY` 与 `STUDIO_BASE_URL`，缺省时逐项沿用 `SHENGSHENG_*` 配置。工坊需要 Python Playwright 和 Chromium，可通过 `STUDIO_CHROMIUM` 指定本机浏览器。不要将密钥或配对文件提交到版本库。
 
 ```sh
+python3 -m pip install -r evals/requirements.txt
+python3 -m playwright install chromium
 BECOMING_DESK=1 BECOMING_LINK_FILE="$PWD/desk.link" python3 ../freestyle/work/pangye-server.py \
-  --dev-work ../freestyle/work --host 127.0.0.1 --port 39765 --no-open-browser
+  --dev-work ../freestyle/work --data-dir "$PWD/.telemetry/studio/paper" --host 127.0.0.1 --port 39765 --no-open-browser
 ```
+
+启动后访问 [本机纸面](http://127.0.0.1:39765/pangye.html)。可以让生生做一件有角色的互动作品，在初稿出现时拖动角色或拨动滑杆，待成品出现后直接追问刚才的动作。重启时复用同一组 `body` 和 `paper` 目录，跳过 `init`。
 
 - 默认项目在上下文面板中明确开启共享后，`signal.component[]` 才接受交互窗口。停采 component 后两类读数均关闭。`signal.stage` 只进本地门控，入队时只保留摘要哈希。请求格式分别见 `reading.schema.json` 和 `stage.schema.json`。
 - `data/on_signal.js` 写焦点、冷却窗口和前台行号指针。普通操作不计模型调用。后台按项目读取 `data/assemble.js` 声明的文件快照和成本摘要，使用 `adjust_channel` 修改字符预算。撤销可用 `targetId` 指定日志版本号。
-- `stage_work` 默认静默投递，`evolve_resident` 复用锚点并追加版本。作品通过 `LightnessStage.emit` 和 `LightnessStage.touchObject` 报告操作。收藏传 `enabled` 与包含 `stageId/object_id/name/kind` 的 `object`，内核从作品登记表解析引用。只有已关联收藏可以用 `control` 的 `pin` 钉住。
+- `stage_work` 默认静默投递，`evolve_resident` 复用锚点并追加版本。作品通过 `LightnessStage.emit` 和 `LightnessStage.touchObject` 报告操作。收藏传 `enabled` 与包含 `stageId/object_id/name/kind` 的 `object`，内核从作品登记表解析引用。对已登记的对象，`control` 的 `pin` 和 `unpin` 分别固定和释放纸边位置，与收藏状态独立。
 - 默认直连已检查的资料站点地址。仅在部署者信任网络代理及其 DNS 策略时设置 `SHENGSHENG_WORLD_PROXY`，通过该代理请求允许的 HTTPS 域名。
 
 ## 两套评测
@@ -147,13 +152,13 @@ uv pip install -r evals/requirements.txt
 python3 evals/mem_health.py --check-data
 python3 evals/mem_health.py
 python3 -m playwright install chromium
-python3 evals/habitat_e2e.py --scripted --run-dir ".telemetry/protocol-$(date +%s)"
+python3 evals/habitat_e2e.py --scripted --run-dir ".telemetry/smoke-$(date +%s)"
 python3 evals/habitat_e2e.py --run-dir ".telemetry/live-$(date +%s)"
 ```
 
 记忆评测使用公开 LongMemEval-S cleaned 的知识更新与未知拒答样本。知识更新的裁判分别检查最新答案、过时信息和无依据的断言。格式无效会重试一次，仍然无法判定则报告失败。答题与裁判的输入量分开记录。可加 `--limit-per-split 1` 检查每个子集的首题。
 
-配对评测默认使用同级目录的 Freestyle，可用 `--freestyle` 指定路径。两种模式都由 Chromium 操作实际纸面，经过 HTTP、Desk、QuickJS 和审计回放。每次完整验收使用新目录，35 步共用同一身体。目录下的 `paired.log` 记录逐步断言，成功后生成 `gates.json`。仅检查连通性的 `--probe` 不计入验收。
+配对评测默认使用同级目录的 Freestyle，可用 `--freestyle` 指定路径。两种模式都由 Chromium 操作实际纸面，经过 HTTP、Desk、QuickJS 和审计回放。每次完整验收使用新目录，35 个以上交互窗口共用同一身体。目录下的 `paired.log` 记录逐步断言，冒烟和在线验收分别生成 `smoke.json` 与 `gates.json`。仅检查连通性的 `--probe` 不计入验收。
 
 - `--scripted` 用两个确定性模型验证协议路径，无需模型凭据。需要 OpenSSL、o200k_base 分词缓存，以及可解析两个资料域名的 DNS。内核执行正常的白名单和地址校验，测试传输层把两个指定的文档请求路由到回环 HTTPS 服务，材料是标有 Local fixture 的测试文本。`browser-ready` 同步浏览器就绪状态，`world.jsonl` 记录实际 GET 的时间区间。此模式不衡量在线模型推理质量或公网资料抓取能力。
 - 默认模式使用配置的真实模型，按实际生成的工具调用和作品验收。不要把两种模式的成绩合并。
@@ -165,13 +170,14 @@ python3 evals/habitat_e2e.py --run-dir ".telemetry/live-$(date +%s)"
 新 body 在初始化时安装 seed。已有 body 会继续运行自身保存的规则，升级程序不会重写用户的演化记录。可把同一 body 的当前版本、账本和作品目录一起备份，再使用新建的隔离 body 验收。
 
 - 连续手势仍走原有采样窗。离散操作走 Desk 的 `signal.reading`，包含 `source`、`kind`、`target_id`、毫秒时间 `ts` 和结构化 `payload`。组件停采对两条路径均生效。针对此操作的问答从最近一次实际变更读取参数名与前后值。
-- 流式模型输出合法的标题、对象和完整 HTML 后，纸面按同一个 stageId 投递设定、草图与成作。早期阶段只解析已经闭合的元数据。非流式模型在收到成品后按顺序投递。通过 outbox 的 callId 和每个作品递增的 revision 去重。旧收藏的来源始终指向当时的版本。
+- 心智用 `stage_work` 和 `evolve_resident` 提交立意、场景、对象及状态。草图随工单下发，工坊经独立的 `jobs` 通道领取任务。宿主先返回可互动的角色初稿，再由模型编排并复核完整场景。Chromium 预检通过后才允许成品上桌。工坊用 `seal` 交回内容及 SHA-256，重试同一封存不会重复发布。停止、解除固定或新工单替换后，迟到的旧工单不会生效。
+- 同一作品按 `revision` 原位推进。版本和收据保存在 `data/works/` 和 `calls/requests/`，可从 `blobs/` 恢复当时的精确字节。项目内同一角色的动作、坐标、记忆与谱系保存在 `data/souls/<project>/<entity_id>.json`，新身体优先继承用户操作。旧收藏仍指向收藏时的版本。
 - 写入时先提交 `desk/commit.json`，随后生成工作文件和 outbox。服务重启时补完未完成的本地写入。仅恢复明确标为 safe 的待完成 HTTPS 文档抓取，重复启动会跳过已完成任务。离线 replay 全程不访问模型或资料站。
 - 纸边和收藏分别持有引用。只有两者都解除，相关舞台才会回到普通的注意力衰减。普通事件保留在账本，窗口触发重试时可重新聚焦。作品 A 的可收藏对象由真实点击写入收藏。新作品读取相同的 object_id 和来源指针。
 
 ## 信号演化
 
-对于新信号，QuickJS 限频呈现摘要，每累计三次生成一份字段建议。规则以数据表示，不执行信号中携带的代码。停服后执行下列命令对完整轨迹配对诊断。第二条命令需要真实模型配置和浏览器环境。需要保留与 body 同级的 paper/local-workspace.json，原始工作区标识不匹配时停止对照。它为基线和候选各创建一个独立的 body 和纸面副本，各自回放与启动双仓服务，用原始 UI 探针复测。
+对于新信号，QuickJS 限频呈现摘要，每累计三次生成一份字段建议。规则以数据表示，不执行信号中携带的代码。停服后执行下列命令对完整轨迹配对诊断。第二条命令需要浏览器环境，使用离线回放和真实 UI 复测，期间不调用模型。需要保留与 body 同级的 paper/local-workspace.json，原始工作区标识不匹配时停止对照。它为基线和候选各创建一个独立的 body 和纸面副本，各自回放与启动双仓服务，用原始 UI 探针复测。
 
 ```sh
 PYTHONPATH=. python scripts/evolve_signals.py "$BODY" --project proj-default
@@ -180,11 +186,6 @@ PYTHONPATH=. python scripts/evolve_signals.py "$BODY" --project proj-default --c
 
 审计目录在 `desk/evolution/<project-hash>/`，包含只读 start、candidate、按内容哈希封存的 selected、trials.jsonl 和 lineage.csv。没有足够的对照、针脚和收藏证据，或调用回放、精简前后结果及界面复测有回退时，当前选择保持不变。连续两次没有增益时返回 change_structure。现有工具仅演化信号投影规则，不能发布新的任意组件代码。
 
-完成正式双仓验收、两端均停止后，可对同一运行目录继续执行补充测试。它会重启两个服务，实测角色动画，执行一次右边固定和取消，再拨动三次参数并逐次提问。
-
-```sh
-PYTHONPATH=. python ../freestyle/qa/habitat_gestures.py --hold-windows 25 --kernel "$PWD" --run-dir "$RUN"
-PYTHONPATH=. python -m shengsheng --body "$RUN/body" replay
-```
+三次连续调参、拖动、独立双锁和角色动画现在合并到同一条配对验收路径。旧的 `habitat_gestures.py` 依赖固定作品标识，只适用于旧版样本。验收结束后可执行 `python3 -m shengsheng --body "$RUN/body" replay` 复查账本。
 
 所用的兼容网关支持省略工具调用后的中间推理。设置 `SHENGSHENG_COMPACT_TOOLS=1` 可让 Pydantic AI 在后续请求只保留公开消息、工具调用与结果。若供应商要求传回推理字段，保留默认设置。压缩率仍按供应商回报的全部请求输入计算。

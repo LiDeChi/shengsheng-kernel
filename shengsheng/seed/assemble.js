@@ -32,9 +32,9 @@ if (trigger.paper) {
   const followup=stalled?('practice-'+stalled.stageId+'-'+stalled.target).slice(0,96):null
   const task=!creative&&!explicit?'整理最近的收藏和现场记忆，不调用交付工具。只记一句简短观察。':explicit?'按需先查证。新作品（含收藏客串）用 stage_work。明确要求常驻或升级时，逐项核对已钉清单。每个指定对象都要独立调用一次 evolve_resident，全部并列交付，不能只更新首项。原样复制 resident_id，追加 unread_note 和 state。':
     '针对反复受阻的那一步，主动用 stage_work 做一个独立可操作的微型练习。保持独立练习的稳定标识，投递层处理冷却。' + (followup?'本练习 stageId 为 '+followup:'')
-  messages.push({role:'system',content:task+'新作先写场景与对象，最后写自包含 HTML，限 2000 字符，关键物件窄屏可见。接触用登记种类和 click。'})
+  messages.push({role:'system',content:task+'只派单，不写代码。用 intent、setting 描述目标、画面与玩法，只登记登场的独立角色与可玩物件，场景和操作控件不占角色位。老角色沿用 object_id，标识符用英文。'})
 }
-add('已钉住的常驻',residents.map(({resident_id,title,kind,revision,bindings})=>({resident_id,title,kind,revision,bindings})),'workspace',3200)
+add('已钉住的常驻',residents.map(({resident_id,title,kind,object_id,revision,bindings})=>({resident_id,title,kind,object_id,revision,bindings})),'workspace',3200)
 if (!trigger.paper) add('外观',ledger.appearance,'environment',160)
 add('收藏与笔记',{favorites,notes},'memory',2400)
 const context=trigger.paper && focus?{activeStageId:focus.activeStageId,diff:focus.diff,pins:focus.pins,

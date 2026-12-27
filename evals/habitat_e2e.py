@@ -1,4 +1,4 @@
-"""Run the 35-step paired browser regression as one Inspect sample and one MLflow run.
+"""Run the 35-window paired browser regression as one Inspect sample and one MLflow run.
 
 python evals/habitat_e2e.py --run-dir .telemetry/habitat-run
 Requires the sibling Freestyle checkout and Chromium. The default uses real models.
@@ -26,7 +26,7 @@ def paired():
         run = Path(state.metadata["directory"])
         test = Path(state.metadata["freestyle"]) / "qa/paired_desk_e2e.py"
         scripted = state.metadata["scripted"]
-        mode = "scripted" if scripted else "live"
+        mode = "smoke" if scripted else "live"
         with mlflow.start_run(run_name=f"paired-habitat-{mode}"):
             mlflow.log_params(dict(mode=mode, model=state.metadata["mind"], listener=state.metadata["listener"]))
             log = run / "paired.log"
@@ -44,8 +44,12 @@ def paired():
             mlflow.log_artifact(str(log))
             if code:
                 raise RuntimeError(f"{mode} paired regression failed. See {log}")
-            metrics = json.loads((run / "gates.json").read_text())
-            mlflow.log_metrics(metrics)
+            report = run / ("smoke.json" if scripted else "gates.json")
+            metrics = json.loads(report.read_text())
+            if metrics["mode"] != mode or metrics["external_model"] != (not scripted):
+                raise RuntimeError("Mismatched evidence mode")
+            mlflow.log_artifact(str(report))
+            mlflow.log_metrics({k: v for k, v in metrics.items() if type(v) in (int, float)})
             state.output = ModelOutput.from_content(model=str(state.model), content=json.dumps(metrics))
         return state
     return solve
@@ -58,8 +62,8 @@ def main():
     parser.add_argument("--scripted", action="store_true", help="Use scripted decisions with real Desk and Chromium")
     args = parser.parse_args()
     run = args.run_dir.resolve()
-    if args.scripted and (run / "body").exists():
-        parser.error("--scripted requires a fresh run directory without a body")
+    if any((run / p).exists() for p in ("body", "paper", "mode.json", "paired.log")):
+        parser.error("Use a fresh paired run directory")
     run.mkdir(exist_ok=True, parents=True)
     mlflow.set_tracking_uri(f"sqlite:///{run}/mlflow.db")
     if args.scripted:

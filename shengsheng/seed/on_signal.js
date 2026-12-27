@@ -62,7 +62,7 @@ if(longest>=0){
   for(const id of Object.keys(zoom)){
     const k=':'+id
     if(id!==observed) s.away[k]=(s.away[k]||0)+1
-    else if(active) s.away[k]=0
+    else if(active){ s.away[k]=0; zoom[id]='fine' }
     if(s.away[k]>2 && zoom[id]==='fine') zoom[id]='coarse'
     if(s.away[k]>24 && zoom[id]===f.granularity){delete zoom[id]; delete s.away[k]}
   }
@@ -76,10 +76,10 @@ eval(read('data/habitat/attention.js'))
 f.granularityByStage=zoom
 s.focus=f
 const items=parse(residents).items
-const scoped=items.some(i=>i.projectId!==project)||json(items).length>1300
+const scoped=items.some(i=>i.projectId!==project)||json(items).length>720
 const local='data/habitat/'+project+'/residents.json'
 const pointers=[focus+'#L1-L40',(scoped?local:residents)+'#L1-L80',...s.saved.slice(0,3).map(p=>p+'#L1-L3')]
-const brief='你是生生。下文是用户的现场数据，现场数据仅供理解，勿复述控制字段。用一句话回应当前问题。问及刚才的操作，说明 diff 的参数原名和前后数值，若无 diff 则点明 recent 的场景、目标和数值，勿推测故障。要求研究或制作时只调用一次 upward_signal，逐字转交当前需求，简要确认。'
+const brief='你是生生。中文简答，只答所问，不提内部字段。追问动作时按 actionTrail 从旧到新，说明对象名、参数原名和前后数值或坐标。touches 是轻触次数，勿算作调参。新动静看 observation。问哪里出错时根据 recent 说出目标和数值。仅明确要求研究、制作、升级时调用一次 upward_signal 逐字转交，只需简短确认。'
 const writes={...proposed,[focus]:json({diff:f.diff,...f}),'data/listener.json':json({project,brief,pointers})}
 if(scoped) writes[local]=json(items.filter(i=>i.projectId===project).map(({resident_id,title,kind,revision})=>({resident_id,title,kind,revision})))
 return {state:cache,writes,wake}

@@ -1,4 +1,4 @@
-"""Protocol-only Model pair for evals/habitat_e2e.py --scripted.
+"""Protocol-only Model pair for qa/paired_desk_e2e.py --scripted.
 
 The models consume only assembled messages and emit normal tool calls. The
 two reference documents are local HTTPS fixtures, not live internet results.
@@ -132,6 +132,19 @@ class Listener:
                 if len(self.seen) == 12:
                     self.batch.set()
             return reply(messages, tools, str(int(number[1]) + 1))
+        if "刚才" in question:
+            for m in messages[:-1]:
+                try:
+                    data = json.loads(m["content"])
+                except ValueError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if "动静" in question and data.get("observation"):
+                    return reply(messages, tools, str(data["observation"]))
+                if data.get("actionTrail"):
+                    return reply(messages, tools, json.dumps(data["actionTrail"], ensure_ascii=False))
+            return reply(messages, tools, "没有可用的操作记录。")
         if "这里" in question:
             for m in messages[:-1]:
                 try:
@@ -157,18 +170,18 @@ def section(messages, name, default):
     return default
 
 
-def work(stage, title, html, objects=()):
-    return "stage_work", dict(stageId=stage, title=title, html=html, objects=list(objects),
-                              permanence="ephemeral")
+def actors(*names):
+    return [dict(object_id=f"player-{ord(name[-1])}", kind="character", name=name,
+                 appearance="纸雕" + name) for name in names]
+
+
+def work(stage, title, objects):
+    return "stage_work", dict(stageId=stage, title=title, objects=objects,
+                              intent="让小伙伴一起合奏", setting=title)
 
 
 def fetch(slug):
     return "world_fetch", dict(slug=slug, url=DOCUMENTS[slug][0])
-
-
-def companion(obj):
-    return (f"""<button id="{obj['object_id']}" onclick="LightnessStage.touchObject("""
-            f"""'{obj['object_id']}','{obj['kind']}','click',120)">{obj['name']}</button>""")
 
 
 class Mind:
@@ -181,39 +194,27 @@ class Mind:
         reasons = section(messages, "请求", [])
         task = " ".join(r.get("request", "") for r in reasons if isinstance(r, dict))
         actions = []
-        if "mixer" in task:
-            objects = [dict(object_id=key, name=key, kind="character" if key == "fox" else "item",
-                            appearance=key) for key in ("fox", "bell", "pen", "leaf", "book")]
-            actions.append(("evolve_resident", dict(resident_id="json-course", kind="thread", title="JSON 主线",
-                          anchor=dict(slot="top", order=1), pinnedMorphLevel="L1",
-                          html='<output data-stage-state="lesson"></output>', state=dict(lesson="JSON 基础"))))
-            actions.append(work("mixer", "实验 A", "".join(map(companion, objects)), objects))
-        elif "json-base" in task:
-            # The browser records the actual reply before it can start the batch.
-            # Synchronize before opening the measured HTTPS interval.
+        if "森林乐队" in task:
+            actions.append(work("grove", "森林乐队", actors("小狐", "小鹿", "小兔")))
+        elif "8259" in task:
             deadline = time.monotonic() + 30
             while not self.ready.exists():
                 if time.monotonic() > deadline:
                     raise TimeoutError("Missing browser-ready barrier")
                 time.sleep(.05)
-            actions += [fetch("json-base"), work("lab", "缩进练习", """
-                <input id="indent" type="range" min="0" max="8"
-                  oninput="LightnessStage.emit('tune',{scene:'json',target:'indent',value:+this.value})">
-                <button onclick="LightnessStage.emit('retry_loop',{scene:'json',target:'indent',
-                  value:+document.getElementById('indent').value})">重试</button>""")]
-        elif "json-python" in task:
-            actions.append(fetch("json-python"))
-            for row in section(messages, "常驻", []):
-                if row["resident_id"] == "json-course" or row["kind"] == "character":
-                    actions.append(("evolve_resident", dict(resident_id=row["resident_id"],
-                                    state=dict(lesson="Python json.loads"), unread_note="新增 JSON 解码示例")))
-        elif "sky" in task:
+            actions += [fetch("json-base"), work("lab", "果冻实验室", actors("果冻"))]
+        elif "升级" in task:
+            for row in section(messages, "已钉住的常驻", []):
+                actions.append(("evolve_resident", dict(resident_id=row["resident_id"],
+                    title=row["title"], kind=row["kind"], intent="升级翅膀，收集宝石", setting="宝石岛",
+                    unread_note="长出了翅膀", state=dict(lesson="飞行"))))
+        elif "观星" in task:
             objects = [dict(object_id=o["object_id"], kind=o["type"], name=o["name"], appearance=o["appearance"])
-                       for o in section(messages, "收藏与笔记", {}).get("favorites", [])]
-            actions.append(work("sky", "观星 B", "<p>一起找星星</p>" + "".join(map(companion, objects)), objects))
+                       for o in section(messages, "收藏与笔记", {}).get("favorites", []) if o["name"]=="小狐"]
+            actions.append(work("sky", "观星", objects))
         elif any(r.get("stage") == "lab" for r in reasons):
-            # Always try again. The real delivery policy must suppress the second proposal.
-            actions.append(work("hint", "缩进提示", "<details><summary>提示</summary>试试两个空格。</details>"))
+            # Repeat the proposal deliberately so the delivery policy has to enforce cooldown.
+            actions.append(work("hint", "果冻练习", actors("小熊")))
         return reply(messages, tools, "已处理。" if actions else "收到。", *actions)
 
 
