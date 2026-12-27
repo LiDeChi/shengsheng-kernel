@@ -1,3 +1,4 @@
+if(signal.trigger==='world') return eval(read('data/habitat/world.js'))
 if (signal.kind) return {wake:signal.wake !== false}
 const {project,component=[],stage,layout_feedback:fb}=signal
 const focus='data/habitat/focus.json', residents='data/habitat/residents.json'
@@ -69,8 +70,6 @@ if(longest>=0){
   if(active)
     for(const k of Object.keys(f.cooldowns)) if(--f.cooldowns[k]<=0) delete f.cooldowns[k]
 }
-if(fb && ['undo','veto','dismiss'].includes(fb.action))
-  f.cooldowns={...f.cooldowns,[fb.targetId]:8}
 const proposed={}
 eval(read('data/habitat/attention.js'))
 f.granularityByStage=zoom

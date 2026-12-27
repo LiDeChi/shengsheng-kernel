@@ -5,7 +5,7 @@ from concurrent.futures import CancelledError
 from functools import cache, partial
 from pathlib import Path
 
-from .assembler import LiveView, OBSERVATION, assemble, context_hash
+from .assembler import ledger_totals, LiveView, OBSERVATION, assemble, context_hash
 from .body import DESIGNER, KERNEL, Body, BodyError, canonical, count_lines, sha256
 from .sandbox import SandboxFault, prewarm, run_signal_script
 from .contracts import PROTECTED_DIRS
@@ -25,6 +25,12 @@ ORDER = ("focus","invariants","guests","requestId","sessionId","user")
 BODY, SIGNAL, OUTBOX = "body_write_or_evolve", "upward_signal", "desk/outbox.json"
 
 
+LEGACY = json.loads(json.dumps(DEFAULTS["habitat"]))
+for _tool in LEGACY[:2]:
+    for _field in ("decision","morphLevel"): del _tool["function"]["parameters"]["properties"][_field]
+STREAM, SURFACE = "desk/outbox.jsonl", "desk/surface.json"
+
+
 def visible_calls(call):
     allowed = {t["function"]["name"] for t in call["tools"] or []} - PRIVATE.keys() - {SIGNAL}
     return [dict(c, status="done") for c in call["tool_calls"] if c["name"] in allowed]
@@ -34,13 +40,15 @@ def offered_tools(view):
     t = view.trigger
     if view.frozen and "scene" in t: return [t["scene"]["tool"]]
     path = OBSERVATION if view.desk else t.get("surface")
+    if not view.desk and t.get("unified") and json.loads(view.file(SURFACE) or "{}").get("project")==t["scope"]: path = SURFACE
     tools = (surface := json.loads(view.file(path) or "{}") if path else {}).get("surfaceTools") or []
     if t.get("listener"):
         if view.file(LISTENER) is not None: return [DEFAULTS["signal_tool"]]
         if view.frozen and (surface.get("paper") or any(x["function"]["name"]=="grow_work" for x in tools)): return tools or None
         return tools + [DEFAULTS["signal_tool"]] if t["escalate"] else tools or None
-    if t.get("paper"): return DEFAULTS["habitat"] + [PRIVATE["world_fetch"]] + [x for x in tools if not x["function"]["name"].startswith("pangye_")]
-    if t.get("habitat"): tools = tools + DEFAULTS["habitat"]
+    if t.get("paper") and t.get("unified"): return tools + DEFAULTS["habitat"] + [PRIVATE["world_fetch"], PRIVATE[BODY]]
+    if t.get("paper"): return LEGACY + [PRIVATE["world_fetch"]] + [x for x in tools if not x["function"]["name"].startswith("pangye_")]
+    if t.get("habitat"): tools = tools + (DEFAULTS["habitat"] if t.get("unified") else LEGACY)
     return tools + list(PRIVATE.values()) if t["body_tool"] else tools or None
 
 
@@ -79,6 +87,7 @@ class Kernel:
         self.rules, self.model, self.evolve, self.lock = Rules(body, self.events), model, evolve, threading.Lock()
         self.active, self.listener_model, self.transport, self.running, self.inflight = None, None, None, set(), 0
         self.paired = self.signal_intercepted = self.signal_wake = False
+        self.charges, self.offset, self.pains, self.pain_offset, self.call_seq = {}, 0, [], 0, len(body.glob("calls/*.json"))
         if evolve: prewarm()
         if evolve and os.getenv("TIKTOKEN_CACHE_DIR"): count_prompt([])
 
@@ -103,8 +112,7 @@ class Kernel:
             if primary: self.active = None
 
     def archive(self, kind, entry, actor=KERNEL):
-        name = uuid.uuid4().hex
-        self.body.write_json(f"calls/requests/{name}.json", entry, KERNEL)
+        self.body.write_json(f"calls/requests/{(name := uuid.uuid4().hex)}.json", entry, KERNEL)
         self.events.append(kind, dict(call_id=name, receipt=sha256(canonical(entry)), path=entry.get("path")), actor)
         return name
 
@@ -139,7 +147,9 @@ class Kernel:
         async def perform():
             execute = {n: partial(ctx.execute, n) for n in PRIVATE} if trigger.get("body_tool") else {}
             if isinstance(model, OpenAICompatModel):
-                return await model.run(messages, tools, execute=execute, record=record, delta=delta, paper=trigger.get("paper"))
+                # Only the workshop can preserve a module, a pinned constraint or a guest across versions.
+                order = trigger["reasons"][0].get("signal", {}) if trigger.get("unified") and trigger["reasons"] else {}
+                return await model.run(messages, tools, execute=execute, record=record, delta=delta, paper=trigger.get("paper"), commission="upward_signal" in order and any(order.get(k) for k in ("focus","guests","invariants")))
             payload = dict(messages=messages, tools=tools, model=model.name)
             if getattr(model, "cli", False): payload["driver_input"] = codex_prompt(messages, tools)
             record(payload)
@@ -176,11 +186,11 @@ class Kernel:
                 for pointer in spec.get("pointers", []): dereference(pointer, self.body.private)
         return action
 
-    def _evolve(self, action, actor=MIND):
+    def _evolve(self, action, actor=MIND, project=None):
         for path, text in self._checked(action).get("writes", {}).items():
             self.body.write(path, text.encode(), actor)
             if path == "data/on_signal.js": self._install("on_signal", "on_signal")
-        if type(seconds := action.get("next_timer_s")) is int and 0 <= seconds <= 86400: self._install("self_timer", "once", due=self.body.clock() + seconds)
+        if type(seconds := action.get("next_timer_s")) is int and 0 <= seconds <= 86400: self._install("self_timer", "once", due=self.body.clock()+seconds, project=project)
         if actor == MIND and isinstance(receipt := action.get("expectation"), dict) and all(isinstance(receipt.get(k), str) for k in ("target", "expected_signal")):
             self.events.append("expectation", dict(target=receipt["target"], expected_signal=receipt["expected_signal"]), MIND)
 
@@ -226,14 +236,14 @@ class Kernel:
         if self.events.seq == change.get("seq"):
             if "reading" in entry: self.events.append("paper_signal", entry, "desk")
             elif seal := change.get("seal"): self.archive("studio_seal", seal, "desk")
-        self._evolve(document, "sandbox")
+        self._evolve(document, "sandbox", entry.get("project"))
         if "state" in document: self.body.write_json("wake/signal.json", document["state"], KERNEL)
-        if change["task"]: self.body.write_json(OUTBOX, change["task"], KERNEL)
+        if task := change["task"]: self.paired.dispatch(task)
         self.body.path(COMMIT).unlink()
 
-    def publish(self, project, call_id, actions, requested=True):
-        path, outbox = "data/habitat/deliver.js", self.body.read_json(OUTBOX, KERNEL, [])
-        if any(row["project"] == project and row["callId"] == call_id for row in outbox): return
+    def publish(self, project, call_id, actions, requested=True, origin="human", note=""):
+        path = "data/deliver.js" if self.body.exists("data/deliver.js") else "data/habitat/deliver.js"
+        if (project,call_id) in self.paired.sent: return
         document, receipt, sealed = {}, None, actions[0]["args"] if actions and actions[0].get("status")=="sealed" else None
         if self.evolve and self.body.exists(path):
             try:
@@ -247,7 +257,13 @@ class Kernel:
             if a["name"] == "adjust_channel" and (args := a["args"]):
                 self.paired.control(dict(action="budget",channel=args["channel"],value=args["budget"],reason=args["reason"],projectId=project),"mind")
         if actions:
-            outbox.append(entry := dict(project=project, callId=call_id, actions=actions))
+            entry = task = dict(project=project, callId=call_id, actions=actions, origin=origin, note=note[:160],
+                                toolCalls=[a for a in actions if a["name"]!="pangye_move_desk"], deskActions=[a for a in actions if a["name"]=="pangye_move_desk"])
+            if origin!="human" and not sealed:
+                for a in actions:
+                    args = a.get("args",{})
+                    task["expectation"] = dict(target=args.get("resident_id") or args.get("stageId") or args.get("instanceId") or a["name"],expected_signal="adopted")
+                    self._evolve(dict(expectation=task["expectation"]))
             if reading := document.pop("reading",None):
                 lens = self._checked(self._local("data/on_signal.js", entry := dict(project=project,reading=reading), state))
                 document["writes"].update(lens["writes"])
@@ -259,7 +275,7 @@ class Kernel:
                 receipt = dict(kind="studio_seal", request=digest, path=path, project=project,
                                **{k:item[k] for k in ("ticketId","phase","manifest_sha256" if tree else "revision")})
                 if not tree: document["writes"][path] = item["html"]
-            self._commit(dict(entry=entry, document=document, task=outbox, seq=self.events.seq,seal=receipt))
+            self._commit(dict(entry=entry, document=document, task=task, seq=self.events.seq,seal=receipt))
             return True
 
     def _deliver(self, key, text):
@@ -315,24 +331,31 @@ class Kernel:
                 if now < due or kind == "once" and timers.get(key) == due: continue
                 timers[key], marks = due if kind == "once" else now, [dict(trigger=key, kind="timer")]
             elif kind == "file_changed":
-                previous, state["files"][key] = state["files"].get(key), (current := {})
+                previous, state["files"][key] = state["files"].get(key, {} if key=="world" else None), (current := {})
                 for rel in self.body.glob(t["glob"]):
                     if rel.partition("/")[0] in PROTECTED_DIRS: continue
                     current[rel] = [(stat := self.body.path(rel).stat()).st_mtime_ns, stat.st_size]
-                if previous is None: continue
-                marks = [dict(trigger=key, kind=kind, address=f"file:{p}") for p in sorted(current.keys() | previous.keys()) if current.get(p)!=previous.get(p)]
+                marks = [dict(trigger=key, kind=kind, address=f"file:{p}") for p in sorted(current.keys() | previous.keys() if previous is not None else ()) if current.get(p)!=previous.get(p)]
             else: continue
             for mark in marks:
+                if t.get("project"): mark["signal"] = dict(project=t["project"])
+                if key=="world" and kind=="file_changed":
+                    rel = mark["address"][5:]
+                    mark.update(signal=dict(project=rel.split("/")[2] if rel.startswith("world/projects/") and rel.count("/")>=3 else "proj-default"), last_seq=self.body.ledger_seq)
                 self.on_signal(mark, queue=False)
                 if self.signal_wake or not self.signal_intercepted and t.get("wake", True): reasons.append(mark)
                 elif not self.signal_intercepted: dirty.append(mark)
         now = self.body.clock()
         if self.body.exists("wake/signals.jsonl"):
-            rows = self.body.read("wake/signals.jsonl", KERNEL).splitlines()
-            pending = state.get("delayed", []) + list(map(json.loads, rows[state.get("signal_seq", 0):]))
-            state.update(signal_seq=len(rows), delayed=[r for r in pending if r.get("due", 0) > now])
+            rows, state["offset"] = self.body.since("wake/signals.jsonl", state.get("offset",0))
+            pending = state.get("delayed", []) + rows[state.pop("signal_seq",0):]
+            state.update(delayed=[r for r in pending if r.get("due", 0) > now])
             reasons.extend(dict(trigger="queue", kind="signal", signal=r.get("signal", r)) for r in pending if r.get("due", 0) <= now)
         if dirty: self.body.write_json(DIRTY, self.body.read_json(DIRTY, KERNEL, default=[]) + dirty, KERNEL)
+        # An unanswered timer must not hold an explicit commission in its retry backoff.
+        if self.paired and reasons and reasons[0].get("kind")=="timer" and any("upward_signal" in r.get("signal",{}) for r in reasons):
+            reasons.sort(key=lambda r: r.get("kind")=="timer")
+            state.update(retry_at=0, failures=0)
         state["pending"] = reasons
         if changed := canonical(state) != before: self.body.write_json(WAKE_STATE, state, KERNEL)
         if not reasons or now < state.get("retry_at", 0) or (not changed and self._fuse()): return
@@ -359,12 +382,19 @@ class Kernel:
     def _wake(self, reasons, listener=False, delta=None):
         trigger = dict(reasons=reasons, listener=listener, body_tool=self.evolve and not listener, runtime=2,
                        history_chars=512 if self.evolve else 4096, escalate=self.evolve or bool(self.active) or isinstance(self.model, OpenAICompatModel))
-        if not listener and self.paired:
-            project = next((r["signal"]["project"] for r in reasons if "project" in r.get("signal", {})), "proj-default")
-            trigger.update(project=project, studio=True, paper=self.evolve and any("project" in r.get("signal", {}) for r in reasons) and self.body.exists("data/habitat/attention.js"), habitat=self.evolve and self.body.exists("data/habitat/deliver.js"), surface=f"desk/surface/{project}.json")
-        if trigger["body_tool"] and self.body.exists("sys/pain.jsonl"):
-            trigger["feedback"] = feedback = json.loads(self.body.read("sys/pain.jsonl", KERNEL).splitlines()[-1])
-            feedback["detail"] = feedback["detail"][:96]
+        if self.paired:
+            project = (first := reasons[0] if reasons else {}).get("project") or first.get("signal",{}).get("project","proj-default")
+            if self.evolve and self.body.exists(SURFACE) and self.body.exists(f"desk/surface/{project}.json"):
+                rows, self.offset = self.body.since("ledger/costs.jsonl", self.offset)
+                ledger_totals(rows, lambda r:r["op"], self.charges)
+                pending = self.body.read_json(WAKE_STATE,KERNEL,{}).get("pending",[]) if listener else reasons
+                dirty = [r for r in pending if r.get("kind")=="file_changed" and r.get("signal",{}).get("project")==project]
+                trigger.update(unified=True, scope=project, ledger_summary=json.loads(canonical(self.charges)), dirty=(self.body.read_json(DIRTY,KERNEL,[])[-6:]+dirty)[-6:])
+            if not listener: trigger.update(project=project, studio=True, paper=self.evolve and (trigger.get("unified") or any("project" in r.get("signal", {}) for r in reasons)) and self.body.exists("data/habitat/attention.js"), habitat=self.evolve and self.body.exists("data/habitat/deliver.js"), surface=f"desk/surface/{project}.json")
+        if (trigger["body_tool"] or trigger.get("unified")) and self.body.exists("sys/pain.jsonl"):
+            rows, self.pain_offset = self.body.since("sys/pain.jsonl",self.pain_offset)
+            self.pains = (self.pains + rows)[-16:]
+            if feedback := next((r for r in reversed(self.pains) if r["origin"]!="human" or r["detail"].startswith(trigger.get("scope","")+":")), None): trigger["feedback"] = dict(feedback,detail=feedback["detail"][:96])
         self.events.append("listener_turn" if listener else "wake", trigger, KERNEL)
         if tripped := self._fuse():
             self.events.append("fuse_tripped", tripped, KERNEL)
@@ -385,7 +415,7 @@ class Kernel:
             self.auth_failed = getattr(exc, "status_code", getattr(exc, "code", None)) in (401, 403)
             self.events.append("model_error", {"error": type(exc).__name__}, KERNEL)
             return None
-        call_id = f"{len(self.body.glob('calls/*.json')) + 1:06d}"
+        self.call_seq, call_id = self.call_seq+1, f"{self.call_seq+1:06d}"
         record.update({k:result[k] for k in ("model","steps","prompt_tokens","completion_tokens")},call_id=call_id,ts=self.body.clock(),
                       tool_calls=result.get("tool_calls") or [], internal_calls=result.get("internal_calls", []))
         if "driver_input" in result: record["driver_input"] = self.body.blob_put(result["driver_input"].encode(), KERNEL)
@@ -405,10 +435,15 @@ class Kernel:
             if self.body.exists(DIRTY): self.body.write_json(DIRTY, [], KERNEL)
             actions = visible_calls(record)
             source = reasons[0].get("signal", {}) if reasons else {}
+            requested = any("upward_signal" in r.get("signal", {}) or "text" in r for r in reasons)
+            origin = "human" if requested else "env" if any(r.get("kind")=="file_changed" for r in reasons) else "self"
+            if trigger.get("unified") and not requested:
+                surface = json.loads(view.file(trigger["surface"]) or "{}")
+                source = dict(source, sessionId=surface.get("sessionId"), requestId="auto-"+call_id, origin=origin, world=json.loads(view.file(f"index/{project}/world.json") or "{}"))
             for a in actions:
-                if a["name"] in ("stage_work","evolve_resident"): a["args"] = a["args"] | {k:source[k] for k in ORDER if k in source}
-            if actions: self.publish(project, call_id, actions, any("upward_signal" in r.get("signal", {}) or "text" in r for r in reasons))
+                if a["name"] in ("stage_work","evolve_resident"): a["args"] = a["args"] | {k:source[k] for k in (*ORDER,"origin","world") if k in source}
+            if actions: self.publish(project, call_id, actions, requested, origin, result["text"])
         for action in result["actions"]:
-            try: self._evolve(action)
+            try: self._evolve(action, project=trigger.get("scope"))
             except (BodyError, ValueError, OSError) as exc: self.pain("sandbox_fault", BODY, exc)
         return call_id

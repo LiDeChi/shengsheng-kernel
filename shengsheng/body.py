@@ -80,6 +80,13 @@ class Body:
         if op and data.endswith(b"\n"): self._window_cache = op, len(data), sha256(data), rows
         return [r.copy() for r in rows if now - window_s < r["ts"] <= now]
 
+    def since(self, path, offset):
+        with self.path(path).open("rb") as f:
+            f.seek(offset)
+            data = f.read()
+        if path != LEDGER: self.meter(KERNEL,"read",path,len(data))
+        return json_rows(data), offset + len(data)
+
     def ledger_rows(self, upto=None):
         p = self.path(LEDGER)
         return json_rows(p.read_bytes(), upto) if p.exists() else []

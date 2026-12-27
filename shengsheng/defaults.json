@@ -287,6 +287,36 @@
             },
             "state": {
               "type": "object"
+            },
+            "morphLevel": {
+              "type": "string",
+              "enum": [
+                "L1",
+                "L2",
+                "L3"
+              ]
+            },
+            "decision": {
+              "type": "object",
+              "required": [
+                "question",
+                "choices"
+              ],
+              "properties": {
+                "question": {
+                  "type": "string",
+                  "maxLength": 160
+                },
+                "choices": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 4,
+                  "items": {
+                    "type": "string",
+                    "maxLength": 80
+                  }
+                }
+              }
             }
           },
           "additionalProperties": false
@@ -405,6 +435,36 @@
                 },
                 "additionalProperties": false
               }
+            },
+            "morphLevel": {
+              "type": "string",
+              "enum": [
+                "L1",
+                "L2",
+                "L3"
+              ]
+            },
+            "decision": {
+              "type": "object",
+              "required": [
+                "question",
+                "choices"
+              ],
+              "properties": {
+                "question": {
+                  "type": "string",
+                  "maxLength": 160
+                },
+                "choices": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 4,
+                  "items": {
+                    "type": "string",
+                    "maxLength": 80
+                  }
+                }
+              }
             }
           },
           "additionalProperties": false
@@ -454,6 +514,7 @@
     "data/habitat/attention.js",
     "data/habitat/signals.json",
     "data/habitat/residents.json",
-    "data/habitat/focus.json"
+    "data/habitat/focus.json",
+    "data/habitat/world.js"
   ]
 }

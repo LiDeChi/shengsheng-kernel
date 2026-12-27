@@ -24,7 +24,8 @@ def _serve(pipe):
 
     pipe.send_bytes(b"ready")
     while True:
-        code, inputs, names = json.loads(pipe.recv_bytes())
+        try: code, inputs, names = json.loads(pipe.recv_bytes())
+        except EOFError: return
         start = process_time()
         try:
             ctx = quickjs.Context()
@@ -37,7 +38,7 @@ def _serve(pipe):
                 return ctx.parse_json(pipe.recv_bytes().decode())
 
             for name in names: ctx.add_callable(name, lambda *args, key=name: read(key, *args))
-            for name, value in inputs.items(): ctx.set(name, ctx.parse_json(canonical(value).decode()))
+            for name, value in inputs.items(): ctx.set(name, ctx.parse_json(json.dumps(value,ensure_ascii=False)))
             reply = ["result", ctx.eval(f"JSON.stringify((function(){{\n{code}\n}})())")]
         except Exception as exc:
             reply = ["memory" if "out of memory" in str(exc) else "runtime", str(exc)]
@@ -138,7 +139,8 @@ def run_assemble_script(code, trigger, view, params=None) -> list[dict]:
     # The paired script declares its fixed inputs so journal and blob IO need only one transfer.
     inputs = {"trigger": trigger}
     if code.startswith("// paired "):
-        inputs.update(params=params, costs=view.costs(), snapshot={p:(view.file(p) or b"").decode() for p in code.splitlines()[0].split()[2:]})
+        paths = code.splitlines()[0].split()[2:] + ([trigger["surface"]] if trigger.get("unified") else [])
+        inputs.update(params=params, costs=dict(trigger["ledger_summary"],files={}) if trigger.get("unified") else view.costs(), snapshot={p:(view.file(p) or b"").decode() for p in paths})
     readers = {"view_file": view.file, "view_events": lambda n: view.events()[-n:] if n > 0 else [],
                "view_ledger": view.ledger, "view_counts": view.counts}
     return _run(code, inputs, readers, getattr(view, "body", None))

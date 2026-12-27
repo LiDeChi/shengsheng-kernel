@@ -4,7 +4,7 @@ const ledger='data/habitat/residents.json', json=JSON.stringify
 const get=path=>JSON.parse(writes[path] || read(path) || 'null')
 const book=get(ledger), lens=get('data/habitat/focus.json')
 const focus=lens.projectId===p?lens:state?.['p:'+p]?.focus
-const cooling=Object.values(focus?.cooldowns||{}).some(n=>n>0)
+const cooling=id=>Number(focus?.cooldowns?.[id])>0
 const valid=id=>typeof id==='string' && id!=='prototype' && !(id in Object.prototype) && /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,95}$/.test(id)
 const find=id=>book.items.find(r=>r.projectId===p && r.resident_id===id)
 const workPath=id=>'data/works/'+p+'/'+id+'.json'
@@ -48,6 +48,8 @@ function hydrate(a) {
     if(a.unread_note && !soul.memory.includes(a.unread_note)) soul.memory.push(a.unread_note)
     soul.name=o.name
     const {memory,lineage,...values}={...o.state,...a.state?.objects?.[id],...soul.state}
+    soul.memory=soul.memory.slice(-8)
+    soul.lineage=soul.lineage.slice(-32)
     soul.state=values
     objects[id]={...soul.state,memory:soul.memory,lineage:soul.lineage}
     writes[path]=json(soul)
@@ -88,12 +90,29 @@ for(const [index,action] of actions.entries()){
     continue
   }
   if(!['stage_work','evolve_resident'].includes(name)){ out.push(action); continue }
+  // All modules of a project's data-bound application share the host's stable ticket namespace.
+  if(name==='stage_work' && !requested && a.world?.facts?.length) a.stageId='studio-app'
   const resident=name==='evolve_resident', id=resident?a.resident_id:a.stageId
   const sealed=action.status==='sealed'
-  if(!valid(id)||(!sealed && !requested && cooling)) continue
+  if(!valid(id)) continue
+  const quiet=cooling(id) && (!requested || sealed && a.origin!=='human')
+  if(quiet && !sealed && !a.intent) continue
+  if(!sealed && !requested && !resident && a.world?.facts?.length){
+    const conflict=a.world.facts.find(f=>f.superseded?.source && f.source!==f.superseded.source && f.value!==f.superseded.value)
+    if(conflict && !a.world.decisions?.[id]){
+      a.decision={question:conflict.entity+' 的'+conflict.attribute+'，两份记录不一致。采用哪一条？',
+        choices:[conflict.superseded.value,conflict.value].map(v=>v.slice(0,80))}
+      a.morphLevel='L3'
+    }else if(a.world.decisions?.[id]) delete a.decision
+  }
+  if(quiet) a.morphLevel='L1'
   const old=resident && find(id)
+  // A role already commissioned on a new stage does not need a second, competing ticket.
+  if(resident && !old && actions.some(x=>x.name==='stage_work' && x.args.stageId===a.stageId &&
+    x.args.objects?.some(o=>a.objects?.some(b=>b.object_id===o.object_id)))) continue
   if(resident && !old && (!requested || a.kind && !['thread','workbench','character','item'].includes(a.kind))) continue
-  const prev=(resident?(old && get(old.spec_path)):get(workPath(id)))||{}
+  const summary='index/'+p+'/works/'+(resident?'resident-':'stage-')+id+'.json'
+  const prev=get(summary)||(resident?(old && get(old.spec_path)):get(workPath(id)))||{}
   const stageId=resident?(prev.stageId||a.stageId||id):id
   if(!valid(stageId)) continue
   const order=!sealed && typeof a.intent==='string' && !!a.intent.trim()
@@ -108,7 +127,7 @@ for(const [index,action] of actions.entries()){
       objects=[{...prev.objects[0],...objects[0],object_id:prev.object_id},...objects.slice(1)]
     if(!objects.length && (order||resident)) objects.push({object_id:prev.object_id||id,
       name:title||id,kind:kind==='character'?'character':'item',appearance:setting||title||id})
-    a=action.args={stageId,sessionId:a.sessionId,requestId:a.requestId,focus:a.focus,invariants:a.invariants,user:a.user,guests:a.guests,title,kind,intent,setting,sources,anchor,pinnedMorphLevel,unread_note,objects,
+    a=action.args={stageId,world:a.world,origin:a.origin,decision:a.decision,morphLevel:a.morphLevel,sessionId:a.sessionId,requestId:a.requestId,focus:a.focus,invariants:a.invariants,user:a.user,guests:a.guests,title,kind,intent,setting,sources,anchor,pinnedMorphLevel,unread_note,objects,
       state:{...prev.state,...a.state},html:order?undefined:(html||prev.html)}
     if(resident) Object.assign(a,{resident_id:id,pinned:prev.pinned,object_id:prev.object_id||objects[0].object_id})
     if(order) {
@@ -135,6 +154,8 @@ for(const [index,action] of actions.entries()){
     writes[spec]=writes[workPath(id)]=json(a)
     writes[history]=[a.title||id,...a.objects.map(o=>o.name||o.object_id)].join('\n')
   }
+  const {stageId:key,revision,object_id,pinned,state:currentState,objects:cast,scene}=a
+  writes[summary]=json({stageId:key,revision,object_id,pinned,state:currentState,objects:cast,scene})
   out.push(action)
   if(!resident && sealed){
     for(const row of book.items.filter(r=>r.projectId===p && r.stageId===id && r.pinned)){
@@ -147,5 +168,10 @@ for(const [index,action] of actions.entries()){
       out.push({name:'evolve_resident',status:'done',args:current})
     }
   }
+}
+if(out.length){
+  const last=out[out.length-1], a=last.args||{}
+  writes['index/'+p+'/recent.json']=json({callId,last_seq:a.world?.last_seq,action:last.name,phase:a.phase,
+    target:a.resident_id||a.stageId||a.instanceId,title:a.title,revision:a.revision,decision:a.decision})
 }
 return {writes,actions:out,reading}

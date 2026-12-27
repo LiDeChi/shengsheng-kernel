@@ -57,8 +57,8 @@ def _log_tail(step, view):
     return text[-view.trigger["history_chars"]:], f"log:events#{span}"
 
 
-def ledger_totals(rows, key):
-    totals = {}
+def ledger_totals(rows, key, totals=None):
+    if totals is None: totals = {}
     for row in rows:
         t = totals.setdefault(key(row), dict.fromkeys(("count","bytes","wall_ms","cpu_ms","prompt_tokens","completion_tokens"), 0))
         for name in t: t[name] += 1 if name=="count" else row.get(name, 0)
@@ -142,6 +142,11 @@ def assemble(assembly, params, view, tools=None):
     if view.frozen and "scene" in trigger:
         add("scene", canonical(trigger["scene"]["input"]).decode(), "trigger")
         return messages, segments
+    if trigger.get("unified"):
+        root = "index/"+trigger["scope"]
+        data = {k:trigger.get(k) for k in ("dirty","feedback","ledger_summary")}
+        data.update({k:json.loads(view.file(f"{root}/{k}.json") or "{}") for k in ("world","recent") if not view.frozen or f"{root}/{k}.json" in files})
+        if view.desk: add("shared",canonical(data).decode()[:(2200 if "recent" in data else 1800)],"trigger")
     if view.desk and (memo := observed().get("recall")): add("memory", memo, f"file:{OBSERVATION}#recall")
     if view.desk and (focus := observed().get("focus")): add("focus", canonical(focus).decode()[:600], f"file:{OBSERVATION}#focus")
     if trigger.get("listener"):
@@ -167,7 +172,7 @@ def assemble(assembly, params, view, tools=None):
         if view.desk and (kind == "log_tail" or name == "dirty") or not view.desk and kind in ("channels", "json_field"): continue
         if kind == "log_tail": text, address = _log_tail(step, view)
         elif kind == "trigger": text, address = json.dumps(trigger, ensure_ascii=False, sort_keys=True), "trigger"
-        elif kind == "ledger_summary": text, address = canonical(view.costs()).decode(), f"ledger:costs#1-{view.ledger_seq}"
+        elif kind == "ledger_summary": text, address = canonical(trigger.get("ledger_summary") or view.costs()).decode(), f"ledger:costs#1-{view.ledger_seq}"
         else:
             text, address = (view.file(path := step["path"]) or b"").decode(errors="replace"), f"file:{path}"
             if kind == "channels":

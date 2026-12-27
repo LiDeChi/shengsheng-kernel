@@ -1,12 +1,13 @@
 """Authenticated loopback Desk. Foreground turns have independent model flights."""
 
-import json, os, re, secrets, tempfile, threading, uuid
+from collections import defaultdict, deque
+import copy, json, os, re, secrets, tempfile, threading, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .memory import history, remember
 from .process import Tools, dereference
 from .body import DESIGNER, BodyError, canonical, sha256
-from .kernel import visible_calls, PRIVATE, SIGNAL, OUTBOX, CHANNELS, OBSERVATION, TRIGGERS, LISTENER, DEFAULTS
+from .kernel import STREAM, SURFACE, visible_calls, PRIVATE, SIGNAL, OUTBOX, CHANNELS, OBSERVATION, TRIGGERS, LISTENER, DEFAULTS
 from .pulse import ROOT, pulse_payload
 from .rules import schema
 
@@ -34,18 +35,41 @@ class Desk:
 
     def __init__(self, kernel):
         self.kernel, self.body, self.lock, kernel.paired = kernel, kernel.body, kernel.lock, self
+        self.batches, self.sent, self.latest, self.tail = defaultdict(list), set(), defaultdict(dict), deque(maxlen=48)
+        for row in (self.body.since(STREAM,0)[0] if self.body.exists(STREAM) else self.read(OUTBOX,[])): self.dispatch(row, True)
         kernel._commit()
-        self.receipts, self.recent, self.cursor, self.stages = {}, {}, {}, {}
-        self.pending, self.ready = set(), threading.Condition(self.lock)
+        if kernel.evolve and not any(t["id"]=="world" for t in self.read(TRIGGERS)): kernel._install("world","file_changed",glob="world/**/*")
+        self.receipts, self.recent, self.cursor, self.stages, self.pending, self.ready = {}, {}, {}, {}, set(), threading.Condition(self.lock)
         for path in self.body.glob("calls/*.json"): self._index(self.read(path))
         if "channels" not in self._channels()[1]: raise ValueError("Desk requires channel rules")
         self.mind_id = self.read(MIND_ID, {}).get("mind_id") or str(uuid.uuid4())
         if not self.body.exists(MIND_ID): self.body.write_json(MIND_ID, dict(mind_id=self.mind_id), DESIGNER)
 
+    def dispatch(self, row, loading=False):
+        if isinstance(row,list): return self.body.write_json(OUTBOX,row,DESK)
+        p, key = row["project"], (row["project"],row["callId"])
+        if key in self.sent: return self.body.write_json(OUTBOX,list(self.tail),DESK)
+        if not loading:
+            row.update(seq=len(self.sent)+1)
+            if not self.body.exists(STREAM) and self.sent: self.body.append(STREAM,b"".join(canonical(r)+b"\n" for rows in self.batches.values() for r in rows),DESK)
+            self.body.append(STREAM,canonical(row)+b"\n",DESK)
+            self.body.write_json(OUTBOX,[*self.tail,row][-48:],DESK)
+        if self.body.exists(f"desk/stopped/{sha256(canonical(key))}"): row.update(stopped=True, actions=[],toolCalls=[],deskActions=[])
+        self.sent.add(key)
+        self.tail.append(row)
+        self.batches[p].append(row)
+        for item in row["actions"]:
+            if (a:=item.get("args")) and "stageId" in a: self.latest[p][a.get("resident_id"),a["stageId"]] = item
+
+    def surface(self, project, body):
+        data = dict(project=project,desk=(body.get("desk") or [])[:32],sessionId=body.get("sessionId"),surfaceTools=body.get("surfaceTools") or [])
+        for path in ([SURFACE] if data["sessionId"] else []) + [f"desk/surface/{project}.json"]:
+            if self.read(path)!=data: self.body.write_json(path,data,DESK)
+
     def bind_workspace(self, owner):
         identity = self.read(MIND_ID)
         require(identity.get("owner", owner) == owner, 403, "WORKSPACE_MISMATCH")
-        if "owner" not in identity: self.body.write_json(MIND_ID, {**identity, "owner": owner}, DESIGNER)
+        if "owner" not in identity: self.body.write_json(MIND_ID, dict(identity,owner=owner), DESIGNER)
 
     def read(self, path, default=None): return self.body.read_json(path, DESK, default)
 
@@ -106,9 +130,7 @@ class Desk:
     def jobs(self, project):
         # Read the append-only stream independently of the browser cursor. A stop,
         # unpin or newer order supersedes the whole previous production.
-        latest = {(a.get("resident_id"),a.get("stageId")): item for row in self.read(OUTBOX, [])
-                  if row["project"]==project for item in row["actions"] if (a:=item.get("args")) and "stageId" in a}
-        return [j for j in latest.values() if j["args"].get("ticketId") and j["args"].get("phase") in ("outline","draft")]
+        return [j for j in self.latest[project].values() if j["args"].get("ticketId") and j["args"].get("phase") in ("outline","draft")]
 
     def seal(self, body):
         self._channels(body)
@@ -121,20 +143,21 @@ class Desk:
             require(isinstance(html,str) and html.strip() and (digest := sha256(html.encode())) == body["artifact_sha256"])
             delivery = dict(html=html, scene=body.get("scene",{}), artifact_sha256=digest)
         key = sha256(canonical([project,ticket,phase,digest]))
-        if any(row["callId"] == key and row["project"] == project for row in self.read(OUTBOX, [])): return
+        if (project,key) in self.sent: return
         job = next((j for j in self.jobs(project) if j["args"]["ticketId"] == ticket), None)
         require(job and job["args"]["phase"] == ("outline" if phase=="draft" else "draft"),409,"STALE_DELIVERY")
         require(phase=="draft" or ("manifest_sha256" in job["args"]) == ("manifest_sha256" in delivery))
-        require(self.kernel.publish(project,key,[dict(job,args=dict(job["args"],phase=phase,**delivery),status="sealed")]),409,"STALE_DELIVERY")
+        require(self.kernel.publish(project,key,[dict(job,args=dict(job["args"],phase=phase,**delivery),status="sealed")],origin=job["args"].get("origin","human")),409,"STALE_DELIVERY")
 
     def state(self, project, cursor=None, poll=True, session=None):
         (version, params), root, vault = self._channels(), self._desk_state(), list(self.vault())
         share = (desk := self.bucket(root, project))["share"]
         favorites = [{k:v for k,v in o.items() if k!="soul"} for o in vault if o["projectId"]==project]
-        actions = [a for a in self.read(OUTBOX, []) if a["project"] == project]
+        actions = self.batches[project] if self.sent else [a for a in self.read(OUTBOX,[]) if a["project"]==project]
         require(type(start := self.cursor.get(project, 0) if cursor is None else cursor) is int and start >= 0)
         if poll: self.cursor[project] = len(actions)
-        for item in (a for row in actions[start:] for a in row["actions"] if a["name"] in ("stage_work","evolve_resident")):
+        updates = copy.deepcopy(actions[start:])
+        for item in (a for row in updates for a in row["actions"] if a["name"] in ("stage_work","evolve_resident")):
             for key, values in item["args"].get("state",{}).get("objects",{}).items():
                 values.update(self.read(f"data/souls/{project}/{key}.json", {}).get("state",{}))
         focus, book, brief = (self.read(p, {}) for p in ("data/habitat/focus.json", "data/habitat/residents.json", LISTENER))
@@ -145,7 +168,7 @@ class Desk:
                       localStage=True, stageSignals=params["channels"]["component"]["capture"]=="on",
                       stage=self.stages.get(project,(None,None))[1], recentActions=[a for a in actions[-4:] if not a.get("stopped")],
                       residuals={t["id"]:t["residual"] for t in self.read(TRIGGERS) if "residual" in t and t.get("enabled", True)})
-        return dict(mindStatus=status, favorites=favorites, vault=[o for o in vault if o.get("type",o.get("kind")) in ("character","item")], outbox=actions[start:], cursor=len(actions),
+        return dict(mindStatus=status, favorites=favorites, vault=[o for o in vault if o.get("type",o.get("kind")) in ("character","item")], outbox=updates, cursor=len(actions),
                     mindId=self.mind_id, projectId=project, model=self.kernel.model.name,
                     version=int(version), rules=params["channels"], pending=None, paused=root["paused"],
                     canUndo=bool(desk["undo"]), log=desk["log"][:-21:-1], traces=self.recent.get((project, session or "default"), []),
@@ -177,20 +200,19 @@ class Desk:
             entry = next((r for r in reversed(active) if str(r["version"])==body.get("targetId",str(r["version"]))),None)
             require(entry and channels[entry["channel"]][entry["field"]] == entry["after"], 409, "DESK_BLOCKED")
             previous = desk["undo"].pop(active.index(entry))
-            if int(version) == entry["version"] and "targetId" not in body:
-                self.kernel.rules.checkout(previous["previous"] if isinstance(previous, dict) else previous, "user", "desk undo")
-            else:
-                channels[entry["channel"]][entry["field"]] = entry["before"]
-                self.kernel.rules.set_param("channels", channels, "user")
+            channels[entry["channel"]][entry["field"]] = entry["before"]
+            if int(version) == entry["version"] and "targetId" not in body: self.kernel.rules.checkout(previous["previous"] if isinstance(previous, dict) else previous, "user", "desk undo")
+            else: self.kernel.rules.set_param("channels", channels, "user")
             entry["status"] = "已撤销"
         elif action == "stop":
             if job := next((j for j in self.jobs(project) if j["args"]["ticketId"] == body["targetId"]),None):
                 return self.kernel.publish(project,uuid.uuid4().hex,[dict(job,name="stop",status="done")])
-            batches = self.read(OUTBOX, [])
+            batches = self.batches[project] if self.sent else self.read(OUTBOX, [])
             target = next((a for a in batches if a["project"] == body["projectId"] and a["callId"] == body["targetId"]), None)
             require(target and not any(a.get("args",{}).get("ticketId") for a in target["actions"]), 409, "STALE_DELIVERY")
-            target.update(stopped=True, actions=[])
-            self.body.write_json(OUTBOX, batches, DESK)
+            self.body.write_json(f"desk/stopped/{sha256(canonical([project,target['callId']]))}",True,DESK)
+            target.update(stopped=True, actions=[],toolCalls=[],deskActions=[])
+            self.body.write_json(OUTBOX, list(self.tail) if self.sent else batches, DESK)
         elif action == "veto":
             require(body.get("targetId", "global") == "global")
             self.kernel.preempt()
@@ -215,8 +237,9 @@ class Desk:
             require((result := self.kernel.on_signal(dict(project=project, **values), queue=queue)) is not False, 503, code)
             return result
         if (feedback := body.get("layout_feedback")) is not None:
-            require(feedback["action"] in ("undo", "skip", "keep", "dismiss", "veto") and isinstance(feedback["targetId"], str))
-            self.kernel.pain("human_friction", feedback["targetId"], "layout_feedback:" + feedback["action"], "human")
+            require((action:=feedback["action"]) in ("undo","skip","keep","dismiss","veto","ignored","adopted","decision") and isinstance(feedback["targetId"],str))
+            self.kernel.events.append("layout_feedback", dict(project=project,**feedback), "user")
+            if action in ("undo","dismiss","veto"): self.kernel.pain("human_friction", feedback["targetId"], project+":"+action, "human")
             return dispatch(layout_feedback=feedback)
         require(params["channels"]["component"]["capture"] == "on", 409, "SHARING_DISABLED")
         if "reading" in body:
@@ -254,8 +277,7 @@ class Desk:
         sources = {k: submitted.get(k, []) for k,r in params["channels"].items() if r["capture"]=="on" and (k=="history" or not body.get("anchored"))}
         observation = {k: body.get(k) for k in TURN_FIELDS} | dict(project=project, sources=sources)
         if "workspace" not in sources: observation.update(desk=[], free=False)
-        if "component" in sources and body.get("focus"): observation["focus"] = body["focus"]
-        if "workspace" in sources and "invariants" in body: observation["invariants"] = body["invariants"]
+        observation.update({k:body[k] for k,c in (("focus","component"),("invariants","workspace")) if k in body and c in sources})
         reserved = PRIVATE.keys() | {SIGNAL,"pin","unpin","stop"} | {t["function"]["name"] for t in DEFAULTS["habitat"]}
         require(all(t.get("function", {}).get("name") not in reserved for t in observation["surfaceTools"] or []),400,"RESERVED_TOOL")
         require(isinstance(session := body.get("sessionId") or "default", str) and len(session)<=256)
@@ -270,15 +292,14 @@ class Desk:
         reason = dict(kind="desk_turn", project=project, sessionId=session, request=request, digest=digest, event=event["seq"])
         sid = sha256(session.encode())
         folder = "desk/history" if key[0]==("proj-default","default") else f"desk/history/{project}/{sid}"
-        if "history" in sources and (prev := self.recent.get(key[0])):
-            if self.body.exists(path := f"{folder}/{prev[0]['manifest']['callId']}.json"): reason["previous"] = path
+        if "history" in sources and (prev := self.recent.get(key[0])) and self.body.exists(path := f"{folder}/{prev[0]['manifest']['callId']}.json"): reason["previous"] = path
         memory, paths = params["channels"]["memory"], ("data/facts_global.json",f"data/projects/{project}/facts.json")
         raw = f"data/projects/{project}/history/{sid}.json"
         if isinstance(user,str) and "memory" in sources and memory["delivery"] in ("brief","full") and memory["budget"]:
             prior = self.read(raw, []) if "history" in sources and params["channels"]["history"]["delivery"] in ("brief","full") else []
             observation["recall"] = history(self.body, paths, user, min(memory["budget"],80 if memory["delivery"]=="brief" else 1200), prior)
             observation["guests"] = [o for o in self.vault() if o.get("linked") and o.get("name") and o["name"] in user][:4]
-        self.body.write_json(f"desk/surface/{project}.json", dict(surfaceTools=observation["surfaceTools"]), DESK)
+        if observation["surfaceTools"]: self.surface(project,observation)
         self.body.write_json(OBSERVATION, observation, DESK)
         self.pending.add(key)
         try: call_id = self.kernel._wake([reason], listener, delta)
@@ -352,12 +373,17 @@ def make_server(kernel, port=0):
                 require(0 < (length:=int(self.headers.get("Content-Length") or 0)) <= LIMIT)
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 op, project, owner = body["op"], body["projectId"], body["owner"]
-                require(op in ("state", "turn", "control", "signal", "pulse", "favorite", "jobs", "seal") and isinstance(owner, str) and owner)
+                require(op in ("events","state", "turn", "control", "signal", "pulse", "favorite", "jobs", "seal") and isinstance(owner, str) and owner)
                 require(project not in ("all",".","..") and re.fullmatch(r"[\w.-]{1,120}", project))
                 with desk.lock:
                     desk.bind_workspace(owner)
                     if op in ("control", "signal", "favorite","seal"): getattr(desk, op)(body)
-                    if op == "jobs": payload = dict(mindId=desk.mind_id,version=int(kernel.rules.head(DESK)),projectId=project,jobs=desk.jobs(project))
+                    if op=="state" and body.get("surfaceTools") and (body.get("sessionId") or not desk.body.exists(f"desk/surface/{project}.json")): desk.surface(project,body)
+                    if op=="events":
+                        require(body["mindId"]==desk.mind_id,409,"STALE_MIND")
+                        require(type(c:=body.get("cursor",0)) is int and c>=0)
+                        payload = dict(projectId=project, mindId=desk.mind_id,version=int(kernel.rules.head(DESK)),outbox=(rows:=desk.batches[project][c:c+16]),cursor=c+len(rows))
+                    elif op == "jobs": payload = dict(mindId=desk.mind_id,version=int(kernel.rules.head(DESK)),projectId=project,jobs=desk.jobs(project))
                     elif op == "seal": payload = dict(ok=True)
                     elif op == "turn": payload = desk._turn(body,self.emit)
                     elif op != "pulse": payload = desk.state(project, body.get("cursor"), op == "state", body.get("sessionId"))

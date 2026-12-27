@@ -63,7 +63,7 @@ class OpenAICompatModel:
     def complete(self, messages, tools=None, *, max_tokens=None):
         return asyncio.run(self.run(messages, tools, max_tokens=max_tokens))
 
-    async def run(self, messages, tools=None, *, execute=None, record=None, delta=None, max_tokens=None, paper=False):
+    async def run(self, messages, tools=None, *, execute=None, record=None, delta=None, max_tokens=None, paper=False, commission=False):
         pydantic_ai.BANNER_ENABLED = False
 
         async def outgoing(request):
@@ -78,19 +78,21 @@ class OpenAICompatModel:
                 elif isinstance(change, TextPartDelta) and change.content_delta: await asyncio.to_thread(delta, change.content_delta)
 
         definitions = [ToolDefinition(name=f["name"], parameters_json_schema=f.get("parameters", {}),
-                                      description=f.get("description")) for f in (t["function"] for t in tools or [])]
+                                      description=f.get("description")) for f in (t["function"] for t in tools or []) if not commission or f["name"]=="stage_work"]
         async with httpx.AsyncClient(event_hooks=dict(request=[outgoing]), timeout=self.timeout) as http:
             sdk = AsyncOpenAI(base_url=self.base_url, api_key=self.api_key, http_client=http, max_retries=0)
-            agent = Agent(OpenAIChatModel(self.name, provider=OpenAIProvider(openai_client=sdk), profile={"openai_chat_send_back_thinking_parts": False} if os.getenv("SHENGSHENG_COMPACT_TOOLS")=="1" else None),
-                          toolsets=[ExternalToolset(definitions)] if tools else [],
-                          output_type=[str, DeferredToolRequests] if tools else str, retries=0)
             history, usage, pending, calls, internal = list(map(_message, messages)), RunUsage(), None, [], []
+            agent = Agent(OpenAIChatModel(self.name, provider=OpenAIProvider(openai_client=sdk), profile={"openai_chat_send_back_thinking_parts": False} if os.getenv("SHENGSHENG_COMPACT_TOOLS")=="1" else None),
+                          toolsets=[ExternalToolset(definitions).filtered(lambda ctx, tool: not (paper and internal) or tool.name not in (execute or {}))] if tools else [],
+                          output_type=[str, DeferredToolRequests] if tools else str, retries=0)
             limits = UsageLimits(request_limit=4, per_request_input_tokens_limit=INPUT_LIMIT)
             cap = max_tokens or self.max_tokens
+            settings = {"max_tokens": cap} if cap else {"parallel_tool_calls": True} if paper else {}
+            if paper and self.name.startswith("deepseek/deepseek-v4"): settings.update(extra_body={"thinking":{"type":"disabled"},"reasoning_effort":"none"})
             while True:
                 before = usage.input_tokens, usage.output_tokens
                 result = await agent.run(message_history=history, deferred_tool_results=pending, usage=usage,
-                                         model_settings={"max_tokens": cap} if cap else {"parallel_tool_calls": True} if paper else None, usage_limits=limits,
+                                         model_settings=settings or None, usage_limits=limits,
                                          event_stream_handler=stream if delta else None)
                 if record: record(None, usage.input_tokens - before[0], usage.output_tokens - before[1])
                 if isinstance(text := result.output, str): break

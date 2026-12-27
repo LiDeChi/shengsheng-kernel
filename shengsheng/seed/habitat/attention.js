@@ -1,5 +1,20 @@
 // Runs inside the same bounded QuickJS invocation as on_signal. No network or timers.
 const {reading:r,favorite}=signal
+if(fb){
+  const {targetId:id,action,value}=fb
+  const recent='index/'+project+'/recent.json'
+  proposed[recent]=json({...JSON.parse(read(recent)||'{}'),feedback:{target:id,action,value}})
+  if(['undo','veto','dismiss'].includes(action)) f.cooldowns={...f.cooldowns,[id]:8}
+  if(action==='decision' && typeof value==='string'){
+    const path='index/'+project+'/world.json'
+    const world=JSON.parse(read(path)||'null')
+    if(world){
+      world.decisions={...world.decisions,[id]:value.slice(0,160)}
+      proposed[path]=json(world)
+      wake=true
+    }
+  }
+}
 const pins=f.pins ||= {}, assets=s.assets ||= {}
 if (favorite) {
   const {path,enabled,stageId}=favorite

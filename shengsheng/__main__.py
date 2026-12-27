@@ -31,15 +31,14 @@ def main(argv=None):
     desk = sub.add_parser("desk", help="serve Freestyle's paired-desk protocol on loopback")
     desk.add_argument("--link", type=Path, required=True, help="where to write the link file Freestyle reads")
     desk.add_argument("--port", type=int, default=0)
-    args = parser.parse_args(argv)
-    cmd = args.cmd
+    cmd = (args := parser.parse_args(argv)).cmd
     if cmd == "pulse": return print_pulse(ROOT, args.agent)
 
     model = MODELS[args.model]() if cmd in ("desk", "run", "tick") else EchoModel()
     if isinstance(model, CodexModel):
         try: model.check_login()
         except (LoginRequired, OSError, subprocess.TimeoutExpired) as error: parser.error(str(error))
-    kernel = Kernel(args.body, model, evolve=args.evolve)
+    kernel = Kernel(args.body, model, evolve=args.evolve or cmd in ("desk","replay"))
     if cmd == "init":
         kernel.init()
         print(f"initialised {kernel.body.root}")
@@ -53,7 +52,11 @@ def main(argv=None):
             time.sleep(args.interval)
     elif cmd == "desk":
         from .desk import make_server, write_link
+        from scripts.verify_archive import verify_archive
+        from scripts.upgrade_paper import upgrade_paper
+        verify_archive()
         if not kernel.body.exists("rules/HEAD"): parser.error("Initialize this body with init before pairing")
+        upgrade_paper(kernel.body)
         with make_server(kernel, args.port) as server:
             write_link(args.link, server.server_port, server.token)
             print(f"desk on 127.0.0.1:{server.server_port}, link file {args.link}", flush=True)
