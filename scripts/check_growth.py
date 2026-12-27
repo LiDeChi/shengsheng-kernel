@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from check_gates import FROZEN, ROOT, SPEC, git, loc, record, violations
+from scripts.verify_archive import verify_archive
 from shengsheng.desk import make_server
 from shengsheng.kernel import Kernel
 from shengsheng.pulse import format_agent_pulse
@@ -21,6 +22,7 @@ from tests.test_growth import GrowthTest, Listener, Worker
 
 
 def static_checks():
+    verify_archive()
     for rel, expected in FROZEN.items():
         path = ROOT / rel
         if hashlib.sha256(path.read_bytes()).hexdigest() != expected or stat.S_IMODE(path.stat().st_mode) != 0o444:

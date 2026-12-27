@@ -1,4 +1,4 @@
-"""Offline contrast for Desk signal projection rules. Run against a stopped paired body."""
+"""Compare a sealed trajectory in a disposable copy. Use --archive baseline or S3 with --contrast."""
 import argparse
 import csv
 import io
@@ -13,6 +13,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from check_growth import static_checks
+from scripts.verify_archive import SAMPLES, check_inputs, sample, verify_archive
 from shengsheng.body import KERNEL, canonical, sha256
 from shengsheng.kernel import Kernel, DEFAULTS
 from shengsheng.models import EchoModel
@@ -253,11 +254,53 @@ def evolve(kernel, project, freestyle=None, contrast=False):
                   selectors_after=sum(map(len,simple[scope].values())), protected_files=len(initial), first=first, second=second, replay=replay, checks=checks)
 
 
+def run(args):
+    data = verify_archive()
+    if not args.contrast:
+        return evolve(Kernel(args.body, EchoModel()), args.project, args.freestyle)
+
+    name, steps, expected, files = sample(data, args.archive, args.body, args.project)
+    if args.body:
+        check_inputs(args.body.parent, files)
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        for rel, content in files.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        check_inputs(root, files)
+        kernel = Kernel(root / "body", EchoModel())
+        result = evolve(kernel, args.project, args.freestyle, contrast=True)
+        after = replay_all(kernel)
+        final = files.copy()
+        if result["decision"] == "selected":
+            final["body/" + ACTIVE] = kernel.body.path(result["selected"]).read_bytes()
+        check_inputs(root, final, after=True)
+        if args.body:
+            check_inputs(args.body.parent, files)
+        verify_archive()
+        result.update(archive=name, replay_after=after)
+        if result["decision"] == "selected":
+            if result["samples"] != steps or result["replay"] != expected or after != expected:
+                raise ValueError("Step count or replay differs from sealed baseline")
+            result["status"] = "contrast_ok"
+        return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("body",type=Path)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("body", type=Path, nargs="?", help="stopped body, pristine for --contrast")
+    source.add_argument("--archive", choices=SAMPLES, help="run --contrast on a temporary sealed copy")
     parser.add_argument("--project",default="proj-default")
     parser.add_argument("--freestyle",type=Path,default=Path("../freestyle"))
     parser.add_argument("--contrast", action="store_true", help="launch both isolated paired UI checks and consider promotion")
     args = parser.parse_args()
-    print(json.dumps(evolve(Kernel(args.body,EchoModel()),args.project,args.freestyle,args.contrast)))
+    if args.archive and not args.contrast:
+        parser.error("--archive requires --contrast")
+    if args.contrast and args.body and args.body.name != "body":
+        parser.error("a paired archive must have sibling body/ and paper/ directories")
+    report = run(args)
+    print(json.dumps(report))
+    if args.contrast and report.get("status") != "contrast_ok":
+        sys.exit(1)

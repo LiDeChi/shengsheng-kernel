@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shengsheng.pulse import ROOT, SPEC, record
+from scripts.verify_archive import verify_archive
 
 FROZEN = {
     "shengsheng/contracts.py": "46ead34c935e5c58262706d330a0aa77261b574cadfab91db13e9b15ce7d07e1",
@@ -50,6 +51,7 @@ def violations(sources, code_paths, prompts):
 
 
 def scan(ticket, base, head, eval_loc=None, rework_rounds=0):
+    verify_archive()
     limits = SPEC["metrics"]["agent.kernel_loc"]
     cap, scope = SCOPES[ticket]
     allowed = set(scope.split())
