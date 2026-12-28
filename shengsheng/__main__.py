@@ -19,26 +19,23 @@ def main(argv=None):
     parser.add_argument("--evolve", action="store_true")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("pulse").add_argument("--agent", action="store_true")
-    sub.add_parser("init", help="create a new body")
-    sub.add_parser("say", help="drop a user message in the inbox").add_argument("text")
-    sub.add_parser("tick", help="run the triggers once")
-    sub.add_parser("run", help="tick forever").add_argument("--interval", type=float, default=1.0)
-    sub.add_parser("replay", help="rebuild recorded contexts and compare").add_argument("call_id", nargs="?")
-    sub.add_parser("ledger", help="cost totals by actor and operation")
-    param = sub.add_parser("set-param", help="commit a new rule version with one value changed")
+    for name in ("init", "tick", "ledger"): sub.add_parser(name)
+    sub.add_parser("say").add_argument("text")
+    sub.add_parser("run").add_argument("--interval", type=float, default=1.0)
+    sub.add_parser("replay").add_argument("call_id", nargs="?")
+    param = sub.add_parser("set-param")
     param.add_argument("name")
-    param.add_argument("value", type=json.loads, help="JSON value")
-    desk = sub.add_parser("desk", help="serve Freestyle's paired-desk protocol on loopback")
-    desk.add_argument("--link", type=Path, required=True, help="where to write the link file Freestyle reads")
+    param.add_argument("value", type=json.loads)
+    desk = sub.add_parser("desk")
+    desk.add_argument("--link", type=Path, required=True)
     desk.add_argument("--port", type=int, default=0)
     cmd = (args := parser.parse_args(argv)).cmd
     if cmd == "pulse": return print_pulse(ROOT, args.agent)
-
     model = MODELS[args.model]() if cmd in ("desk", "run", "tick") else EchoModel()
     if isinstance(model, CodexModel):
         try: model.check_login()
         except (LoginRequired, OSError, subprocess.TimeoutExpired) as error: parser.error(str(error))
-    kernel = Kernel(args.body, model, evolve=args.evolve or cmd in ("desk","replay"))
+    kernel = Kernel(args.body, model, evolve=args.evolve or cmd in ("desk", "replay"))
     if cmd == "init":
         kernel.init()
         print(f"initialised {kernel.body.root}")
@@ -69,9 +66,7 @@ def main(argv=None):
         report = replay_call(kernel, args.call_id) if args.call_id else replay_all(kernel)
         print(json.dumps(report, ensure_ascii=not args.call_id, indent=2))
         return int(not args.call_id and bool(report["failed"] or not report["log_chain_ok"]))
-    elif cmd == "ledger":
-        totals = ledger_totals(kernel.body.ledger_rows(), lambda row: f"{row['actor']}/{row['op']}")
-        print(json.dumps(totals, indent=2, sort_keys=True))
+    elif cmd == "ledger": print(json.dumps(ledger_totals(kernel.body.ledger_rows(), lambda row: f"{row['actor']}/{row['op']}"), indent=2, sort_keys=True))
     elif cmd == "set-param": print(kernel.rules.set_param(args.name, args.value, "mind"))
     return 0
 

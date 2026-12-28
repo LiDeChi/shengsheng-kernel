@@ -31,16 +31,12 @@ class LiveView:
         return self.body.blob_get(digest, "replay" if self.frozen else ACTOR) if (digest := self.files[rel]) else None
 
     def events(self): return self._events.read("replay" if self.frozen else ACTOR, upto=self.log_seq)
-
     def ledger(self): return self.body.ledger_rows(upto=self.ledger_seq)
-
     def costs(self): return dict(ledger_totals(rows := self.ledger(), lambda row: row["op"]), files=file_counts(rows))
-
     def counts(self): return file_counts(self.ledger())
 
 
 def _log_tail(step, view):
-    # Only answered wakes and this wake may project inbox text into history.
     types, events, delivered = step.get("types"), [], True
     for event in reversed(view.events()):
         if (kind := event["type"]) == "user_message": continue
@@ -49,19 +45,18 @@ def _log_tail(step, view):
             if not delivered: continue
             delivered = False
             if "user_message" in (types or []):
-                events.extend(dict(event, type="user_message", data=r) for r in reversed(event["data"]["reasons"]) if r.get("kind")=="inbox" and "text" in r)
+                events.extend(dict(event, type="user_message", data=r) for r in reversed(event["data"]["reasons"]) if r.get("kind") == "inbox" and "text" in r)
         if not types or kind in types: events.append(event)
     events = events[:step["n"]][::-1]
     text = "\n".join(f"[{e['seq']} {e['type']}] {json.dumps(e['data'], ensure_ascii=False, sort_keys=True)}" for e in events)
-    span = f"{events[0]['seq']}-{events[-1]['seq']}" if events else "empty"
-    return text[-view.trigger["history_chars"]:], f"log:events#{span}"
+    return text[-view.trigger["history_chars"]:], f"log:events#{f'{events[0]['seq']}-{events[-1]['seq']}' if events else 'empty'}"
 
 
 def ledger_totals(rows, key, totals=None):
-    if totals is None: totals = {}
+    totals = {} if totals is None else totals
     for row in rows:
-        t = totals.setdefault(key(row), dict.fromkeys(("count","bytes","wall_ms","cpu_ms","prompt_tokens","completion_tokens"), 0))
-        for name in t: t[name] += 1 if name=="count" else row.get(name, 0)
+        t = totals.setdefault(key(row), dict.fromkeys(("count", "bytes", "wall_ms", "cpu_ms", "prompt_tokens", "completion_tokens"), 0))
+        for name in t: t[name] += 1 if name == "count" else row.get(name, 0)
     for t in totals.values(): t["tokens"] = t["prompt_tokens"] + t["completion_tokens"]
     return totals
 
@@ -69,8 +64,7 @@ def ledger_totals(rows, key, totals=None):
 def file_counts(rows):
     counts = {}
     for row in rows:
-        if row["path"].startswith(("data/", "index/")) and (row["op"] == "write" and not row.get("removed") or
-                row["op"] == "read" and row["actor"] in ("mind", ACTOR)):
+        if row["path"].startswith(("data/", "index/")) and (row["op"] == "write" and not row.get("removed") or row["op"] == "read" and row["actor"] in ("mind", ACTOR)):
             counts.setdefault(row["path"], dict(write=0, read=0))[row["op"]] += 1
     return counts
 
@@ -88,14 +82,14 @@ def _channel(name, rule, items):
     indices = range(start + 1, len(items) + 1)
     for i in indices[::-1] if rule["order"] == "newest" else indices:
         percentile = round(100 * (i - start) / len(indices))
-        text = _item_text(items[i-1])[:{"brief": 80, "count": 0}.get(delivery)]
-        size = len(f"{len(lines)+1} 条") if delivery == "count" else row["chars"] + len(text) + bool(lines)
+        text = _item_text(items[i - 1])[:{"brief": 80, "count": 0}.get(delivery)]
+        size = len(f"{len(lines) + 1} 条") if delivery == "count" else row["chars"] + len(text) + bool(lines)
         if percentile < rule["minimum"]: reason = "低于门槛"
         elif size > rule["budget"]: row["truncated"], reason = True, "超出预算"
         else:
             lines.append(text)
             row["chars"], row["delivered"], reason = size, len(lines), "入选"
-        row["items"].append([i, reason, len(text) if reason=="入选" else 0, percentile])
+        row["items"].append([i, reason, len(text) if reason == "入选" else 0, percentile])
     return (f"{len(lines)} 条" if lines and delivery == "count" else "\n".join(lines)), row
 
 
@@ -109,7 +103,6 @@ def _channels(rules, observed):
 
 
 def _script_messages(code, view, current, tools, params):
-    # Replay the JS against frozen inputs. A verified success already passed tokenization.
     if not view.assembly_fault:
         try:
             result = run_assemble_script(code, view.trigger, view, params)
@@ -125,28 +118,24 @@ def _script_messages(code, view, current, tools, params):
 
 def assemble(assembly, params, view, tools=None):
     messages, segments, trigger, files = [], [], view.trigger, view.files
-
-    def observed(): return json.loads(view.file(OBSERVATION) or "{}")
+    observed = lambda: json.loads(view.file(OBSERVATION) or "{}")
 
     def add(name, text, address, role="user", audit=None):
         data = canonical(text) if isinstance(text, list) else text.encode()
         digest = sha256(data) if view.frozen else view.body.blob_put(data, ACTOR)
         if isinstance(address, str): address = [dict(address=address, sha256=files.get(address.removeprefix("file:").partition("#")[0], digest))]
-        segment = dict(id=name, role=role, sha256=digest, sources=address)
-        if isinstance(text, list): segment["multimodal"] = True
-        if audit is not None: segment["audit"] = audit
+        segment = dict(id=name, role=role, sha256=digest, sources=address, **({"multimodal": True} if isinstance(text, list) else {}), **({"audit": audit} if audit is not None else {}))
         messages.append(dict(role=role, content=text))
         segments.append(segment)
 
-    # Rebuild pre-habitat scene and paper segments only from pinned historical inputs.
     if view.frozen and "scene" in trigger:
         add("scene", canonical(trigger["scene"]["input"]).decode(), "trigger")
         return messages, segments
     if trigger.get("unified"):
-        root = "index/"+trigger["scope"]
-        data = {k:trigger.get(k) for k in ("dirty","feedback","ledger_summary")}
-        data.update({k:json.loads(view.file(f"{root}/{k}.json") or "{}") for k in ("world","recent") if not view.frozen or f"{root}/{k}.json" in files})
-        if view.desk: add("shared",canonical(data).decode()[:(2200 if "recent" in data else 1800)],"trigger")
+        root = "index/" + trigger["scope"]
+        data = {k: trigger.get(k) for k in ("dirty", "feedback", "ledger_summary")} | {
+            k: json.loads(view.file(f"{root}/{k}.json") or "{}") for k in ("world", "recent") if not view.frozen or f"{root}/{k}.json" in files}
+        if view.desk: add("shared", canonical(data).decode()[:(2200 if "recent" in data else 1800)], "trigger")
     if view.desk and (memo := observed().get("recall")): add("memory", memo, f"file:{OBSERVATION}#recall")
     if view.desk and (focus := observed().get("focus")): add("focus", canonical(focus).decode()[:600], f"file:{OBSERVATION}#focus")
     if trigger.get("listener"):
@@ -159,7 +148,7 @@ def assemble(assembly, params, view, tools=None):
             add("user", observed()["user"], f"file:{OBSERVATION}#user")
             return messages, segments
     elif (source := view.file(SCRIPT)) is not None and ("project" in trigger or not source.startswith(b"// paired ")):
-        user = (observed().get("user") if view.desk else "\n".join(r["text"] for r in trigger["reasons"] if r.get("kind") == "inbox"))
+        user = observed().get("user") if view.desk else "\n".join(r["text"] for r in trigger["reasons"] if r.get("kind") == "inbox")
         current = dict(role="user", content=user) if user else None
         context = _script_messages(source.decode(errors="replace"), view, current, tools, params)
         for i, message in enumerate(context): add(f"script-{i}", message["content"], f"file:{SCRIPT}", message["role"])

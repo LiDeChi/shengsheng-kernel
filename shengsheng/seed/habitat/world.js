@@ -1,4 +1,4 @@
-// Only one changed file is projected. Persist each displaced slot independently.
+// Only one changed file is projected. Cold history appends to data/archive/; hot index stays <= 16 records / <= 16 KB.
 (() => {
   const {address,signal:{project:p},last_seq:seq}=signal, path=address.slice(5)
   if (/(^|\/)\.|\.(tmp|swp|log|lock|noise)$|~$/i.test(path)) return {wake:false}
@@ -17,15 +17,16 @@
     attribute=Array.from(String(attribute)).slice(0,80).join('')
     if(!entity || !attribute) return
     value=String(value).slice(0,320)
-    const slot=base+'facts/'+key(entity)+'/'+key(attribute)+'.json'
+    const rel=key(entity)+'/'+key(attribute)
+    const slot=base+'facts/'+rel+'.json', archive='data/archive/'+p+'/facts/'+rel+'.jsonl'
     const old=JSON.parse(writes[slot]||read(slot)||'null')
     if(old?.value===value) return
-    const fact={entity,attribute,value,seq,source:path}
-    if(old){
-      fact.superseded={value:old.value,seq:old.seq,source:old.source}
-      writes[slot+'.'+old.seq]=json(old)
-    }
-    writes[slot]=json(fact)
+    const version=(old?.version||0)+1
+    const fact={entity,attribute,value,seq,version,source:path}
+    if(old) fact.superseded={value:old.value,seq:old.seq,version:old.version,source:old.source}
+    const encoded=json(fact)
+    writes[slot]=encoded
+    writes[archive]=writes[archive]?writes[archive]+'\n'+encoded:encoded
     world.facts=[...world.facts.filter(x=>x.entity!==entity||x.attribute!==attribute),fact].slice(-16)
   }
   let data
@@ -40,6 +41,8 @@
   }
   if(!Object.keys(writes).length) return {wake:false}
   world.last_seq=seq
+  const dkeys=Object.keys(world.decisions||{})
+  if(dkeys.length>16) world.decisions=Object.fromEntries(dkeys.slice(-16).map(k=>[k,world.decisions[k]]))
   writes[index]=json(world)
   return {wake:true,writes}
 })()

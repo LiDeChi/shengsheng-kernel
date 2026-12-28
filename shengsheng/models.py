@@ -3,8 +3,7 @@
 import asyncio, json, os
 from urllib.parse import urlsplit
 
-import httpx
-import pydantic_ai
+import httpx, pydantic_ai
 from openai import AsyncOpenAI
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults
 from pydantic_ai.messages import ImageUrl, ModelRequest, ModelResponse, SystemPromptPart, TextPart, TextPartDelta, UserPromptPart
@@ -22,31 +21,25 @@ INPUT_LIMIT = SPEC["metrics"]["runtime.dry_wake_pct"]["turn_token_cap"]
 
 
 class EchoModel:
-    name = "echo"
-    calls = 0
+    name, calls = "echo", 0
 
     def complete(self, messages, tools=None):
         self.calls, self.last = self.calls + 1, messages
-        chars = sum(len(m["content"]) for m in messages)
         text = f"echo:{sha256(canonical(messages))[:12]}"
-        return dict(text=text, prompt_tokens=chars // 4, completion_tokens=len(text) // 4, tool_calls=[])
+        return dict(text=text, prompt_tokens=sum(len(m["content"]) for m in messages) // 4, completion_tokens=len(text) // 4, tool_calls=[])
 
 
 def _message(message):
     role, content = message["role"], message["content"]
     if role == "assistant": return ModelResponse(parts=[TextPart(content)])
     if role == "system": return ModelRequest(parts=[SystemPromptPart(content)])
-    if isinstance(content, list):
-        content = [p["text"] if p["type"] == "text" else ImageUrl(url=p["image_url"]["url"]) for p in content]
+    if isinstance(content, list): content = [p["text"] if p["type"] == "text" else ImageUrl(url=p["image_url"]["url"]) for p in content]
     return ModelRequest(parts=[UserPromptPart(content)])
 
 
 def count_prompt(messages, tools=None):
-    # A data URI is transported as bytes but billed as an image, not as text.
-    parts = [{**m, "content": [p for p in m["content"] if p.get("type") == "text"]}
-             if isinstance(m.get("content"), list) else m for m in messages]
-    text = json.dumps([parts, tools or []], ensure_ascii=False, separators=(",", ":"))
-    return len(get_encoding("o200k_base").encode_ordinary(text))
+    parts = [{**m, "content": [p for p in m["content"] if p.get("type") == "text"]} if isinstance(m.get("content"), list) else m for m in messages]
+    return len(get_encoding("o200k_base").encode_ordinary(json.dumps([parts, tools or []], ensure_ascii=False, separators=(",", ":"))))
 
 
 class OpenAICompatModel:
@@ -60,8 +53,7 @@ class OpenAICompatModel:
         if endpoint.scheme != "https" and not (endpoint.scheme == "http" and endpoint.hostname in {"localhost", "127.0.0.1", "::1"} and not endpoint.username):
             raise ValueError("Remote model endpoints require HTTPS")
 
-    def complete(self, messages, tools=None, *, max_tokens=None):
-        return asyncio.run(self.run(messages, tools, max_tokens=max_tokens))
+    def complete(self, messages, tools=None, *, max_tokens=None): return asyncio.run(self.run(messages, tools, max_tokens=max_tokens))
 
     async def run(self, messages, tools=None, *, execute=None, record=None, delta=None, max_tokens=None, paper=False, commission=False):
         pydantic_ai.BANNER_ENABLED = False
@@ -74,30 +66,29 @@ class OpenAICompatModel:
         async def stream(ctx, events):
             async for event in events:
                 part, change = getattr(event, "part", None), getattr(event, "delta", None)
-                if event.event_kind=="part_start" and isinstance(part, TextPart) and part.content: await asyncio.to_thread(delta, part.content)
+                if event.event_kind == "part_start" and isinstance(part, TextPart) and part.content: await asyncio.to_thread(delta, part.content)
                 elif isinstance(change, TextPartDelta) and change.content_delta: await asyncio.to_thread(delta, change.content_delta)
 
-        definitions = [ToolDefinition(name=f["name"], parameters_json_schema=f.get("parameters", {}),
-                                      description=f.get("description")) for f in (t["function"] for t in tools or []) if not commission or f["name"]=="stage_work"]
+        definitions = [ToolDefinition(name=f["name"], parameters_json_schema=f.get("parameters", {}), description=f.get("description"))
+                       for f in (t["function"] for t in tools or []) if not commission or f["name"] == "stage_work"]
         async with httpx.AsyncClient(event_hooks=dict(request=[outgoing]), timeout=self.timeout) as http:
             sdk = AsyncOpenAI(base_url=self.base_url, api_key=self.api_key, http_client=http, max_retries=0)
             history, usage, pending, calls, internal = list(map(_message, messages)), RunUsage(), None, [], []
-            agent = Agent(OpenAIChatModel(self.name, provider=OpenAIProvider(openai_client=sdk), profile={"openai_chat_send_back_thinking_parts": False} if os.getenv("SHENGSHENG_COMPACT_TOOLS")=="1" else None),
+            agent = Agent(OpenAIChatModel(self.name, provider=OpenAIProvider(openai_client=sdk),
+                                          profile={"openai_chat_send_back_thinking_parts": False} if os.getenv("SHENGSHENG_COMPACT_TOOLS") == "1" else None),
                           toolsets=[ExternalToolset(definitions).filtered(lambda ctx, tool: not (paper and internal) or tool.name not in (execute or {}))] if tools else [],
                           output_type=[str, DeferredToolRequests] if tools else str, retries=0)
-            limits = UsageLimits(request_limit=4, per_request_input_tokens_limit=INPUT_LIMIT)
-            cap = max_tokens or self.max_tokens
+            limits, cap = UsageLimits(request_limit=4, per_request_input_tokens_limit=INPUT_LIMIT), max_tokens or self.max_tokens
             settings = {"max_tokens": cap} if cap else {"parallel_tool_calls": True} if paper else {}
-            if paper and self.name.startswith("deepseek/deepseek-v4"): settings.update(extra_body={"thinking":{"type":"disabled"},"reasoning_effort":"none"})
+            if not paper and not self.name.startswith(("o1", "o3")): settings.setdefault("temperature", float(os.getenv("SHENGSHENG_TEMPERATURE", "0")))
+            if paper and self.name.startswith("deepseek/deepseek-v4"): settings.update(extra_body={"thinking": {"type": "disabled"}, "reasoning_effort": "none"})
             while True:
                 before = usage.input_tokens, usage.output_tokens
                 result = await agent.run(message_history=history, deferred_tool_results=pending, usage=usage,
-                                         model_settings=settings or None, usage_limits=limits,
-                                         event_stream_handler=stream if delta else None)
+                                         model_settings=settings or None, usage_limits=limits, event_stream_handler=stream if delta else None)
                 if record: record(None, usage.input_tokens - before[0], usage.output_tokens - before[1])
                 if isinstance(text := result.output, str): break
-                text = "\n".join(p.content for p in result.response.parts if isinstance(p, TextPart))
-                replies = {}
+                text, replies = "\n".join(p.content for p in result.response.parts if isinstance(p, TextPart)), {}
                 for part in result.output.calls:
                     call = dict(id=part.tool_call_id, name=part.tool_name, args=part.args_as_dict())
                     handler = (execute or {}).get(call["name"])
@@ -106,5 +97,4 @@ class OpenAICompatModel:
                 if (paper or text.strip()) and calls or not internal and not any(c["name"] == "upward_signal" for c in calls): break
                 history, pending = result.all_messages(), DeferredToolResults(calls=replies)
         if not text.strip() and not calls: raise ValueError("Empty model reply")
-        return dict(text=text, tool_calls=calls, internal_calls=internal,
-                    prompt_tokens=usage.input_tokens, completion_tokens=usage.output_tokens)
+        return dict(text=text, tool_calls=calls, internal_calls=internal, prompt_tokens=usage.input_tokens, completion_tokens=usage.output_tokens)

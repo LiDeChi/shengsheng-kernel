@@ -8,9 +8,7 @@ from jsonschema import Draft202012Validator, ValidationError, validators
 from .body import KERNEL, BodyError
 
 HEAD = "rules/HEAD"
-# JSON Schema permits 1.0 as an integer. Channel windows must support Python slicing.
-types = Draft202012Validator.TYPE_CHECKER.redefine("integer", lambda _, v: type(v) is int)
-Validator = validators.extend(Draft202012Validator, type_checker=types)
+Validator = validators.extend(Draft202012Validator, type_checker=Draft202012Validator.TYPE_CHECKER.redefine("integer", lambda _, v: type(v) is int))
 
 
 def schema(name): return Validator(json.loads(Path(__file__).with_name(f"{name}.schema.json").read_text()))
@@ -25,8 +23,7 @@ class RuleError(ValueError): pass
 
 def resolve(value, params):
     if isinstance(value, list): return [resolve(v, params) for v in value]
-    if isinstance(value, str) and value.startswith("$"): return params[value[1:]]
-    return value
+    return params[value[1:]] if isinstance(value, str) and value.startswith("$") else value
 
 
 def resolved_steps(assembly, params): return [{k: resolve(v, params) for k, v in step.items()} for step in assembly["steps"]]
@@ -43,20 +40,14 @@ def validate(assembly, params):
 
 class Rules:
     def __init__(self, body, events): self.body, self.events = body, events
-
     def head(self, actor): return self.body.read(HEAD, actor).decode().strip()
-
-    def load(self, version, actor):
-        return tuple(self.body.read_json(f"rules/versions/{version}/{name}.json", actor)
-                     for name in ("assembly", "params"))
+    def load(self, version, actor): return tuple(self.body.read_json(f"rules/versions/{version}/{n}.json", actor) for n in ("assembly", "params"))
 
     def commit(self, assembly, params, actor, probation=0):
-        # Validate before pointing HEAD at the new immutable version.
         validate(assembly, params)
         prev = self.head(actor) if self.body.exists(HEAD) else None
         version = f"{len(self.body.glob('rules/versions/*/assembly.json')) + 1:04d}"
-        for name, value in (("assembly", assembly), ("params", params)):
-            self.body.write_json(f"rules/versions/{version}/{name}.json", value, KERNEL)
+        for name, value in (("assembly", assembly), ("params", params)): self.body.write_json(f"rules/versions/{version}/{name}.json", value, KERNEL)
         self.body.write(HEAD, version.encode(), KERNEL)
         self.events.append("rule_change", {"version": version, "prev": prev}, actor)
         return version

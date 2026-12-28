@@ -22,6 +22,7 @@ if (favorite) {
   if (enabled) {
     if (!assets[path] && zoom[stageId]!=='fine') fine(stageId)
     s.saved.unshift(path)
+    s.saved=s.saved.slice(0,16)
     assets[path]=stageId
     f.activeStageId=stageId
   } else delete assets[path]
@@ -59,7 +60,7 @@ if (r) {
     if (!rules[':'+kind]) {
       const count=seen[':'+kind]=(seen[':'+kind]||0)+1
       if (count%3===0) proposed['data/habitat/'+project+'/candidate/'+kind+'.json']=json({kind,count,keys:Object.keys(payload).sort()})
-      if (Object.keys(seen).length>64) delete seen[Object.keys(seen)[0]]
+      if (Object.keys(seen).length>16) delete seen[Object.keys(seen)[0]]
     }
     // Keep every observation in the journal, limit model-facing text per project.
     if (s.lastBrief==null || ts-s.lastBrief>=3000) {
