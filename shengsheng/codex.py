@@ -72,25 +72,29 @@ class CodexModel:
 
     async def _async_run(self, cwd, names=None, prompt=None):
         cmd, options, timeout = self._command(cwd, names)
-        pipe = asyncio.subprocess.PIPE
-        # Keep the process handle even if Stop arrives while the OS is spawning it.
-        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-            *cmd, **options, start_new_session=True, stdin=pipe, stdout=pipe, stderr=pipe))
-        try:
-            proc = await asyncio.shield(spawn)
-            async with asyncio.timeout(timeout): stdout, stderr = await proc.communicate((prompt or "").encode())
-        except (TimeoutError, asyncio.CancelledError):
-            proc = await spawn
-            with suppress(ProcessLookupError): os.killpg(proc.pid, signal.SIGKILL)
-            await proc.wait()
-            raise
-        return _result(proc.returncode, stdout.decode(), stderr.decode(), names, prompt)
+        return _result(*await run_cli(cmd, options, timeout, prompt), names, prompt)
 
     async def run(self, messages, tools=None, **kwargs):
         prompt = codex_prompt(messages, tools)
         with TemporaryDirectory() as cwd:
             await self._async_run(cwd)
             return await self._async_run(cwd, [t["function"]["name"] for t in tools or []], prompt)
+
+
+async def run_cli(cmd, options, timeout, prompt=None):
+    pipe = asyncio.subprocess.PIPE
+    # Keep the process handle even if Stop arrives while the OS is spawning it.
+    spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+        *cmd, **options, start_new_session=True, stdin=pipe, stdout=pipe, stderr=pipe))
+    try:
+        proc = await asyncio.shield(spawn)
+        async with asyncio.timeout(timeout): stdout, stderr = await proc.communicate((prompt or "").encode())
+    except (TimeoutError, asyncio.CancelledError):
+        proc = await spawn
+        with suppress(ProcessLookupError): os.killpg(proc.pid, signal.SIGKILL)
+        await proc.wait()
+        raise
+    return proc.returncode, stdout.decode(), stderr.decode()
 
 
 def _result(code, stdout, stderr, names, prompt):

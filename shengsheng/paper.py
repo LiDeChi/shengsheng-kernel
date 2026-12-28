@@ -5,6 +5,7 @@ import json
 from .assembler import OBSERVATION, context_hash
 from .body import KERNEL, canonical, sha256
 from .codex import CodexModel, codex_prompt
+from .paper_voice import MODELS, PiVoice
 
 MAIN_MODEL = "gpt-6.3-astra"
 DEFAULT_ROUTE = dict(agent="auto", model="gpt-6.2-sol")
@@ -29,8 +30,10 @@ PROMPTS = dict(LEGACY_PROMPTS, auto=VOICE +
 
 
 def valid_route(route):
-    return (isinstance(route, dict) and set(route) == {"agent", "model"} and route["agent"] in ("auto", "consult")
-            and route["model"] in ("gpt-6.2-sol", "gpt-6.1-sol"))
+    if not isinstance(route, dict) or route.get("agent") not in ("auto", "consult"): return False
+    if set(route) == {"agent", "model"}: return route["model"] in ("gpt-6.2-sol", "gpt-6.1-sol")
+    return (set(route) == {"agent", "model", "runner"} and route["runner"] in ("codex", "pi")
+            and route["model"] in MODELS)
 
 
 def work_note(args, user):
@@ -54,13 +57,16 @@ def _decision(body, record, answer, replay=False):
     return dict(answer, note=note)
 
 
-def _inputs(body, base, segments, role, decision, replay=False, version=2):
+def _inputs(body, base, segments, role, decision, replay=False, version=2, runner="codex"):
     def extra(name, content, speaker):
         data = content.encode()
         digest = sha256(data) if replay else body.blob_put(data, KERNEL)
         segment = dict(id=name, role=speaker, sha256=digest, sources=[dict(address=name, sha256=digest)])
         return dict(role=speaker, content=content), segment
     prompt = {1: LEGACY_PROMPTS, 2: PROMPTS}[version][role]
+    if runner == "pi":
+        prompt += ('只输出一个 JSON 对象，字段为 text（字符串）和 consult（布尔值）。' if role == "auto" else
+                   '只输出一个 JSON 对象，唯一字段 text 是答复字符串。')
     rows = [extra("paper-" + role, prompt, "system")]
     rows.extend((m, s) for m, s in zip(base, segments) if role == "main" or s["id"] != "format")
     if decision:
@@ -90,24 +96,27 @@ def paper_turn(kernel, base, tools, record, route, emit=None, flight=None):
     decision = None
     role = "auto" if route["agent"] == "auto" else "main"
     while True:
-        messages, segments = _inputs(body, base, record["segments"], role, decision)
-        model = kernel.model if role == "main" else CodexModel(route["model"], voice=role)
+        runner = "codex" if role == "main" else route.get("runner", "codex")
+        extra = {"runner": runner} if "runner" in route else {}
+        messages, segments = _inputs(body, base, record["segments"], role, decision, runner=runner)
+        voice = PiVoice if runner == "pi" else CodexModel
+        model = kernel.model if role == "main" else voice(route["model"], voice=role)
         if role == "main" and model.name != MAIN_MODEL: raise ValueError("Wrong main model")
         snapshot = dict(record, segments=segments, context_hash=context_hash(messages), tools=tools if role == "main" else None)
         if emit:
             emit(type="progress", requestId=record["trigger"]["reasons"][0]["request"],
-                 agent=route["agent"], model=model.name, phase=role)
+                 agent=route["agent"], model=model.name, phase=role, **extra)
         result = kernel._infer(messages, snapshot["tools"], snapshot, "paper_" + role, model=model, flight=flight)
         if result.get("actions") or result.get("upward_signal"): raise ValueError("Unauthorized action")
         answer = {k: result[k] for k in ("text", "tool_calls", "consult") if k in result}
         _check(answer, role, tools)
         step, = result["steps"]
-        steps.append(dict(step, role=role, model=model.name, output=body.blob_put(canonical(answer), KERNEL)))
+        steps.append(dict(step, **extra, role=role, model=model.name, output=body.blob_put(canonical(answer), KERNEL)))
         if role == "main": decision, role = _decision(body, record, answer), "reply"
         elif answer.get("consult"): role = "main"
         else: break
     record.update(segments=segments, context_hash=snapshot["context_hash"], wall_ms=(body.timer()[0]-start)/1e6,
-                  paper=dict(agent=route["agent"], model=model.name, consulted=bool(decision), mainModel=MAIN_MODEL))
+                  paper=dict(route, model=model.name, consulted=bool(decision), mainModel=MAIN_MODEL))
     return dict(text=answer["text"], model=model.name, steps=steps, actions=[], driver_input=result["driver_input"],
                 tool_calls=decision["tool_calls"] if decision else [],
                 **{k: sum(step[k] for step in steps) for k in ("prompt_tokens", "completion_tokens")})
@@ -120,7 +129,10 @@ def replay_paper(body, call, base, segments, tools):
     for step in call["steps"]:
         if step["role"] != role: raise ValueError("Invalid step order")
         model, offered = (MAIN_MODEL, tools) if role == "main" else (route["model"], None)
-        messages, expected = _inputs(body, base, segments, role, decision, True, call.get("paper_prompt_version", 1))
+        runner = "codex" if role == "main" else route.get("runner", "codex")
+        if ("runner" in step) != ("runner" in route) or step.get("runner", "codex") != runner:
+            raise ValueError("Wrong paper runner")
+        messages, expected = _inputs(body, base, segments, role, decision, True, call.get("paper_prompt_version", 1), runner)
         entry = body.read_json(f"calls/requests/{step['id']}.json", "replay")
         driver = codex_prompt(messages, offered)
         payload = dict(messages=messages, tools=offered, model=model, driver_input=driver)
