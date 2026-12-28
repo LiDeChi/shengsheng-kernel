@@ -149,6 +149,53 @@ class PaperRouteTest(unittest.TestCase):
         self.assertEqual(self.k.model.name, ASTRA)
         self.assertEqual(self.k.body.blob_get(call["driver_input"], "test").decode(), self.k.executions[-1][1])
 
+    def test_pi_voice_uses_one_history_and_never_runs_main_actions(self):
+        from shengsheng.paper_voice import PiVoice, PiLoginRequired
+        async def respond(model, messages, tools):
+            from shengsheng.codex import codex_prompt
+            self.assertIsNone(tools)
+            self.assertIn("JSON", messages[0]["content"])
+            return dict(text="" if model.voice == "auto" else "done", tool_calls=[], prompt_tokens=11,
+                        completion_tokens=5, driver_input=codex_prompt(messages, tools),
+                        **({"consult": True} if model.voice == "auto" else {}))
+        route = dict(agent="auto", runner="pi", model="gpt-6-luna")
+        request = dict(self.request, paperRoute=route)
+        with patch.object(PiVoice, "run", respond):
+            result, call = self.call(request)
+            self.assertEqual([s["runner"] for s in call["steps"]], ["pi", "codex", "pi"])
+            self.assertEqual([s["model"] for s in call["steps"]], [route["model"], ASTRA, route["model"]])
+            self.assertEqual((result["runner"], result["manifest"]["runner"]), ("pi", "pi"))
+            self.assertEqual(len(self.k.executions), 1)
+            self.assertEqual(len(self.k.body.glob("desk/history/**/*.json")), 1)
+            self.assertEqual(result["toolCalls"][0]["name"], ANNOTATE)
+            with self.assertRaisesRegex(DeskError, "REQUEST_CONFLICT"):
+                self.desk.turn(dict(request, paperRoute=dict(route, runner="codex")))
+        with patch.object(PiVoice, "run", side_effect=PiLoginRequired()):
+            with self.assertRaisesRegex(DeskError, "PI_LOGIN_REQUIRED"):
+                self.desk.turn(dict(request, requestId="more"))
+        self.assertEqual(len(self.k.executions), 1)
+        self.assertFalse(replay_all(self.k)["failed"])
+
+    @patch("shengsheng.paper_voice._rejected_login", None)
+    def test_rejected_login_survives_restart_but_does_not_follow_a_new_login(self):
+        from shengsheng import paper_voice as voice
+        def expired(*args):
+            voice.reject_pi_login(voice.pi_login_state()[0])
+            raise voice.PiLoginRequired()
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, HOME=temp):
+            route = dict(agent="auto", runner="pi", model=SOL)
+            with patch.object(voice.PiVoice, "run", side_effect=expired):
+                with self.assertRaisesRegex(DeskError, "PI_LOGIN_REQUIRED"):
+                    self.desk.turn(dict(self.request, paperRoute=route))
+            voice._rejected_login = None
+            Desk(self.k, studio_paper=True)
+            self.assertTrue(voice.pi_login_state()[1])
+            auth = Path(temp)/".pi/agent/auth.json"
+            auth.parent.mkdir(parents=True)
+            auth.touch()
+            Desk(self.k, studio_paper=True)
+            self.assertFalse(voice.pi_login_state()[1])
+
     def test_main_or_reply_failure_never_issues_an_action_or_falls_back(self):
         k = self.k
         k.outputs["paper_auto"] = dict(consult=True, text="")

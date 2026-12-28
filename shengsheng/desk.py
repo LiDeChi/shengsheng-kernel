@@ -9,6 +9,7 @@ from .process import Tools, dereference
 from .body import DESIGNER, BodyError, canonical, sha256
 from .codex import LoginRequired, UsageLimitReached
 from .paper import DEFAULT_ROUTE, valid_route
+from .paper_voice import PI_REJECTION, PiLoginRequired, PiUsageLimit, pi_login_state, reject_pi_login
 from .kernel import (STREAM, SURFACE, SIGNAL_STATE, visible_calls, split_actions,
                      PRIVATE, SIGNAL, OUTBOX, CHANNELS, OBSERVATION, TRIGGERS, LISTENER, DEFAULTS)
 from .pulse import ROOT, pulse_payload
@@ -48,6 +49,7 @@ class Desk:
         if kernel.evolve and not any(t["id"] == "world" for t in self.read(TRIGGERS)): kernel._install("world", "file_changed", glob="world/**/*")
         self.receipts, self.recent, self.cursor, self.stages, self.pending, self.ready = {}, {}, {}, {}, {}, threading.Condition(self.lock)
         self.cancelled = {}
+        if studio_paper: reject_pi_login(self.read(PI_REJECTION))
         for path in self.body.glob("calls/*.json"): self._index(self.read(path))
         if "channels" not in self._channels()[1]: raise ValueError("Desk requires channel rules")
         self.mind_id = self.read(MIND_ID, {}).get("mind_id") or str(uuid.uuid4())
@@ -357,6 +359,11 @@ class Desk:
         self.pending[key] = flight = dict(signature=signature)
         try:
             try: call_id = self.kernel._wake([reason], listener, delta, flight if studio else None)
+            except PiLoginRequired:
+                stamp, rejected = pi_login_state()
+                if rejected: self.body.write_json(PI_REJECTION, stamp, DESK)
+                raise DeskError(401, "PI_LOGIN_REQUIRED")
+            except PiUsageLimit: raise DeskError(429, "PI_USAGE_LIMIT")
             except LoginRequired: raise DeskError(401, "CODEX_LOGIN_REQUIRED")
             except UsageLimitReached: raise DeskError(429, "CODEX_USAGE_LIMIT")
             require(not flight.get("cancelled"), 409, "TURN_CANCELLED")
@@ -447,7 +454,7 @@ def make_server(kernel, port=0, *, studio_paper=False, studio_source="browser"):
                     elif op != "pulse": payload = desk.state(project, body.get("cursor"), op == "state", body.get("sessionId"))
                 if op != "turn": return self.reply(200, pulse_payload(ROOT) if op == "pulse" else payload)
                 if not self.sent_content:
-                    route = {k: payload[k] for k in ("agent", "model")} if "consulted" in payload else {}
+                    route = {k: payload[k] for k in ("agent", "model", "runner") if k in payload} if "consulted" in payload else {}
                     self.emit(type="content_delta", delta=payload["content"], **route)
                 self.emit(type="done", payload=payload)
             except DeskError as exc: self.reply(exc.status, {"error": exc.code})
