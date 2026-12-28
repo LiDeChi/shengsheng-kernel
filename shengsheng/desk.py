@@ -7,6 +7,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .memory import history, remember
 from .process import Tools, dereference
 from .body import DESIGNER, BodyError, canonical, sha256
+from .codex import LoginRequired, UsageLimitReached
+from .paper import DEFAULT_ROUTE, valid_route
 from .kernel import (STREAM, SURFACE, SIGNAL_STATE, visible_calls, split_actions,
                      PRIVATE, SIGNAL, OUTBOX, CHANNELS, OBSERVATION, TRIGGERS, LISTENER, DEFAULTS)
 from .pulse import ROOT, pulse_payload
@@ -36,13 +38,15 @@ def _check_project(project): require(project not in ("all", ".", "..") and re.fu
 
 class Desk:
 
-    def __init__(self, kernel):
+    def __init__(self, kernel, *, studio_paper=False, studio_source="browser"):
+        require(studio_source in ("browser", "playwright"))
+        self.studio_paper, self.studio_source = studio_paper, studio_source
         self.kernel, self.body, self.lock, kernel.paired = kernel, kernel.body, kernel.lock, self
         self.batches, self.sent, self.latest, self.tail = defaultdict(list), set(), defaultdict(dict), deque(maxlen=48)
         for row in (self.body.since(STREAM, 0)[0] if self.body.exists(STREAM) else self.read(OUTBOX, [])): self.dispatch(row, True)
         kernel._commit()
         if kernel.evolve and not any(t["id"] == "world" for t in self.read(TRIGGERS)): kernel._install("world", "file_changed", glob="world/**/*")
-        self.receipts, self.recent, self.cursor, self.stages, self.pending, self.ready = {}, {}, {}, {}, set(), threading.Condition(self.lock)
+        self.receipts, self.recent, self.cursor, self.stages, self.pending, self.ready = {}, {}, {}, {}, {}, threading.Condition(self.lock)
         for path in self.body.glob("calls/*.json"): self._index(self.read(path))
         if "channels" not in self._channels()[1]: raise ValueError("Desk requires channel rules")
         self.mind_id = self.read(MIND_ID, {}).get("mind_id") or str(uuid.uuid4())
@@ -266,61 +270,92 @@ class Desk:
         require(not any(isinstance(x, dict) and x.get("kind") == "stage" and "objects" in x for x in submitted.get("component", [])))
         sources = {k: submitted.get(k, []) for k, r in params["channels"].items() if r["capture"] == "on" and (k == "history" or not body.get("anchored"))}
         observation = {k: body.get(k) for k in TURN_FIELDS} | dict(project=project, sources=sources)
+        studio = body.get("studioPaper") is True
+        if studio:
+            require(self.studio_paper and project == "proj-default" and body.get("op") == "turn", 403, "PAPER_UNAVAILABLE")
+            observation.update(studioPaper=True, input_source=self.studio_source)
         if "workspace" not in sources: observation.update(desk=[], free=False)
         observation.update({k: body[k] for k, c in (("focus", "component"), ("invariants", "workspace")) if k in body and c in sources})
         require(all(t.get("function", {}).get("name") not in RESERVED for t in observation["surfaceTools"] or []), 400, "RESERVED_TOOL")
         require(isinstance(session := body.get("sessionId") or "default", str) and len(session) <= 256)
+        require(studio or "paperRoute" not in body, 403, "PAPER_UNAVAILABLE")
+        route = body.get("paperRoute", DEFAULT_ROUTE) if studio else None
+        if studio:
+            require(valid_route(route) and body.get("sessionId"), 400, "INVALID_PAPER_ROUTE")
+            observation.update(paperRoute=route, paperView=body.get("paperView"))
         digest, key = sha256(canonical(observation)), ((project, session), request)
-        self.ready.wait_for(lambda: key not in self.pending)
+        signature = (digest, body["version"])
+        if flight := self.pending.get(key):
+            require(flight["signature"] == signature, 409, "REQUEST_CONFLICT")
+            self.ready.wait_for(lambda: self.pending.get(key) is not flight)
+            if error := flight.get("error"): raise DeskError(*error)
         if cached := self.receipts.get(key):
-            require(cached[0] == (digest, body["version"]), 409, "REQUEST_CONFLICT")
+            require(cached[0] == signature, 409, "REQUEST_CONFLICT")
             return self._payload(self.read(f"calls/{cached[1]}.json"), project)
-        if body.get("op") == "turn" and self.kernel.evolve and not self.body.exists(LISTENER): self.kernel.on_signal(dict(project=project), queue=False)
+        if studio:
+            for name, items in sources.items():
+                sources[name] = [i for i in items if not isinstance(i, dict) or
+                                 (i.get("projectId", project) == project and i.get("sessionId", session) == session)]
+            channels = params["channels"]
+            if all(c in sources and channels[c]["delivery"] in ("brief", "full") and channels[c]["budget"]
+                   for c in ("component", "workspace")):
+                sources["component"].extend(body.get("paperFacts", []))
+        if not studio and body.get("op") == "turn" and self.kernel.evolve and not self.body.exists(LISTENER): self.kernel.on_signal(dict(project=project), queue=False)
         listener = any((body.get("op") == "turn", self.kernel.active, self.body.exists(LISTENER), self.kernel.listener_model, os.getenv("SHENGSHENG_LISTENER_MODEL")))
-        event = self.kernel.events.append("user_message", dict(project=project, sessionId=session, request=request, text=user), "user")
+        message = dict(project=project, sessionId=session, request=request, text=user)
+        if studio: message.update(input_source=self.studio_source)
+        automated = studio and self.studio_source == "playwright"
+        event = self.kernel.events.append("user_message", message, DESK if automated else "user")
         reason = dict(kind="desk_turn", project=project, sessionId=session, request=request, digest=digest, event=event["seq"])
+        if route: reason.update(paperRoute=route)
         sid = sha256(session.encode())
         folder = "desk/history" if key[0] == ("proj-default", "default") else f"desk/history/{project}/{sid}"
         if "history" in sources and (prev := self.recent.get(key[0])) and self.body.exists(path := f"{folder}/{prev[0]['manifest']['callId']}.json"): reason["previous"] = path
         memory, paths, raw = params["channels"]["memory"], ("data/facts_global.json", f"data/projects/{project}/facts.json"), f"data/projects/{project}/history/{sid}.json"
-        if isinstance(user, str) and "memory" in sources and memory["delivery"] in ("brief", "full") and memory["budget"]:
+        if not studio and isinstance(user, str) and "memory" in sources and memory["delivery"] in ("brief", "full") and memory["budget"]:
             prior = self.read(raw, []) if "history" in sources and params["channels"]["history"]["delivery"] in ("brief", "full") else []
             observation.update(recall=history(self.body, paths, user, min(memory["budget"], 80 if memory["delivery"] == "brief" else 1200), prior),
                                guests=[o for o in self.vault() if o.get("linked") and o.get("name") and o["name"] in user][:4])
-        if observation["surfaceTools"]: self.surface(project, observation)
+        if not studio and observation["surfaceTools"]: self.surface(project, observation)
         self.body.write_json(OBSERVATION, observation, DESK)
-        self.pending.add(key)
-        try: call_id = self.kernel._wake([reason], listener, delta)
+        self.pending[key] = flight = dict(signature=signature)
+        try:
+            try: call_id = self.kernel._wake([reason], listener, delta)
+            except LoginRequired: raise DeskError(401, "CODEX_LOGIN_REQUIRED")
+            except UsageLimitReached: raise DeskError(429, "CODEX_USAGE_LIMIT")
+            require(call_id is not False, 499, "PREEMPTED")
+            require(call_id or self.kernel.events.read(DESK)[-1]["type"] != "fuse_tripped", 409, "BUDGET_EXHAUSTED")
+            require(call_id, 502, "DESK_MODEL_UNAVAILABLE")
+        except DeskError as exc:
+            flight["error"] = exc.status, exc.code
+            raise
         finally:
-            self.body.write_json(OBSERVATION, {}, DESK)
-            self.pending.remove(key)
+            del self.pending[key]
             self.ready.notify_all()
-        require(call_id is not False, 499, "PREEMPTED")
-        require(call_id or self.kernel.events.read(DESK)[-1]["type"] != "fuse_tripped", 409, "BUDGET_EXHAUSTED")
-        require(call_id, 502, "DESK_MODEL_UNAVAILABLE")
+            self.body.write_json(OBSERVATION, {}, DESK)
         self._index(call := self.read(f"calls/{call_id}.json"))
         payload = self._payload(call, project)
         if "history" in sources: self.body.write_json(f"{folder}/{call_id}.json", dict(project=project, sessionId=session, user=user, output=payload["content"]), DESK)
-        if isinstance(user, str) and "memory" in sources:
+        if not automated and isinstance(user, str) and "memory" in sources:
             remember(self.kernel, paths, user, call_id)
             if body.get("sessionId") and "history" in sources: self.kernel.artifact("facts", raw, canonical([*self.read(raw, [])[-511:], [int(call_id), user[:1500]]]), DESK)
         return payload
 
     def _payload(self, call, project):
-        return dict(ok=True, mode="becoming", model=call["model"], manifest=manifest(call),
+        return dict(ok=True, mode="becoming", manifest=manifest(call), **call.get("paper", {"model": call["model"]}),
                     state=self.state(project, poll=False, session=call["trigger"]["reasons"][0].get("sessionId")),
                     content=self.body.blob_get(call["response"], DESK).decode(), **split_actions(visible_calls(call)))
 
 
 def manifest(call):
     rows = [dict(r, evidence=f"{call['call_id']}:{r['channel']}") for r in next((s["audit"] for s in call["segments"] if "audit" in s), [])]
-    return dict(version=int(call["rules_version"]), callId=call["call_id"], contextHash=call["context_hash"],
+    return dict(**call.get("paper", {}), version=int(call["rules_version"]), callId=call["call_id"], contextHash=call["context_hash"],
                 script_sha256=call.get("script_sha256"), optionalChars=sum(r["chars"] for r in rows),
                 historyMessages=next((r["delivered"] for r in rows if r["channel"] == "history"), 0), rows=rows, shared=[])
 
 
-def make_server(kernel, port=0):
-    desk, token, stopped = Desk(kernel), secrets.token_hex(32), threading.Event()
+def make_server(kernel, port=0, *, studio_paper=False, studio_source="browser"):
+    desk, token, stopped = Desk(kernel, studio_paper=studio_paper, studio_source=studio_source), secrets.token_hex(32), threading.Event()
 
     class DeskServer(ThreadingHTTPServer):
         request_queue_size, slots = 32, threading.BoundedSemaphore(32)
@@ -356,6 +391,7 @@ def make_server(kernel, port=0):
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 op, project, owner = body["op"], body["projectId"], body["owner"]
                 require(op in ("events", "state", "turn", "control", "signal", "pulse", "favorite", "jobs", "seal") and isinstance(owner, str) and owner)
+                require("paperRoute" not in body or op == "turn", 400, "INVALID_PAPER_ROUTE")
                 _check_project(project)
                 with desk.lock:
                     desk.bind_workspace(owner)
@@ -371,7 +407,9 @@ def make_server(kernel, port=0):
                     elif op == "turn": payload = desk._turn(body, self.emit)
                     elif op != "pulse": payload = desk.state(project, body.get("cursor"), op == "state", body.get("sessionId"))
                 if op != "turn": return self.reply(200, pulse_payload(ROOT) if op == "pulse" else payload)
-                if not self.streaming: self.emit(payload["content"])
+                if not self.streaming:
+                    route = {k: payload[k] for k in ("agent", "model")} if "consulted" in payload else {}
+                    self.emit(type="content_delta", delta=payload["content"], **route)
                 self.emit(type="done", payload=payload)
             except DeskError as exc: self.reply(exc.status, {"error": exc.code})
             except (BodyError, ValueError, KeyError, TypeError, AttributeError): self.reply(400, {"error": "INVALID_REQUEST"})

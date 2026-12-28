@@ -9,7 +9,8 @@ from .assembler import ledger_totals, LiveView, OBSERVATION, assemble, context_h
 from .body import DESIGNER, KERNEL, Body, BodyError, canonical, cap_hot_json, count_lines, sha256
 from .sandbox import prewarm, run_signal_script
 from .contracts import PROTECTED_DIRS
-from .codex import codex_prompt
+from .codex import codex_prompt, LoginRequired, UsageLimitReached
+from .paper import paper_turn
 from .models import OpenAICompatModel, count_prompt
 from .process import Tools, LISTENER, dereference
 from .events import EventLog
@@ -47,6 +48,7 @@ def offered_tools(view):
     if not view.desk and t.get("unified") and json.loads(view.file(SURFACE) or "{}").get("project") == t["scope"]: path = SURFACE
     tools = (surface := json.loads(view.file(path) or "{}") if path else {}).get("surfaceTools") or []
     if t.get("listener"):
+        if view.desk and surface.get("studioPaper"): return tools or None
         if view.file(LISTENER) is not None: return [DEFAULTS["signal_tool"]]
         if view.frozen and (surface.get("paper") or any(x["function"]["name"] == "grow_work" for x in tools)): return tools or None
         return tools + [DEFAULTS["signal_tool"]] if t["escalate"] else tools or None
@@ -86,6 +88,7 @@ class Kernel:
         self.paired = self.signal_intercepted = self.signal_wake = False
         self.charges, self.offset, self.pains, self.pain_offset, self.call_seq = {}, 0, [], 0, len(body.glob("calls/*.json"))
         if evolve: prewarm()
+        if evolve and body.exists("desk/author.json"): self._finish_author()
         if evolve and os.getenv("TIKTOKEN_CACHE_DIR"): count_prompt([])
 
     def body_run_process(self, template_path, params, output_path):
@@ -105,16 +108,45 @@ class Kernel:
         if data["kind"] == "creator_csv" and data.get("eligible"): self.commission("feedback", data["author_id"], feedback=path)
         return event
 
-    def commission(self, phase, author_id, **inputs):
+    def author_history(self, author_id):
+        if not re.fullmatch("[a-z0-9_-]{1,48}", author_id): raise ValueError("invalid author")
+        return [(Path(path).stem, e) for e in self.events.read(KERNEL) if e["data"].get("author_id") == author_id
+                for path in e["data"].get("paths", ()) if re.fullmatch(rf"data/authors/{author_id}/env/v[0-9]{{4,}}\.json", path)]
+
+    def commission(self, phase, author_id, *, validate=None, **inputs):
         if not self.model or "carbon" in self.model.name.lower() or os.getenv("ENABLE_BILLABLE_GCP_API", "false") != "false": raise BodyError("non-billable model required")
         with self.lock:
-            run = partial(self._local, "data/habitat/author.js")
+            if self.body.exists("desk/author.json"): self._finish_author()
+            path = "data/habitat/author.js"
+            if sha256(self.body.read(path, KERNEL)) in ("9f2ec951eb79d0d3a33e7582434983afab222242f1c24220fbb4a2daee7ea901", "3f9ef17df3c1e8317535c9cb72b8a3069565207aac3eaf377b41be8da0c97172", "d14d0fcd00373f002ecad83fb6b8149f1bb5e274f8f391a4a832f8629026dbea"):
+                self.artifact("facts", path, (Path(__file__).with_name("seed") / "habitat/author.js").read_bytes(), DESIGNER)
+            run = partial(self._local, path)
+            history = self.author_history(author_id)
+            if history: inputs.update(head=history[-1][0], anchor=history[-1][1]["hash"], parent=history[-2][0] if len(history)>1 else None,
+                                      parent_anchor=history[-2][1]["hash"] if len(history)>1 else None)
             request = dict(phase=phase, author_id=author_id, inputs=inputs)
             if self.active or not (call := self._wake([dict(kind="commission", text=run(request)["prompt"])])): raise BodyError("commission unavailable")
             result = run(dict(request, answer=json.loads(self.body.read(f"outbox/{call}.txt", KERNEL)), call=call))
-            for path, text in result["writes"].items(): self.artifact("facts", path, text.encode(), MIND, source=call)
-            if result["kind"] == "expectation_miss": self.pain(result["kind"], author_id, result["decision"], "env")
-            return self.events.append(result["kind"], dict(author_id=author_id, source=call, paths=list(result["writes"]), decision=result.get("decision")), MIND)
+            if validate:
+                for spec in json.loads(next(iter(result["writes"].values()))): validate(spec)
+            self.body.write_json("desk/author.json", dict(result, author_id=author_id, source=call), KERNEL)
+            return self._finish_author()
+
+    def _finish_author(self):
+        path = "desk/author.json"
+        change = self.body.read_json(path, KERNEL)
+        kind, writes = change.pop("kind"), change.pop("writes")
+        data = dict(change, paths=list(writes), decision=change.get("decision"))
+        event = next((e for e in reversed(self.events.read(KERNEL)) if e["type"]==kind and e["data"]==data), None)
+        if not event:
+            for key, text in writes.items():
+                if not self.body.exists(key): self.artifact("facts", key, text.encode(), MIND, source=data["source"])
+                elif self.body.read(key, KERNEL) != text.encode(): raise BodyError("conflicting author commit")
+            if kind == "expectation_miss": self.pain(kind, data["author_id"], data["decision"], "env", source=data["decision"]["source"])
+            event = self.events.append(kind, data, MIND)
+        self.body.path(path).unlink()
+        return event
+
     def preempt(self):
         for flight in self.running: flight.cancel()
     def _triggers(self): return self.body.read_json(TRIGGERS, KERNEL, [])
@@ -144,8 +176,8 @@ class Kernel:
         self.body.path(path).unlink(missing_ok=True)
         self.body.meter(actor, "write", path, 0, removed=True)
 
-    def _infer(self, messages, tools, snapshot, role=MIND, delta=None):
-        model = (self.listener_model or self.model) if role == "listener" else self.model
+    def _infer(self, messages, tools, snapshot, role=MIND, delta=None, *, model=None):
+        model = model or (self.listener_model if role == "listener" else None) or self.model
         if role == "listener" and isinstance(model, OpenAICompatModel) and not self.listener_model:
             model = OpenAICompatModel(model.api_key, model.base_url, os.getenv("SHENGSHENG_LISTENER_MODEL") or model.name, model.timeout)
         ctx, steps, trigger = Tools(self), [], snapshot.get("trigger", {})
@@ -182,8 +214,9 @@ class Kernel:
             if steps and "started" in steps[-1]: finish(failed=True)
         return dict(result, model=model.name, steps=steps, actions=ctx.actions)
 
-    def pain(self, kind, target, detail, origin="self"):
-        self.body.append(path := "sys/pain.jsonl", canonical(dict(seq=count_lines(self.body.path(path)) + 1, ts=self.body.clock(), origin=origin, kind=kind, target=target, detail=str(detail)[:512])) + b"\n", KERNEL)
+    def pain(self, kind, target, detail, origin="self", **refs):
+        if refs and self.body.exists("sys/pain.jsonl") and any(r.get("source") == refs["source"] for r in self.body.since("sys/pain.jsonl", 0)[0]): return
+        self.body.append(path := "sys/pain.jsonl", canonical(dict(seq=count_lines(self.body.path(path)) + 1, ts=self.body.clock(), origin=origin, kind=kind, target=target, detail=str(detail)[:512], **refs)) + b"\n", KERNEL)
 
     def _install(self, name, kind, **fields):
         self.set_triggers([t for t in self._triggers() if t["id"] != name] + [dict(id=name, kind=kind, origin="self", enabled=True, **fields)], KERNEL)
@@ -376,9 +409,10 @@ class Kernel:
         if len(rows) + self.inflight >= budget["max_model_calls"] or tokens >= budget["max_tokens"]: return {"model_calls": len(rows), "tokens": tokens, "budget": budget}
 
     def _wake(self, reasons, listener=False, delta=None):
-        trigger = dict(reasons=reasons, listener=listener, body_tool=self.evolve and not listener, runtime=2,
+        commission = any(r.get("kind") == "commission" for r in reasons)
+        trigger = dict(reasons=reasons, listener=listener, body_tool=self.evolve and not listener and not commission, runtime=2,
                        history_chars=512 if self.evolve else 4096, escalate=self.evolve or bool(self.active) or isinstance(self.model, OpenAICompatModel))
-        if self.paired:
+        if self.paired and not commission:
             project = (first := reasons[0] if reasons else {}).get("project") or first.get("signal", {}).get("project", "proj-default")
             if self.evolve and self.body.exists(SURFACE) and self.body.exists(f"desk/surface/{project}.json"):
                 rows, self.offset = self.body.since("ledger/costs.jsonl", self.offset)
@@ -407,11 +441,16 @@ class Kernel:
         record.update(rules_version=version, segments=segments, context_hash=context_hash(messages), tools=tools,
                       script_sha256=view.files.get("data/assemble.js") if view.script_output or view.assembly_fault else None,
                       assembly_timed_out=(view.assembly_fault or "").startswith("timeout:"))
-        try: result = self._infer(messages, tools, record, "listener" if listener else MIND, delta)
+        route = reasons[0].get("paperRoute") if listener and view.desk else None
+        try:
+            if route: result = paper_turn(self, messages, tools, record, route)
+            else: result = self._infer(messages, tools, record, "listener" if listener else MIND, delta)
         except CancelledError: return False
         except Exception as exc:
             self.auth_failed = getattr(exc, "status_code", getattr(exc, "code", None)) in (401, 403)
             self.events.append("model_error", {"error": type(exc).__name__}, KERNEL)
+            if commission or route and isinstance(exc, (LoginRequired, UsageLimitReached)): raise
+            if route and str(exc) == "budget exhausted": self.events.append("fuse_tripped", self._fuse() or {}, KERNEL)
             return None
         self.call_seq, call_id = self.call_seq + 1, f"{self.call_seq + 1:06d}"
         record.update({k: result[k] for k in ("model", "steps", "prompt_tokens", "completion_tokens")}, call_id=call_id, ts=self.body.clock(),
@@ -419,7 +458,7 @@ class Kernel:
                       response=self.body.blob_put(result["text"].encode(), KERNEL))
         if "driver_input" in result: record["driver_input"] = self.body.blob_put(result["driver_input"].encode(), KERNEL)
         if listener and (signal := result.get(SIGNAL) or next((c["args"] for c in record["tool_calls"] if c["name"] == SIGNAL), None)): record[SIGNAL] = signal
-        if self.paired: record["commit"] = dict(entry=call_id, document=view.files, task=record.get(SIGNAL, record["tool_calls"]))
+        if self.paired and not commission: record["commit"] = dict(entry=call_id, document=view.files, task=record.get(SIGNAL, record["tool_calls"]))
         self.body.write_json(f"calls/{call_id}.json", record, KERNEL)
         self.events.append("model_response", dict(call_id=call_id, text=result["text"], tool_calls=[c["name"] for c in record["tool_calls"]], receipt=sha256(canonical(record))), MIND)
         self._deliver(call_id, result["text"])
@@ -428,7 +467,7 @@ class Kernel:
             order = {k: observed[k] for k in ORDER if k in observed and k != "user"}
             if isinstance(observed["user"], str): order["user"] = observed["user"][:2000]
             self.on_signal(dict(upward_signal=signal, project=origin["project"], call_id=call_id, event=origin["event"], **order))
-        if not view.desk:
+        if not view.desk and not commission:
             if self.body.exists(DIRTY): self.body.write_json(DIRTY, [], KERNEL)
             actions, source = visible_calls(record), reasons[0].get("signal", {}) if reasons else {}
             requested = any("upward_signal" in r.get("signal", {}) or "text" in r for r in reasons)
