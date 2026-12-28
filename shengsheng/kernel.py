@@ -176,7 +176,7 @@ class Kernel:
         self.body.path(path).unlink(missing_ok=True)
         self.body.meter(actor, "write", path, 0, removed=True)
 
-    def _infer(self, messages, tools, snapshot, role=MIND, delta=None, *, model=None):
+    def _infer(self, messages, tools, snapshot, role=MIND, delta=None, *, model=None, flight=None):
         model = model or (self.listener_model if role == "listener" else None) or self.model
         if role == "listener" and isinstance(model, OpenAICompatModel) and not self.listener_model:
             model = OpenAICompatModel(model.api_key, model.base_url, os.getenv("SHENGSHENG_LISTENER_MODEL") or model.name, model.timeout)
@@ -196,6 +196,10 @@ class Kernel:
             self.body.meter(role, "model", model.name, 0, started=steps[-1].pop("started"), **usage)
 
         async def perform():
+            if flight is not None:
+                with self.lock:
+                    if flight.get("cancelled"): raise asyncio.CancelledError
+                    flight["task"] = asyncio.current_task()
             execute = {n: partial(ctx.execute, n) for n in PRIVATE} if trigger.get("body_tool") else {}
             if isinstance(model, OpenAICompatModel):
                 order = trigger["reasons"][0].get("signal", {}) if trigger.get("unified") and trigger["reasons"] else {}
@@ -211,7 +215,9 @@ class Kernel:
 
         try: result = self.wait(perform(), ctx if role == MIND else None)
         finally:
+            if flight is not None: flight.pop("task", None)
             if steps and "started" in steps[-1]: finish(failed=True)
+        if flight and flight.get("cancelled"): raise CancelledError
         return dict(result, model=model.name, steps=steps, actions=ctx.actions)
 
     def pain(self, kind, target, detail, origin="self", **refs):
@@ -408,7 +414,7 @@ class Kernel:
         tokens = sum(r["prompt_tokens"] + r["completion_tokens"] for r in rows)
         if len(rows) + self.inflight >= budget["max_model_calls"] or tokens >= budget["max_tokens"]: return {"model_calls": len(rows), "tokens": tokens, "budget": budget}
 
-    def _wake(self, reasons, listener=False, delta=None):
+    def _wake(self, reasons, listener=False, delta=None, flight=None):
         commission = any(r.get("kind") == "commission" for r in reasons)
         trigger = dict(reasons=reasons, listener=listener, body_tool=self.evolve and not listener and not commission, runtime=2,
                        history_chars=512 if self.evolve else 4096, escalate=self.evolve or bool(self.active) or isinstance(self.model, OpenAICompatModel))
@@ -443,7 +449,7 @@ class Kernel:
                       assembly_timed_out=(view.assembly_fault or "").startswith("timeout:"))
         route = reasons[0].get("paperRoute") if listener and view.desk else None
         try:
-            if route: result = paper_turn(self, messages, tools, record, route)
+            if route: result = paper_turn(self, messages, tools, record, route, delta, flight)
             else: result = self._infer(messages, tools, record, "listener" if listener else MIND, delta)
         except CancelledError: return False
         except Exception as exc:

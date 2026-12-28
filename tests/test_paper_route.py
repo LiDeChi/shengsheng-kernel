@@ -3,10 +3,14 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest.mock import patch
 
 from shengsheng.codex import CodexModel, UsageLimitReached, parse_turn
 from shengsheng.body import sha256
@@ -20,7 +24,7 @@ ANNOTATE = "pangye_annotate_component"
 
 class OfflineKernel(Kernel):
     """Replace only the process boundary with recorded CLI events in a disposable body."""
-    def _infer(self, messages, tools, snapshot, role, delta=None, *, model=None):
+    def _infer(self, messages, tools, snapshot, role, delta=None, *, model=None, flight=None):
         async def run(cwd, names=None, prompt=None):
             if names is None: return
             argv, _, _ = model._command(cwd, names)
@@ -34,7 +38,7 @@ class OfflineKernel(Kernel):
                       dict(type="turn.completed", usage=dict(input_tokens=42, output_tokens=6))]
             return dict(parse_turn("\n".join(map(json.dumps, events)), names), driver_input=prompt)
         model._async_run = run
-        return super()._infer(messages, tools, snapshot, role, delta, model=model)
+        return super()._infer(messages, tools, snapshot, role, delta, model=model, flight=flight)
 
 
 class PaperRouteTest(unittest.TestCase):
@@ -270,6 +274,75 @@ class PaperRouteTest(unittest.TestCase):
         self.assertFalse(self.k.body.glob("data/projects/proj-default/history/*.json"))
         self.assertFalse(self.k.body.exists("data/listener.json"))
 
+    def test_paper_capability_does_not_depend_on_recovery_or_polling(self):
+        ordinary = Desk(self.k)
+        for poll in (True, False):
+            self.assertIs(self.desk.state("proj-default", poll=poll)["studioPaper"], True)
+            self.assertNotIn("studioPaper", self.desk.state("other", poll=poll))
+            self.assertNotIn("studioPaper", ordinary.state("proj-default", poll=poll))
+
+    def test_clarification_is_one_read_only_decision_and_recovery_is_scoped(self):
+        request = dict(self.request, user="做一份", paperView=None)
+        self.k.outputs["paper_auto"] = dict(text="你想做一份什么？", consult=False)
+        result, call = self.call(request)
+        self.assertIn("只用一句自然的问话", self.k.executions[0][1])
+        self.assertEqual((len(self.k.executions), result["toolCalls"], call["paper_prompt_version"]), (1, [], 2))
+        desk = Desk(self.k, studio_paper=True)
+        recovered = desk.state("proj-default", session="one")["lastPaperReply"]
+        self.assertEqual((recovered["requestId"], recovered["sessionId"], recovered["user"], recovered["content"]),
+                         ("r", "one", request["user"], result["content"]))
+        self.assertNotIn("toolCalls", recovered)
+        for project, session in (("proj-default", "two"), ("other", "one"), ("proj-default", None)):
+            self.assertIsNone(desk.state(project, session=session)["lastPaperReply"])
+        self.assertEqual(len(self.k.executions), 1)
+
+    def test_cancel_only_interrupts_one_session_and_never_starts_the_handoff(self):
+        k = self.k
+        k.release.clear()
+        k.outputs["paper_auto"] = dict(text="", consult=True)
+        other = dict(self.request, sessionId="two", paperRoute=dict(agent="auto", model=SMALL))
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.desk.turn, self.request)
+            try:
+                self.assertTrue(k.entered.wait(2))
+                k.entered.clear()
+                second = pool.submit(self.desk.turn, other)
+                self.assertTrue(k.entered.wait(2))
+                with self.desk.lock:
+                    self.assertRaises(DeskError, self.desk.cancel, dict(self.request, mindId="stale"))
+                    self.assertEqual(self.desk.cancel(self.request)["cancelStatus"], "stopped")
+                with self.assertRaisesRegex(DeskError, "TURN_CANCELLED"): first.result(2)
+                self.assertFalse(second.done())
+            finally: k.release.set()
+            self.assertTrue(second.result(2)["consulted"])
+        self.assertEqual([r[0] for r in k.executions], [SOL, SMALL, ASTRA, SMALL])
+        self.assertFalse(self.desk.pending)
+        self.assertFalse(k.inflight)
+        self.assertFalse(replay_all(k)["failed"])
+        self.assertNotIn(("proj-default", "one"), self.desk.recent)
+        self.assertIsNone(self.desk.state("proj-default", session="two")["lastPaperReply"])
+
+    def test_cancel_reaps_the_actual_process_before_acknowledging(self):
+        with tempfile.TemporaryDirectory() as folder:
+            k = Kernel(folder, CodexModel(ASTRA))
+            k.init()
+            desk = Desk(k, studio_paper=True)
+            request = dict(self.request, mindId=desk.mind_id)
+            pid = Path(folder) / "dummy.pid"
+            command = [sys.executable, "-c", "import os,sys,time; open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(10)", str(pid)]
+            with patch.object(CodexModel, "_command", return_value=(command, {}, 12)), ThreadPoolExecutor(1) as pool:
+                running = pool.submit(desk.turn, request)
+                for _ in range(200):
+                    if pid.exists() and pid.stat().st_size: break
+                    time.sleep(.01)
+                self.assertTrue(pid.exists())
+                with desk.lock: desk.cancel(request)
+                self.assertRaises(ProcessLookupError, os.kill, int(pid.read_text()), 0)
+                with self.assertRaisesRegex(DeskError, "TURN_CANCELLED"): running.result(2)
+                self.assertFalse(k.body.glob("calls/*.json"))
+                self.assertFalse(k.body.glob("desk/history/**/*.json"))
+                self.assertFalse(k.running)
+
     def test_loopback_sse_has_exactly_one_final_text_and_owner_is_enforced(self):
         server = make_server(self.k, studio_paper=True)
         server.stopped.set()
@@ -286,9 +359,17 @@ class PaperRouteTest(unittest.TestCase):
             request = dict(self.request, owner="workspace", requestId=agent, paperRoute=route)
             response = post(request)
             self.assertEqual(response.status, 200)
-            delta, done = [json.loads(line[5:]) for line in response.read().splitlines() if line.startswith(b"data:")]
+            *progress, delta, done = [json.loads(line[5:]) for line in response.read().splitlines() if line.startswith(b"data:")]
+            self.assertEqual(progress, [dict(agent=agent, requestId=agent, type="progress", phase=phase, model=model)
+                                        for phase, model in ([("auto", SOL)] if agent == "auto" else [("main", ASTRA), ("reply", SOL)])])
             self.assertEqual(delta, dict(route, type="content_delta", delta=done["payload"]["content"]))
             self.assertEqual(done["type"], "done")
             self.assertEqual(done["payload"]["consulted"], agent=="consult")
         self.assertEqual(post(dict(request, owner="wrong")).status, 403)
+        self.assertEqual(len(self.k.executions), 3)
+        cancel = dict(op="cancel", owner="workspace", projectId="proj-default", sessionId="one", requestId="stop",
+                      mindId=self.desk.mind_id, version=1)
+        self.assertEqual(json.load(post(cancel))["cancelStatus"], "stopped")
+        self.assertEqual(post(dict(request, requestId="stop")).status, 409)
+        self.assertEqual(post(dict(cancel, owner="wrong")).status, 403)
         self.assertEqual(len(self.k.executions), 3)
