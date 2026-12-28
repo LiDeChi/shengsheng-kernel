@@ -5,6 +5,7 @@ from .assembler import SCRIPT, LiveView, assemble, context_hash
 from .body import canonical, sha256
 from .codex import codex_prompt
 from .kernel import offered_tools
+from .paper import replay_paper
 
 ACTOR = "replay"
 
@@ -39,12 +40,14 @@ def replay_call(kernel, call_id, receipts=None, pending=None):
               for s in manifest["segments"] for c in (body.blob_get(s["sha256"], ACTOR).decode(),)]
     tools = manifest["tools"] if authenticated and view.trigger.get("habitat") and not view.trigger.get("studio") else offered_tools(view)
     derived, segments = assemble(*kernel.rules.load(manifest["rules_version"], ACTOR), view, tools)
+    if "paper" in manifest:
+        derived, segments = replay_paper(body, manifest, derived, segments, tools)
     driver, timeout = manifest.get("driver_input"), (view.assembly_fault or "").startswith("timeout:")
     blobs = [view.script_output, manifest.get("response"), *view.files.values()]
     valid = authenticated and (all(sha256(body.blob_get(d, ACTOR)) == d for d in blobs if d) and segments == manifest["segments"]
         and context_hash(derived) == manifest["context_hash"] and (not manifest["script_sha256"] or manifest["script_sha256"] == view.files.get(SCRIPT))
         and manifest.get("assembly_timed_out", timeout) == timeout and tools == manifest.get("tools")
-        and (not driver or body.blob_get(driver, ACTOR).decode() == codex_prompt(derived, tools))
+        and (not driver or body.blob_get(driver, ACTOR).decode() == codex_prompt(derived, None if "paper" in manifest else tools))
         and all(_verify_request(body, name, receipts) for name in steps))
     return dict(call_id=call_id, rules_version=manifest["rules_version"], messages=derived,
                 stored_ok=context_hash(stored) == manifest["context_hash"], derived_ok=bool(valid))

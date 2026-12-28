@@ -131,16 +131,17 @@ def assemble(assembly, params, view, tools=None):
     if view.frozen and "scene" in trigger:
         add("scene", canonical(trigger["scene"]["input"]).decode(), "trigger")
         return messages, segments
-    if trigger.get("unified"):
+    studio = view.desk and trigger.get("listener") and observed().get("studioPaper")
+    if trigger.get("unified") and not studio:
         root = "index/" + trigger["scope"]
         data = {k: trigger.get(k) for k in ("dirty", "feedback", "ledger_summary")} | {
             k: json.loads(view.file(f"{root}/{k}.json") or "{}") for k in ("world", "recent") if not view.frozen or f"{root}/{k}.json" in files}
         if view.desk: add("shared", canonical(data).decode()[:(2200 if "recent" in data else 1800)], "trigger")
-    if view.desk and (memo := observed().get("recall")): add("memory", memo, f"file:{OBSERVATION}#recall")
-    if view.desk and (focus := observed().get("focus")): add("focus", canonical(focus).decode()[:600], f"file:{OBSERVATION}#focus")
+    if view.desk and not studio and (memo := observed().get("recall")): add("memory", memo, f"file:{OBSERVATION}#recall")
+    if view.desk and not studio and (focus := observed().get("focus")): add("focus", canonical(focus).decode()[:600], f"file:{OBSERVATION}#focus")
     if trigger.get("listener"):
         if view.frozen and OBSERVATION in files and (hot := observed().get("hot")): add("paper", canonical(hot).decode(), f"file:{OBSERVATION}#hot")
-        if (preset := view.file(LISTENER)) is not None:
+        if not studio and (preset := view.file(LISTENER)) is not None:
             add("brief", (spec := json.loads(preset)).get("brief", ""), f"file:{LISTENER}", "system")
             for pointer in spec.get("pointers", []) if spec.get("project", trigger["reasons"][0]["project"]) == trigger["reasons"][0]["project"] else []:
                 if not view.frozen: view.body.private(pointer.partition("#")[0])

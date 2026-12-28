@@ -78,3 +78,76 @@ class Synergy(unittest.TestCase):
             other.observe("feedback",dict(kind="annotation",work_id="film"))
             self.assertEqual(other.events.seq,first.events.seq+1)
             self.assertTrue(other.events.verify("desk"))
+
+    def test_paired_commission_keeps_full_request_and_no_ui_context(self):
+        from shengsheng.models import EchoModel
+        k = self.k
+        k.model = EchoModel()
+        request = [{"kind":"commission", "text":"x"*5000+"tail"}]
+        for paired in (False, True):
+            k.paired = paired
+            call = k.wake(request)
+            record = k.body.read_json(f"calls/{call}.json", "test")
+            self.assertNotIn("commit", record)
+            self.assertNotIn("project", record["trigger"])
+            self.assertIsNone(record["tools"])
+            self.assertIn("x"*5000+"tail", k.model.last[0]["content"])
+        self.assertFalse(replay_all(k)["failed"])
+
+    def test_author_partial_commit_recovers_once(self):
+        k = self.k
+        queued = "desk/author.json"
+        path = "data/authors/a/research.json"
+        k.body.write_json(queued, dict(kind="research_planned", author_id="a", source="unit",
+                                      writes={path:"{}", "data/authors/a/selection.json":"{}"}), "kernel")
+        write = k.body.write
+        def interrupt(rel, *args, **kwargs):
+            if rel.endswith("selection.json"):
+                raise OSError("interrupted")
+            return write(rel, *args, **kwargs)
+        k.body.write = interrupt
+        self.assertRaises(OSError, k._finish_author)
+        self.assertTrue(k.body.exists(path))
+        self.assertTrue(k.body.exists(queued))
+        k = Kernel(self.root, None, evolve=True)
+        self.assertFalse(k.body.exists(queued))
+        self.assertTrue(k.body.exists("data/authors/a/selection.json"))
+        self.assertEqual([e["type"] for e in k.events.read("test")].count("research_planned"),1)
+        self.assertFalse(replay_all(k)["failed"])
+
+    def test_automated_feedback_requires_isolation_and_current_acceptance(self):
+        from bridges.studio import _revision, is_isolated
+        k = self.k
+        anchor = "a"*64
+        history = [("v0013", {"data":{}, "hash":anchor})]
+        item = dict(kind="annotation", author_id="test", source="freestyle-paper", input_source="playwright",
+                    text="unit", target="unit", work_id="test", manifest_sha256="b"*64, env_version="v0013", env_event=anchor)
+        path = k.observe("feedback", item)["data"]["path"]
+        self.assertRaisesRegex(ValueError, "isolated", _revision, k, "test", path, history)
+        k.observe("feedback", dict(kind="studio_isolated", author_id="test"))
+        self.assertTrue(is_isolated(k, "test"))
+        self.assertFalse(is_isolated(k, "other"))
+        self.assertRaisesRegex(ValueError, "accepted work", _revision, k, "test", path, history)
+        self.assertRaisesRegex(ValueError, "current", _revision, k, "other", path, history)
+        done = ("v0014", {"data":{"decision":{"source":path}}})
+        self.assertEqual(_revision(k, "test", path, [*history,done]), done)
+        self.assertEqual(k.body.glob("calls/*.json"), [])
+
+    def test_crash_after_expectation_pain_does_not_repeat_it(self):
+        k = self.k
+        change = dict(kind="expectation_miss", author_id="a", source="first", writes={},
+                      decision=dict(source="world/feedback/first.json"))
+        k.body.write_json("desk/author.json", change, "kernel")
+        def interrupt(*args):
+            raise OSError("interrupted")
+        k.events.append = interrupt
+        self.assertRaises(OSError, k._finish_author)
+        self.assertEqual(len(k.body.since("sys/pain.jsonl", 0)[0]), 1)
+        k = Kernel(self.root, None, evolve=True)
+        self.assertEqual(len(k.body.since("sys/pain.jsonl", 0)[0]), 1)
+        self.assertEqual(k.events.read("test")[-1]["type"], "expectation_miss")
+        second = dict(change, source="second", decision=dict(source="world/feedback/second.json"))
+        k.body.write_json("desk/author.json", second, "kernel")
+        k._finish_author()
+        self.assertEqual([r["source"] for r in k.body.since("sys/pain.jsonl", 0)[0]],
+                         [change["decision"]["source"], second["decision"]["source"]])

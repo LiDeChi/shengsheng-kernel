@@ -13,9 +13,23 @@ CONFIG = json.loads(Path(__file__).with_name("codex.schema.json").read_text())
 
 
 class LoginRequired(RuntimeError): code = 401
+class UsageLimitReached(RuntimeError): code = 429
+class CodexRefused(RuntimeError): pass
 
 
-def response_schema(names):
+def _failure(reason):
+    detail = str(reason).lower()
+    if any(x in detail for x in ("usage limit", "rate limit", "rate_limit", "quota", "429")):
+        raise UsageLimitReached("Codex subscription usage limit reached")
+    if any(x in detail for x in ("unauthorized", "401", "not logged in", "token_expired", "sign in again")):
+        raise LoginRequired("Run codex login and select Sign in with ChatGPT")
+    raise CodexRefused("Codex service refused or failed the request")
+
+
+def response_schema(names, decide=False):
+    if decide:
+        return dict(type="object", properties=dict(text=dict(type="string"), consult=dict(type="boolean")),
+                    required=["text", "consult"], additionalProperties=False)
     if not names: return CONFIG["plain"]
     schema = json.loads(json.dumps(CONFIG["with_tools"]))
     schema["properties"]["calls"]["items"]["properties"]["name"]["enum"] = names
@@ -30,13 +44,18 @@ def codex_prompt(messages, tools):
 
 class CodexModel:
     cli = True
-    def __init__(self, model=None): self.name = model or os.environ.get("SHENGSHENG_CODEX_MODEL") or "gpt-6.3-astra"
+    def __init__(self, model=None, *, voice=None):
+        self.name = model or os.environ.get("SHENGSHENG_CODEX_MODEL") or "gpt-6.3-astra"
+        self.voice = voice
 
     def _command(self, cwd, names=None):
         options = dict(cwd=cwd, env={k: os.environ[k] for k in ENV_KEYS if k in os.environ})
         if names is None: return ["codex", "login", "status"], options, 10
-        (schema := Path(cwd) / "response.json").write_text(json.dumps(response_schema(names)), encoding="utf-8")
-        return ["codex", "exec", "--model", self.name, *CONFIG["options"], str(schema), "-"], options, 150
+        (schema := Path(cwd) / "response.json").write_text(json.dumps(response_schema(names, self.voice == "auto")), encoding="utf-8")
+        if self.voice and names: raise ValueError("Voice has no tools")
+        flags = ["-c", 'model_reasoning_effort="low"', "--no-read-memories", "--no-subagents", "--disable", "memories", "--disable", "multi_agent_v2",
+                 "--disable", "browser_use", "--disable", "image_generation", "--disable", "view_image"] if self.voice else []
+        return ["codex", "exec", "--model", self.name, *flags, *CONFIG["options"], str(schema), "-"], options, 150
 
     def _sync(self, cwd, names=None, prompt=None):
         cmd, options, timeout = self._command(cwd, names)
@@ -74,7 +93,7 @@ def _result(code, stdout, stderr, names, prompt):
     if names is None:
         if code or "logged in using chatgpt" not in (stdout + stderr).lower(): raise LoginRequired("Run codex login and select Sign in with ChatGPT")
         return
-    if code: raise RuntimeError("Codex execution failed")
+    if code: _failure(stdout + stderr)
     return dict(parse_turn(stdout, names), driver_input=prompt)
 
 
@@ -84,11 +103,12 @@ def parse_turn(output, names):
         item = event.get("item") or {}
         if event["type"] == "item.completed" and item.get("type") == "agent_message": final = item["text"]
         elif event["type"] == "turn.completed": usage = event["usage"]
-        elif event["type"] == "turn.failed": raise RuntimeError("Codex turn failed")
+        elif event["type"] == "turn.failed" or item.get("type") == "refusal": _failure(event)
     if not final or not usage: raise ValueError("Incomplete Codex turn")
     answer, calls = json.loads(final), []
+    if not isinstance(answer, dict) or set(answer) - {"text", "calls", "consult"}: raise ValueError("Invalid Codex reply")
     for call in answer.get("calls", []):
         if call["name"] not in names: raise ValueError("Unlisted surface tool")
         calls.append({"id": f"call_{len(calls)}", "name": call["name"], "args": ARGUMENTS.validate_json(call["arguments"])})
-    if not isinstance(answer["text"], str) or not (answer["text"].strip() or calls): raise ValueError("Empty Codex reply")
-    return {"text": answer["text"], "tool_calls": calls, "prompt_tokens": int(usage["input_tokens"]), "completion_tokens": int(usage["output_tokens"])}
+    if not isinstance(answer["text"], str) or not (answer["text"].strip() or calls or answer.get("consult") is True): raise ValueError("Empty Codex reply")
+    return {**({"consult": answer["consult"]} if "consult" in answer else {}), "text": answer["text"], "tool_calls": calls, "prompt_tokens": int(usage["input_tokens"]), "completion_tokens": int(usage["output_tokens"])}
