@@ -73,10 +73,14 @@ class CodexModel:
     async def _async_run(self, cwd, names=None, prompt=None):
         cmd, options, timeout = self._command(cwd, names)
         pipe = asyncio.subprocess.PIPE
-        proc = await asyncio.create_subprocess_exec(*cmd, **options, start_new_session=True, stdin=pipe, stdout=pipe, stderr=pipe)
+        # Keep the process handle even if Stop arrives while the OS is spawning it.
+        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+            *cmd, **options, start_new_session=True, stdin=pipe, stdout=pipe, stderr=pipe))
         try:
+            proc = await asyncio.shield(spawn)
             async with asyncio.timeout(timeout): stdout, stderr = await proc.communicate((prompt or "").encode())
         except (TimeoutError, asyncio.CancelledError):
+            proc = await spawn
             with suppress(ProcessLookupError): os.killpg(proc.pid, signal.SIGKILL)
             await proc.wait()
             raise

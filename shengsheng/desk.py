@@ -47,6 +47,7 @@ class Desk:
         kernel._commit()
         if kernel.evolve and not any(t["id"] == "world" for t in self.read(TRIGGERS)): kernel._install("world", "file_changed", glob="world/**/*")
         self.receipts, self.recent, self.cursor, self.stages, self.pending, self.ready = {}, {}, {}, {}, {}, threading.Condition(self.lock)
+        self.cancelled = {}
         for path in self.body.glob("calls/*.json"): self._index(self.read(path))
         if "channels" not in self._channels()[1]: raise ValueError("Desk requires channel rules")
         self.mind_id = self.read(MIND_ID, {}).get("mind_id") or str(uuid.uuid4())
@@ -150,6 +151,22 @@ class Desk:
         require(phase == "draft" or ("manifest_sha256" in job["args"]) == ("manifest_sha256" in delivery))
         require(self.kernel.publish(project, key, [dict(job, args=dict(job["args"], phase=phase, **delivery), status="sealed")], origin=job["args"].get("origin", "human")), 409, "STALE_DELIVERY")
 
+    def last_reply(self, project, session, rules):
+        if not (self.studio_paper and project == "proj-default" and session and rules["history"]["capture"] == "on"): return
+        if not (traces := self.recent.get((project, session))): return
+        trace = traces[0]
+        info, request = trace["manifest"], trace["requestId"]
+        if "consulted" not in info or ((project, session), request) in self.cancelled: return
+        call_id = info["callId"]
+        folder = "desk/history" if session == "default" else f"desk/history/{project}/{sha256(session.encode())}"
+        row = self.read(f"{folder}/{call_id}.json")
+        if not row or row.get("project") != project or row.get("sessionId") != session or not isinstance(row.get("user"), str): return
+        # The host may not have accepted a proposed action. Recover text-only turns.
+        call = self.read(f"calls/{call_id}.json")
+        if call["tool_calls"] or sha256(row["output"].encode()) != call["response"]: return
+        return dict(projectId=project, sessionId=session, requestId=request, at=trace["at"],
+                    startedAt=trace["at"] - round(call["wall_ms"]), user=row["user"], content=row["output"], manifest=info)
+
     def state(self, project, cursor=None, poll=True, session=None):
         (version, params), root, vault = self._channels(), self._desk_state(), list(self.vault())
         share, actions = (desk := self.bucket(root, project))["share"], self._batches(project)
@@ -171,6 +188,8 @@ class Desk:
                     vault=[o for o in vault if o.get("type", o.get("kind")) in ("character", "item")], outbox=updates, cursor=len(actions),
                     mindId=self.mind_id, projectId=project, model=self.kernel.model.name, version=int(version), rules=params["channels"],
                     pending=None, paused=root["paused"], canUndo=bool(desk["undo"]), log=desk["log"][:-21:-1],
+                    **(dict(studioPaper=True) if self.studio_paper and project == "proj-default" else {}),
+                    **(dict(lastPaperReply=self.last_reply(project, session, params["channels"])) if poll and self.studio_paper else {}),
                     traces=self.recent.get((project, session or "default"), []), share=share, sharedIds=[], lastShared=desk["signals"][-4:] if share else [])
 
     def control(self, body, actor="user"):
@@ -261,6 +280,22 @@ class Desk:
     def turn(self, body):
         with self.lock: return self._turn(body)
 
+    def cancel(self, body):
+        require(self.studio_paper and body["projectId"] == "proj-default", 403, "PAPER_UNAVAILABLE")
+        require(body.get("mindId") == self.mind_id, 409, "STALE_MIND")
+        require(all(isinstance(body.get(k), str) and 0 < len(body[k]) <= 256 for k in ("sessionId", "requestId")))
+        key = ((body["projectId"], body["sessionId"]), body["requestId"])
+        # Stop may overtake the turn POST or arrive between inference and the host write.
+        if len(self.cancelled) >= 1024: self.cancelled.pop(next(iter(self.cancelled)))
+        self.cancelled[key] = True
+        if flight := self.pending.get(key):
+            if not flight.get("cancelled"):
+                flight["cancelled"] = True
+                if task := flight.get("task"): task.get_loop().call_soon_threadsafe(task.cancel)
+            self.ready.wait_for(lambda: self.pending.get(key) is not flight)
+        return dict(projectId=body["projectId"], mindId=self.mind_id, sessionId=body["sessionId"],
+                    requestId=body["requestId"], cancelStatus="stopped")
+
     def _turn(self, body, delta=None):
         (_, params), project, request = self._channels(body), body["projectId"], body.get("requestId")
         _check_project(project)
@@ -284,6 +319,7 @@ class Desk:
             require(valid_route(route) and body.get("sessionId"), 400, "INVALID_PAPER_ROUTE")
             observation.update(paperRoute=route, paperView=body.get("paperView"))
         digest, key = sha256(canonical(observation)), ((project, session), request)
+        if studio: require(len(request) <= 256 and key not in self.cancelled, 409, "TURN_CANCELLED")
         signature = (digest, body["version"])
         if flight := self.pending.get(key):
             require(flight["signature"] == signature, 409, "REQUEST_CONFLICT")
@@ -320,9 +356,10 @@ class Desk:
         self.body.write_json(OBSERVATION, observation, DESK)
         self.pending[key] = flight = dict(signature=signature)
         try:
-            try: call_id = self.kernel._wake([reason], listener, delta)
+            try: call_id = self.kernel._wake([reason], listener, delta, flight if studio else None)
             except LoginRequired: raise DeskError(401, "CODEX_LOGIN_REQUIRED")
             except UsageLimitReached: raise DeskError(429, "CODEX_USAGE_LIMIT")
+            require(not flight.get("cancelled"), 409, "TURN_CANCELLED")
             require(call_id is not False, 499, "PREEMPTED")
             require(call_id or self.kernel.events.read(DESK)[-1]["type"] != "fuse_tripped", 409, "BUDGET_EXHAUSTED")
             require(call_id, 502, "DESK_MODEL_UNAVAILABLE")
@@ -369,12 +406,13 @@ def make_server(kernel, port=0, *, studio_paper=False, studio_source="browser"):
             super().server_close()
 
     class Handler(BaseHTTPRequestHandler):
-        timeout, streaming = 10, False
+        timeout, streaming, sent_content = 10, False, False
         def log_message(self, fmt, *args): pass
         def emit(self, text=None, **event): self.reply(200, dict(type="content_delta", delta=text) if text is not None else event, True)
 
         def reply(self, status, payload, stream=False):
             if self.streaming and not stream: return self.emit(type="error", **payload)
+            if stream and payload.get("type") == "content_delta": self.sent_content = True
             if not self.streaming:
                 self.send_response(status)
                 for k, v in (("Content-Type", "text/event-stream; charset=utf-8" if stream else "application/json"), ("Cache-Control", "no-store")): self.send_header(k, v)
@@ -390,7 +428,7 @@ def make_server(kernel, port=0, *, studio_paper=False, studio_source="browser"):
                 require(0 < (length := int(self.headers.get("Content-Length") or 0)) <= LIMIT)
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 op, project, owner = body["op"], body["projectId"], body["owner"]
-                require(op in ("events", "state", "turn", "control", "signal", "pulse", "favorite", "jobs", "seal") and isinstance(owner, str) and owner)
+                require(op in ("events", "state", "turn", "cancel", "control", "signal", "pulse", "favorite", "jobs", "seal") and isinstance(owner, str) and owner)
                 require("paperRoute" not in body or op == "turn", 400, "INVALID_PAPER_ROUTE")
                 _check_project(project)
                 with desk.lock:
@@ -403,11 +441,12 @@ def make_server(kernel, port=0, *, studio_paper=False, studio_source="browser"):
                         require(type(c := body.get("cursor", 0)) is int and c >= 0)
                         payload = dict(head, outbox=(rows := desk.batches[project][c:c + 16]), cursor=c + len(rows))
                     elif op == "jobs": payload = dict(head, jobs=desk.jobs(project))
+                    elif op == "cancel": payload = desk.cancel(body)
                     elif op == "seal": payload = dict(ok=True)
                     elif op == "turn": payload = desk._turn(body, self.emit)
                     elif op != "pulse": payload = desk.state(project, body.get("cursor"), op == "state", body.get("sessionId"))
                 if op != "turn": return self.reply(200, pulse_payload(ROOT) if op == "pulse" else payload)
-                if not self.streaming:
+                if not self.sent_content:
                     route = {k: payload[k] for k in ("agent", "model")} if "consulted" in payload else {}
                     self.emit(type="content_delta", delta=payload["content"], **route)
                 self.emit(type="done", payload=payload)
