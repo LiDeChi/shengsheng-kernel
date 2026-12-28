@@ -11,15 +11,12 @@ GENESIS = "0" * 64
 class EventLog:
     def __init__(self, body):
         self.body = body
-        path = body.path(LOG)
-        raw = path.read_bytes() if path.exists() else b""
+        raw = path.read_bytes() if (path := body.path(LOG)).exists() else b""
         self.seq = raw.count(b"\n") + int(bool(raw) and not raw.endswith(b"\n"))
         self._last = json.loads(raw.removesuffix(b"\n").rsplit(b"\n", 1)[-1])["hash"] if raw else GENESIS
 
     def append(self, kind, data, actor, origin=None):
-        origin = resolve_origin(actor, origin)
-        event = {"seq": self.seq + 1, "ts": self.body.clock(), "type": kind,
-                 "data": data, "prev": self._last, "origin": origin}
+        event = dict(seq=self.seq+1, ts=self.body.clock(), type=kind, data=data, prev=self._last, origin=resolve_origin(actor, origin))
         event["hash"] = sha256(canonical(event))
         self.body.append(LOG, canonical(event) + b"\n", KERNEL)
         self.seq, self._last = event["seq"], event["hash"]

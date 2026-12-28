@@ -1,14 +1,13 @@
 """Wake scheduling, guard rails and the wake -> assemble -> model -> record cycle."""
 
-import asyncio, json, os, threading, uuid
+import asyncio, json, os, re, threading, uuid
 from concurrent.futures import CancelledError
 from functools import cache, partial
 from pathlib import Path
-from urllib.parse import quote
 
 from .assembler import ledger_totals, LiveView, OBSERVATION, assemble, context_hash
 from .body import DESIGNER, KERNEL, Body, BodyError, canonical, cap_hot_json, count_lines, sha256
-from .sandbox import SandboxFault, prewarm, run_signal_script
+from .sandbox import prewarm, run_signal_script
 from .contracts import PROTECTED_DIRS
 from .codex import codex_prompt
 from .models import OpenAICompatModel, count_prompt
@@ -35,11 +34,6 @@ def split_actions(actions):
     return dict(toolCalls=[a for a in actions if a["name"] != "pangye_move_desk"], deskActions=[a for a in actions if a["name"] == "pangye_move_desk"])
 
 
-def _world_key(name):
-    s = quote(str(name), safe="-_!~*'()")
-    return "/".join(s[i:i + 150] for i in range(0, len(s), 150))
-
-
 def visible_calls(call):
     allowed = {t["function"]["name"] for t in call["tools"] or []} - PRIVATE.keys() - {SIGNAL}
     return [dict(c, status="done") for c in call["tool_calls"] if c["name"] in allowed]
@@ -47,6 +41,7 @@ def visible_calls(call):
 
 def offered_tools(view):
     t = view.trigger
+    if any(r.get("kind") == "commission" for r in t["reasons"]): return None
     if view.frozen and "scene" in t: return [t["scene"]["tool"]]
     path = OBSERVATION if view.desk else t.get("surface")
     if not view.desk and t.get("unified") and json.loads(view.file(SURFACE) or "{}").get("project") == t["scope"]: path = SURFACE
@@ -84,8 +79,8 @@ def _model_loop():
 
 class Kernel:
 
-    def __init__(self, root, model, clock=None, evolve=False):
-        self.body, self.events = (body := Body(root, clock)), EventLog(body)
+    def __init__(self, root, model, clock=None, evolve=False, *, exclusive=False):
+        self.body, self.events = (body := Body(root, clock, exclusive)), EventLog(body)
         self.rules, self.model, self.evolve, self.lock = Rules(body, self.events), model, evolve, threading.Lock()
         self.active, self.listener_model, self.transport, self.running, self.inflight = None, None, None, set(), 0
         self.paired = self.signal_intercepted = self.signal_wake = False
@@ -97,6 +92,29 @@ class Kernel:
         with self.lock: return Tools(self).body_run_process(template_path, params, output_path)
     def world_fetch(self, url, slug):
         with self.lock: return Tools(self).world_fetch(url, slug)
+
+    def observe(self, channel, data, project="proj-default"):
+        if not self.evolve or not data.get("kind") or channel not in ("search", "feedback") or not re.fullmatch(r"[\w-]{1,80}", project): raise ValueError("invalid world destination")
+        with self.lock:
+            raw = canonical(dict(data, origin="env", project=project, observed_at=self.body.clock()))
+            path = f"world/{channel}/{(digest := self.body.blob_put(raw, KERNEL))}.json"
+            event = self.archive("world_signal", dict(kind="world_signal", path=path, request=digest), info=dict(kind=data["kind"], project=project))
+            self.body.write(path, raw, KERNEL)
+            self.on_signal(dict(trigger="world", kind="file_changed", address="file:" + path, last_seq=self.body.ledger_seq, signal=dict(project=project)), queue=False)
+            if not self.signal_wake: raise BodyError("unprojected observation")
+        if data["kind"] == "creator_csv" and data.get("eligible"): self.commission("feedback", data["author_id"], feedback=path)
+        return event
+
+    def commission(self, phase, author_id, **inputs):
+        if not self.model or "carbon" in self.model.name.lower() or os.getenv("ENABLE_BILLABLE_GCP_API", "false") != "false": raise BodyError("non-billable model required")
+        with self.lock:
+            run = partial(self._local, "data/habitat/author.js")
+            request = dict(phase=phase, author_id=author_id, inputs=inputs)
+            if self.active or not (call := self._wake([dict(kind="commission", text=run(request)["prompt"])])): raise BodyError("commission unavailable")
+            result = run(dict(request, answer=json.loads(self.body.read(f"outbox/{call}.txt", KERNEL)), call=call))
+            for path, text in result["writes"].items(): self.artifact("facts", path, text.encode(), MIND, source=call)
+            if result["kind"] == "expectation_miss": self.pain(result["kind"], author_id, result["decision"], "env")
+            return self.events.append(result["kind"], dict(author_id=author_id, source=call, paths=list(result["writes"]), decision=result.get("decision")), MIND)
     def preempt(self):
         for flight in self.running: flight.cancel()
     def _triggers(self): return self.body.read_json(TRIGGERS, KERNEL, [])
@@ -115,18 +133,16 @@ class Kernel:
             self.running.remove(flight)
             if primary: self.active = None
 
-    def archive(self, kind, entry, actor=KERNEL):
+    def archive(self, kind, entry, actor=KERNEL, *, info=None):
         self.body.write_json(f"calls/requests/{(name := uuid.uuid4().hex)}.json", entry, KERNEL)
-        self.events.append(kind, dict(call_id=name, receipt=sha256(canonical(entry)), path=entry.get("path")), actor)
-        return name
+        return self.events.append(kind, dict(info or {}, call_id=name, receipt=sha256(canonical(entry)), path=entry.get("path")), actor)
 
     def artifact(self, kind, path, data, actor, **fields):
         self.body.private(path)
         self.archive(kind, dict(kind=kind, path=path, request=self.body.blob_put(data, KERNEL) if data is not None else None, **fields), actor)
-        if data is not None: self.body.write(path, data, actor)
-        else:
-            self.body.path(path).unlink(missing_ok=True)
-            self.body.meter(actor, "write", path, 0, removed=True)
+        if data is not None: return self.body.write(path, data, actor)
+        self.body.path(path).unlink(missing_ok=True)
+        self.body.meter(actor, "write", path, 0, removed=True)
 
     def _infer(self, messages, tools, snapshot, role=MIND, delta=None):
         model = (self.listener_model or self.model) if role == "listener" else self.model
@@ -139,7 +155,7 @@ class Kernel:
                 if payload is None: return finish(prompt_tokens=prompt, completion_tokens=completion)
                 if self._fuse(): raise RuntimeError("budget exhausted")
                 entry = dict(snapshot, role=role, model=model.name, request=self.body.blob_put(canonical(payload), KERNEL), tool_reads=ctx.reads)
-                steps.append(dict(id=self.archive("model_request", entry), started=self.body.timer()))
+                steps.append(dict(id=self.archive("model_request", entry)["data"]["call_id"], started=self.body.timer()))
                 self.inflight += 1
 
         def finish(**usage):
@@ -199,37 +215,9 @@ class Kernel:
         self.events.append("queued", signal, KERNEL)
 
     def _local(self, path, signal, state=None):
-        read, inputs = partial(self.body.read, actor="sandbox"), {}
-        preload = {p for p in DEFAULTS["local_inputs"] if p in (code := read(path).decode())}
-        if p := signal.get("project") or (signal.get("signal") or {}).get("project"):
-            if signal.get("trigger") == "world" and (addr := signal.get("address", "")).startswith("file:"):
-                preload = {"data/habitat/world.js", f"index/{p}/world.json", (src := addr[5:])}
-                if self.body.exists(src):
-                    inputs[src] = (raw := read(src).decode(errors="replace"))
-                    try: data = json.loads(raw.strip())
-                    except ValueError: data = {"text": raw.strip()[-320:]}
-                    rows = data["facts"] if isinstance(data, dict) and isinstance(data.get("facts"), list) else data
-                    for row in (rows[-8:] if isinstance(rows, list) else [rows] if isinstance(rows, dict) else []):
-                        if isinstance(row, dict):
-                            ent = _world_key(str(row.get("entity") or row.get("id") or src)[:160])
-                            attrs = [row["attribute"]] if row.get("attribute") else [k for k in list(row)[:8] if k not in ("timestamp", "mtime", "updated_at", "id", "entity")]
-                            preload.update(f"index/{p}/facts/{ent}/{_world_key(str(a)[:80])}.json" for a in attrs)
-            else:
-                preload.update((f"index/{p}/world.json", f"index/{p}/recent.json"))
-                if path.endswith("deliver.js"):
-                    ids = ({"studio-app"} if not signal.get("requested") else set()) | {a["stageId"] for act in signal.get("actions") or () if (a := act.get("args") or {}).get("stageId")}
-                    for a in (act.get("args") or {} for act in signal.get("actions") or ()):
-                        if rid := a.get("resident_id"): preload.update((f"index/{p}/works/resident-{rid}.json", f"data/souls/{p}/{rid}.json"))
-                        preload.update(f"data/souls/{p}/{o['object_id']}.json" for o in a.get("objects") or () if o.get("object_id"))
-                    for sid in ids:
-                        preload.update((s := f"index/{p}/works/stage-{sid}.json", f"data/souls/{p}/{sid}.json"))
-                        if not self.body.exists(s): preload.add(f"data/works/{p}/{sid}.json")
-                elif tid := (signal.get("reading") or {}).get("target_id"): preload.add(f"data/souls/{p}/{tid}.json")
-        for rel in preload - inputs.keys(): inputs[rel] = read(rel).decode() if self.body.exists(rel) else None
-        for attempt in range(3):
-            try: return run_signal_script(code, signal, state, lambda p: read(p) if self.body.exists(p) else None, body=self.body, inputs=inputs)
-            except SandboxFault as exc:
-                if attempt == 2 or exc.kind != "timeout" or (Path(__file__).with_name("seed") / path[5:]).read_text() != code: raise
+        # Let the active script decide which fact slots and author documents it needs.
+        def read(p): return self.body.read(p, "sandbox") if self.body.exists(p) else None
+        return run_signal_script(read(path).decode(), signal, state, read, body=self.body)
 
     def on_signal(self, signal, *, queue=True):
         self.signal_intercepted = self.signal_wake = False
@@ -346,6 +334,7 @@ class Kernel:
             elif kind == "file_changed":
                 previous, state["files"][key] = state["files"].get(key, {} if key == "world" else None), (current := {})
                 for rel in self.body.glob(t["glob"]):
+                    if key == "world" and re.fullmatch(r"world/(search|feedback)/[a-f0-9]{64}\.json", rel) and self.body.exists("blobs/" + Path(rel).stem): continue
                     if rel.partition("/")[0] not in PROTECTED_DIRS: current[rel] = [(st := self.body.path(rel).stat()).st_mtime_ns, st.st_size]
                 marks = [dict(trigger=key, kind=kind, address=f"file:{p}") for p in sorted(current.keys() | previous.keys() if previous is not None else ()) if current.get(p) != previous.get(p)]
             else: continue

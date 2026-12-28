@@ -157,6 +157,7 @@ def assemble(assembly, params, view, tools=None):
 
     for step in resolved_steps(assembly, params):
         kind, name, audit = step["source"], step["id"], None
+        if kind != "trigger" and any(r.get("kind") == "commission" for r in trigger["reasons"]): continue
         if trigger.get("listener") and step.get("path") != OBSERVATION: continue
         if view.desk and (kind == "log_tail" or name == "dirty") or not view.desk and kind in ("channels", "json_field"): continue
         if kind == "log_tail": text, address = _log_tail(step, view)

@@ -18,6 +18,7 @@ from urllib.request import urlretrieve
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from shengsheng.codex import CodexModel
 from shengsheng.kernel import KERNEL, WAKE_STATE, Kernel
 from shengsheng.memory import recall
 from shengsheng.models import OpenAICompatModel
@@ -68,7 +69,8 @@ def retrieve(question, sessions, dates):
 
 
 def ask(folder, prompt, model):
-    kernel = Kernel(folder, OpenAICompatModel(model=model))
+    driver = CodexModel(model[6:]) if model.startswith('codex:') else OpenAICompatModel(model=model)
+    kernel = Kernel(folder, driver)
     kernel.init()
     kernel.say(prompt)
     call = kernel.tick()
@@ -83,7 +85,10 @@ def ask(folder, prompt, model):
     record = json.loads((folder / f"calls/{call}.json").read_text())
     if record["assembly_fault"] or record["prompt_tokens"] <= 0:
         raise RuntimeError(f"Unmeasured prompt in {folder}")
-    return (folder / f"outbox/{call}.txt").read_text().strip(), record["prompt_tokens"]
+    reply = (folder / f"outbox/{call}.txt").read_text().strip()
+    if "individual quota reached" in reply.lower():
+        raise RuntimeError("provider quota reached")
+    return reply, record["prompt_tokens"]
 
 
 def verdict(raw):

@@ -32,6 +32,11 @@
   let data
   try {data=JSON.parse(text)} catch {data={text:text.slice(-320)}}
   if(data?.noise===true || data?.priority==='low') return {wake:false}
+  if(data?.origin==='env' && /^world\/(search|feedback)\//.test(path)){
+    const item=data.work_id||data.author_id||p
+    update(item,data.kind,json({ref:path,value:data.value??data.quote??data.readback_summary?.platforms??data.action}))
+    data=data.facts||[]
+  }
   if(Array.isArray(data?.facts)) data=data.facts
   for(const row of (Array.isArray(data)?data:[data]).slice(-8)){
     const name=row?.entity||row?.id||path

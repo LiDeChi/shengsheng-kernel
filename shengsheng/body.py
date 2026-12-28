@@ -1,6 +1,6 @@
 """The body: a directory that holds all of the agent's state. Every read and write is metered."""
 
-import hashlib, json, os, struct, time
+import fcntl, hashlib, json, os, struct, time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -29,25 +29,15 @@ def canonical(obj): return json.dumps(obj, ensure_ascii=False, allow_nan=False, 
 
 def cap_hot_json(obj, limit=HOT_MAX_BYTES, window=HOT_MAX_ITEMS):
     """Enforce bounded ring windows (<=16 pointers) and UTF-8 byte ceiling (<=16KB) without breaking JSON."""
-    is_ring = lambda d, k: k in RING_MAPS or all(x.startswith(("p:", ":")) for x in d)
     def trim(v, k=None):
         if isinstance(v, list): return [trim(x) for x in (v[:window] if k == "saved" else v[-window:])]
-        if isinstance(v, dict): return {x: trim(y, x) for x, y in (list(v.items())[-window:] if len(v) > window and is_ring(v, k) else v.items())}
-        return v
-    data = trim(obj)
-    while len(canonical(data)) > limit:
-        cand = []
-        def walk(x, k=None):
-            if isinstance(x, list) and len(x) > 1: cand.append((0, len(x), x, k == "saved"))
-            elif isinstance(x, dict) and len(x) > 1 and is_ring(x, k): cand.append((0, len(x), x, None))
-            for key, v in (enumerate(x) if isinstance(x, list) else x.items() if isinstance(x, dict) else ()):
-                if isinstance(v, str) and len(v) > 8: cand.append((1, len(v), x, key))
-                else: walk(v, key if isinstance(x, dict) else None)
-        walk(data)
-        if not cand: break
-        kind, _, box, key = min(cand, key=lambda c: (c[0], -c[1]))
-        if kind: box[key] = box[key][:max(1, len(box[key]) // 2)]
-        else: box.pop() if key else box.pop(0) if isinstance(box, list) else box.pop(next(iter(box)))
+        if isinstance(v, dict): return {x: trim(v[x], x) for x in (list(v)[-window:] if k in RING_MAPS or all(i.startswith(("p:", ":")) for i in v) else v)}
+        return v[:chars] if isinstance(v, str) else v
+    chars = limit
+    while len(canonical(data := trim(obj))) > limit:
+        if window > 1: window -= 1
+        elif chars > 1: chars //= 2
+        else: raise BodyError("hot index keys exceed budget")
     return data
 
 
@@ -60,9 +50,12 @@ def count_lines(path):
 
 
 class Body:
-    def __init__(self, root, clock=None):
+    def __init__(self, root, clock=None, exclusive=False):
         self.root, self.clock = Path(root).resolve(), clock or time.time
         self.root.mkdir(parents=True, exist_ok=True)
+        if exclusive or (self.root / ".writer.lock").exists():
+            self.writer = self.path(".writer.lock").open("ab")
+            fcntl.flock(self.writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for tmp in self.root.rglob("*.tmp"):
             if tmp.is_file() or tmp.is_symlink(): tmp.unlink(missing_ok=True)
         self.ledger_seq, self._window_cache = count_lines(self.root / LEDGER), (None, 0, None, [])
@@ -72,8 +65,7 @@ class Body:
         if not p.is_relative_to(self.root): raise BodyError(f"path escapes body: {rel}")
         return p
 
-    @staticmethod
-    def timer(): return time.perf_counter_ns(), time.process_time_ns()
+    def timer(self): return time.perf_counter_ns(), time.process_time_ns()
 
     def meter(self, actor, op, rel, nbytes, origin=None, started=None, **extra):
         row = {"seq": self.ledger_seq + 1, "ts": self.clock(), "actor": actor, "origin": resolve_origin(actor, origin),

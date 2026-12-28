@@ -10,7 +10,6 @@ from .body import canonical
 from .contracts import SANDBOX_MAX_MEM_BYTES, SANDBOX_MAX_WALL_MS, SANDBOX_WRITABLE_PREFIXES, SignalOutcome
 
 _worker, _lock = None, Lock()
-_wire = lambda obj: json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 class SandboxFault(Exception):
@@ -32,7 +31,7 @@ def _serve(pipe):
             ctx.set_memory_limit(SANDBOX_MAX_MEM_BYTES)
             ctx.eval("delete globalThis.Date; delete Math.random")
             def call(name, *args):
-                pipe.send_bytes(_wire([name, args, None]))
+                pipe.send_bytes(canonical([name, args, None]))
                 return ctx.parse_json(pipe.recv_bytes().decode())
             for name in names: ctx.add_callable(name, lambda *args, key=name: call(key, *args))
             ctx.set("__in", ctx.parse_json(raw_inputs))
@@ -41,7 +40,7 @@ def _serve(pipe):
                      "const _fn=globalThis[k]; globalThis[k]=(...a)=>a.length===1&&Object.prototype.hasOwnProperty.call(snapshot,a[0])?snapshot[a[0]]:_fn(...a)}")
             reply = ["result", ctx.eval(f"JSON.stringify((function(){{\n{code}\n}})())")]
         except Exception as exc: reply = ["memory" if "out of memory" in str(exc) else "runtime", str(exc)]
-        pipe.send_bytes(_wire([*reply, (process_time() - start) * 1000]))
+        pipe.send_bytes(canonical([*reply, (process_time() - start) * 1000]))
 
 
 @atexit.register
@@ -50,9 +49,7 @@ def _stop():
     if _worker:
         proc, pipe = _worker
         _worker = None
-        proc.kill()
-        pipe.close()
-        proc.wait()
+        with proc, pipe: proc.kill()
 
 
 def _start():
@@ -80,7 +77,7 @@ def _execute(code, inputs, readers, usage):
     with _lock:
         pipe, deadline = _start(), monotonic() + SANDBOX_MAX_WALL_MS / 1000
         try:
-            pipe.send_bytes(_wire([code, json.dumps(inputs, ensure_ascii=False, sort_keys=True, separators=(",", ":")), list(readers)]))
+            pipe.send_bytes(canonical([code, json.dumps(inputs, ensure_ascii=False, sort_keys=True, separators=(",", ":")), list(readers)]))
             while monotonic() < deadline and pipe.poll(max(0, deadline - monotonic())):
                 name, value, cpu = json.loads(pipe.recv_bytes(SANDBOX_MAX_MEM_BYTES * 2))
                 if monotonic() >= deadline: break
@@ -88,7 +85,7 @@ def _execute(code, inputs, readers, usage):
                     usage["cpu_ms"] = cpu
                     return name, value
                 data = readers[name](*value)
-                if monotonic() < deadline: pipe.send_bytes(_wire(data.decode() if isinstance(data, bytes) else data))
+                if monotonic() < deadline: pipe.send_bytes(canonical(data.decode() if isinstance(data, bytes) else data))
         finally:
             if "cpu_ms" not in usage: _stop()
         raise SandboxFault("timeout", f"{SANDBOX_MAX_WALL_MS}ms")
