@@ -116,12 +116,13 @@ def _run(code, inputs, readers, body):
         result = json.loads(value)
         canonical(result)
         if "trigger" in inputs:
-            if not isinstance(result, list) or not result:
+            if not isinstance(result, list) or not result and "step_path" not in inputs:
                 raise ValueError("expected messages")
             for message in result:
-                if set(message) != {"role", "content"}:
-                    raise ValueError("expected role and content")
-                if not isinstance(message["content"], str) or message["role"] not in ("system", "user", "assistant"):
+                if isinstance(message, str) and "step_ids" in inputs:
+                    continue
+                if (not isinstance(message, dict) or set(message) != {"role", "content"} or
+                        not isinstance(message["content"], str) or message["role"] not in ("system", "user", "assistant")):
                     raise ValueError("invalid message")
         else:
             for path, text in result.get("writes", {}).items():
@@ -137,7 +138,7 @@ def _run(code, inputs, readers, body):
         raise SandboxFault("runtime", str(exc)) from exc
     finally:
         if body is not None:
-            body.meter("sandbox", "sandbox", next(iter(inputs)), len(code.encode()),
+            body.meter("sandbox", "sandbox", inputs.get("step_path", next(iter(inputs))), len(code.encode()),
                        failed=failed, wall_ms=(monotonic() - start) * 1000, **usage)
 
 
@@ -147,10 +148,11 @@ def run_signal_script(code, signal, state, read_fn, *, body=None) -> SignalOutco
     return _run(code, {"signal": signal, "state": state}, {"read": read_fn}, body)
 
 
-def run_assemble_script(code, trigger, view) -> list[dict]:
-    readers = {"view_file": view.file, "view_events": lambda n: view.events()[-n:] if n > 0 else [],
-               "view_ledger": view.ledger}
-    return _run(code, {"trigger": trigger}, readers, getattr(view, "body", None))
+def run_assemble_script(code, trigger, view, source=None, **inputs) -> list[dict | str]:
+    readers = dict(view_file=view.file, view_events=lambda n: view.events()[-n:] if n > 0 else [], view_ledger=view.ledger)
+    if source:
+        readers["view_source"] = source
+    return _run(code, {"trigger": trigger, **inputs}, readers, getattr(view, "body", None))
 
 
 if __name__ == "__main__":

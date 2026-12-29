@@ -7,7 +7,7 @@ import uuid
 from functools import cache
 from pathlib import Path
 
-from .assembler import LiveView, OBSERVATION, assemble, context_hash
+from .assembler import LiveView, OBSERVATION, SCRIPT, assemble, context_hash
 from .body import DESIGNER, KERNEL, Body, BodyError, canonical, count_lines, sha256
 from .sandbox import prewarm, run_signal_script
 from .contracts import PROTECTED_DIRS, SANDBOX_WRITABLE_PREFIXES
@@ -15,12 +15,10 @@ from .events import EventLog
 from .rules import CHANNELS, Rules
 
 MIND = "mind"
-TRIGGERS = "wake/triggers.json"
-WAKE_STATE = "wake/state.json"
-DIRTY = "wake/dirty.json"
+TRIGGERS, WAKE_STATE, DIRTY = "wake/triggers.json", "wake/state.json", "wake/dirty.json"
 GUARD = "meta/guard.json"
 DEFAULTS = json.loads(Path(__file__).with_name("defaults.json").read_text())
-DEFAULT_ASSEMBLY = DEFAULTS["assembly"]
+DEFAULT_ASSEMBLY, DEFAULT_IDENTITY = DEFAULTS["assembly"], DEFAULTS["identity"]
 DEFAULT_PARAMS = dict(recent_events_n=20, channels={name: DEFAULTS["channel"].copy() for name in CHANNELS})
 DEFAULT_PARAMS["channels"]["history"].update(DEFAULTS["history"])
 BODY_TOOL = DEFAULTS["body_tool"]
@@ -30,13 +28,6 @@ BODY = BODY_TOOL["function"]["name"]
 def offered_tools(view):
     tools = json.loads(view.file(OBSERVATION)).get("surfaceTools") if view.desk else None
     return [*(tools or []), BODY_TOOL] if view.trigger.get("body_tool") else tools or None
-
-
-DEFAULT_IDENTITY = ("你是生生的心智。正文独立交付。如有身体工具，writes按路径写文本，next_timer_s为秒。"
-                    "data/on_signal.js与data/assemble.js均为无参JS函数体，须写return。"
-                    "前者全局signal,state,read，返回{state,writes}，写data/emit.txt即交付。"
-                    "后者全局trigger,view_file,view_events,view_ledger，返回模型输入[{role,content}]。"
-                    "desk/current.json为当前请求，desk/history/<call_id>.json存输入与产物。")
 
 
 def split_pending(reasons, limit):
@@ -69,8 +60,7 @@ class Kernel:
         self.events = EventLog(self.body)
         self.rules = Rules(self.body, self.events)
         self.model, self.evolve = model, evolve
-        self.lock = threading.Lock()
-        self.active = None
+        self.lock, self.active = threading.Lock(), None
         self.paired = self.signal_intercepted = self.signal_wake = False
         if evolve:
             prewarm()
@@ -167,7 +157,8 @@ class Kernel:
     def _checked(self, action):
         for path, text in action.get("writes", {}).items():
             self._private(path)
-            if not isinstance(text, str) or (path in ("data/on_signal.js", "data/assemble.js") and len(text.encode()) > 4096):
+            script = path in ("data/on_signal.js", SCRIPT) or path.startswith("data/assembly/") and path.endswith(".js")
+            if not isinstance(text, str) or script and len(text.encode()) > 4096:
                 raise ValueError("invalid body text")
         return action
 
@@ -211,11 +202,21 @@ class Kernel:
         self.body.write(path, text.encode(), KERNEL)
         return path
 
+    def _seed_script(self):
+        package = Path(__file__).parent
+        if self.body.exists(SCRIPT) and sha256(self.body.read(SCRIPT, KERNEL)) != "0882c11a47fde30791985f7daf2bb5afa31d3aa4df29a3de3a3ad35d567ef566":
+            return
+        for file in (package / "assembly").glob("*.js"):
+            if not self.body.exists(path := f"data/assembly/{file.name}"):
+                self.body.write(path, file.read_bytes(), DESIGNER)
+        self.body.write(SCRIPT, (package / "assemble.js").read_bytes(), DESIGNER)
+
     def init(self):
         if self.body.exists(GUARD):
             raise BodyError("body already initialised")
         self.body.write_json(GUARD, DEFAULTS["guard"], DESIGNER)
         self.body.write("data/identity.md", DEFAULT_IDENTITY.encode(), DESIGNER)
+        self._seed_script()
         self.body.write_json(TRIGGERS, DEFAULTS["triggers"], DESIGNER)
         self.rules.commit(DEFAULT_ASSEMBLY, DEFAULT_PARAMS, DESIGNER)
 
@@ -347,6 +348,7 @@ class Kernel:
         started, version = self.body.timer(), self.rules.head(KERNEL)
         view = LiveView(self.body, self.events, trigger)
         try:
+            self._seed_script()
             tools = offered_tools(view)
             messages, segments = assemble(*self.rules.load(version, KERNEL), view, tools)
         except Exception as exc:
@@ -357,7 +359,7 @@ class Kernel:
         record = dict(trigger=trigger, log_seq=view.log_seq, ledger_seq=view.ledger_seq, files=view.files,
                       rules_version=version, segments=segments, context_hash=context_hash(messages), tools=tools,
                       script_sha256=view.script_sha256, accounting_version=view.accounting_version, note_paths=view.note_paths,
-                      script_output=view.script_output, assembly_fault=view.assembly_fault,
+                      script_output=view.script_output, step_runs=view.step_runs, assembly_fault=view.assembly_fault,
                       assembly_timed_out=(view.assembly_fault or "").startswith("timeout:"))
         try:
             result = self._infer(messages, tools, reasons[0] if reasons else {}, record)

@@ -1,7 +1,7 @@
 """Validate recorded turns, including tool continuations, without contacting a provider."""
 import json
 
-from .assembler import LiveView, assemble, context_hash
+from .assembler import LiveView, SCRIPT, assemble, context_hash
 from .body import canonical, sha256
 from .codex import codex_prompt
 from .kernel import offered_tools
@@ -34,7 +34,7 @@ def replay_call(kernel, call_id, receipts=None, pending=None):
     steps = [step["id"] for step in manifest.get("steps", [])]
     if pending is not None:
         pending.difference_update([call_id, *steps])
-    snap = manifest if authenticated else dict(manifest, assembly_fault=None, script_output=None, context_hash=None)
+    snap = manifest if authenticated else dict(manifest, assembly_fault=None, script_output=None, step_runs={}, context_hash=None)
     view = LiveView(body, kernel.events, manifest["trigger"], snap)
     stored = []
     for segment in manifest["segments"]:
@@ -48,7 +48,7 @@ def replay_call(kernel, call_id, receipts=None, pending=None):
     valid = (authenticated or "body_tool" not in manifest["trigger"]) and (
         all(sha256(body.blob_get(d, ACTOR)) == d for d in blobs if d) and
         segments == manifest["segments"] and context_hash(derived) == manifest["context_hash"]
-        and (not view.script_sha256 or view.script_sha256 == segments[0]["sources"][0]["sha256"])
+        and (manifest.get("script_sha256", view.files.get(SCRIPT)) == view.script_sha256)
         and manifest.get("assembly_timed_out", timeout) == timeout and tools == manifest.get("tools")
         and (not driver or body.blob_get(driver, ACTOR).decode() == codex_prompt(derived, tools))
         and all(_verify_request(body, name, receipts) for name in steps))

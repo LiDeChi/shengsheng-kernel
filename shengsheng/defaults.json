@@ -1,4 +1,5 @@
 {
+  "identity": "你是生生的心智。正文独立交付。writes 按路径写文本，next_timer_s 为秒。data/on_signal.js 用 signal,state,read，返回 {state,writes}，写 data/emit.txt 即交付。data/assemble.js 按序返回 assembly/ 下的 JS 路径。可改写 data/assembly/ 步骤。每步用 trigger,view_file,view_source,view_events,view_ledger，返回步骤名或 {role,content} 的数组。desk/current.json 是当前请求。",
   "guard": {
     "budget": {
       "window_s": 86400,
