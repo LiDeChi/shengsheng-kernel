@@ -1,115 +1,68 @@
 """Versioned context-assembly rules. Mechanism (assembly.json) and values (params.json) are separate files."""
 
 import json
+from pathlib import Path
+
+from jsonschema import Draft202012Validator, ValidationError, validators
 
 from .body import KERNEL, BodyError
 
 HEAD = "rules/HEAD"
-SOURCES = {
-    "file": {"path"},
-    "log_tail": {"n"},
-    "ledger_summary": set(),
-    "trigger": set(),
-    "json_field": {"path", "field"},
-    "channels": {"path", "rules"},
-}
-CHANNELS = ("history", "memory", "workspace", "environment", "interactions", "component", "tools")
-CHANNEL_FIELDS = {
-    "capture": ("on", "off"),
-    "delivery": ("full", "brief", "count", "off"),
-    "order": ("newest", "oldest"),
-    "placement": ("first", "last"),
-    "window": 64,
-    "minimum": 100,
-    "weight": 100,
-    "budget": 20000,
-}
-ROLES = {"system", "user"}
+SCHEMA = json.loads(Path(__file__).with_name("assembly.schema.json").read_text())
+CHANNELS = tuple(SCHEMA["properties"]["channels"]["required"])
+# JSON Schema permits 1.0 as an integer. Channel windows must support Python slicing.
+types = Draft202012Validator.TYPE_CHECKER.redefine("integer", lambda _, v: type(v) is int)
+validator = validators.extend(Draft202012Validator, type_checker=types)(SCHEMA)
 
 
-class RuleError(Exception):
+class RuleError(ValueError):
     pass
 
 
 def resolve(value, params):
+    if isinstance(value, list):
+        return [resolve(v, params) for v in value]
     if isinstance(value, str) and value.startswith("$"):
         if value[1:] not in params:
             raise RuleError(f"unknown param {value}")
         return params[value[1:]]
-    if isinstance(value, list):
-        return [resolve(v, params) for v in value]
     return value
 
 
-def validate_channel(rule):
-    if not isinstance(rule, dict) or rule.keys() != CHANNEL_FIELDS.keys():
-        raise RuleError(f"a channel rule needs exactly {sorted(CHANNEL_FIELDS)}")
-    for field, allowed in CHANNEL_FIELDS.items():
-        value = rule[field]
-        if isinstance(allowed, tuple):
-            ok = value in allowed
-        else:
-            ok = type(value) is int and 0 <= value <= allowed
-        if not ok:
-            raise RuleError(f"channel field {field}: bad value {value!r}")
+def resolved_steps(assembly, params):
+    return [{k: resolve(v, params) for k, v in step.items()} for step in assembly["steps"]]
 
 
 def validate(assembly, params):
-    if not isinstance(params, dict):
-        raise RuleError("params must be an object")
-    if "channels" in params:
-        if not isinstance(params["channels"], dict) or set(params["channels"]) != set(CHANNELS):
-            raise RuleError("desk settings need all seven channels")
-        for rule in params["channels"].values():
-            validate_channel(rule)
-    steps = assembly.get("steps") if isinstance(assembly, dict) else None
-    if not isinstance(steps, list) or not steps:
-        raise RuleError("assembly needs a non-empty steps list")
-    seen = set()
-    for step in steps:
-        if not isinstance(step, dict) or not isinstance(step.get("id"), str) or step["id"] in seen:
-            raise RuleError("each step needs a unique string id")
-        seen.add(step["id"])
-        source = step.get("source")
-        if source not in SOURCES:
-            raise RuleError(f"step {step['id']}: unknown source {source!r}")
-        missing = SOURCES[source] - step.keys()
-        if missing:
-            raise RuleError(f"step {step['id']}: missing {sorted(missing)}")
-        if step.get("role", "user") not in ROLES:
-            raise RuleError(f"step {step['id']}: bad role")
-        resolved = {k: resolve(v, params) for k, v in step.items()}
-        if source == "log_tail" and not (isinstance(resolved["n"], int) and resolved["n"] >= 0):
-            raise RuleError(f"step {step['id']}: n must be a non-negative integer")
-        if source == "channels":
-            if not isinstance(resolved["rules"], dict) or not resolved["rules"]:
-                raise RuleError(f"step {step['id']}: rules must be a non-empty object")
-            for rule in resolved["rules"].values():
-                validate_channel(rule)
-        if source in ("file", "json_field", "channels") and not isinstance(resolved["path"], str):
-            raise RuleError(f"step {step['id']}: path must be a string")
+    try:
+        if not isinstance(params, dict) or not isinstance(assembly["steps"], list):
+            raise RuleError("expected params and steps")
+        steps = resolved_steps(assembly, params)
+        validator.validate(dict(params, steps=steps))
+        if len({step["id"] for step in steps}) != len(steps):
+            raise RuleError("duplicate step")
+    except (AttributeError, KeyError, TypeError, ValidationError) as exc:
+        raise RuleError(str(exc)) from exc
 
 
 class Rules:
     def __init__(self, body, events):
-        self.body = body
-        self.events = events
+        self.body, self.events = body, events
 
     def head(self, actor):
         return self.body.read(HEAD, actor).decode().strip()
 
     def load(self, version, actor):
-        base = f"rules/versions/{version}"
-        return (json.loads(self.body.read(f"{base}/assembly.json", actor)),
-                json.loads(self.body.read(f"{base}/params.json", actor)))
+        return tuple(self.body.read_json(f"rules/versions/{version}/{name}.json", actor)
+                     for name in ("assembly", "params"))
 
     def commit(self, assembly, params, actor, probation=0):
         """Validate and store a new immutable version, then point HEAD at it."""
         validate(assembly, params)
         prev = self.head(actor) if self.body.exists(HEAD) else None
         version = f"{len(self.body.glob('rules/versions/*/assembly.json')) + 1:04d}"
-        self.body.write_json(f"rules/versions/{version}/assembly.json", assembly, KERNEL)
-        self.body.write_json(f"rules/versions/{version}/params.json", params, KERNEL)
+        for name, value in (("assembly", assembly), ("params", params)):
+            self.body.write_json(f"rules/versions/{version}/{name}.json", value, KERNEL)
         self.body.write(HEAD, version.encode(), KERNEL)
         self.events.append("rule_change", {"version": version, "prev": prev}, actor)
         return version
