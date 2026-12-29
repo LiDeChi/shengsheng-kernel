@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>生生 · 下一次上下文</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f2;color:#182e30;font:15px/1.6 system-ui,sans-serif}main{max-width:1340px;margin:auto;padding:28px 4vw}header,nav,.spread{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}header{padding-bottom:16px;border-bottom:1px solid #ccd7d2}small,code,sub,pre{font:12px/1.65 ui-monospace,Menlo,monospace}small{letter-spacing:1px;color:#53706c}h1{font-size:clamp(28px,4vw,44px);letter-spacing:-.04em;margin:25px 0 6px}p{margin:5px 0 15px}button{color:inherit;background:transparent;font:inherit;cursor:pointer;border:1px solid #ccd7d2;border-radius:8px;padding:7px 13px}button:hover{border-color:#108473}button[aria-pressed=true]{color:white;background:#185f56;border-color:#185f56}nav{justify-content:flex-start;margin:24px 0 14px}#status{color:#086958}#warn,.changed,#status.bad{color:#ac4715}section{display:grid;grid-template-columns:1fr 1fr;gap:20px;align-items:start}article,aside{border:1px solid #d7dfd9;border-radius:14px;padding:20px;background:white;min-width:0}aside{position:sticky;top:12px}h2{font-size:18px;margin:0 0 8px}ul{list-style:none;padding:0;margin:0}ul ul{padding-left:26px;margin-left:15px;border-left:1px solid #b5cdc4}li{position:relative;padding-top:8px}ul ul>li:before{content:"";position:absolute;left:-26px;width:25px;top:31px;border-top:1px solid #b5cdc4}li button{display:flex;align-items:center;justify-content:space-between;text-align:left;gap:4px;width:100%;padding:9px 12px;background:#f9faf7}li button code{opacity:.8;overflow-wrap:anywhere}li button span{flex-shrink:0;font-weight:550}li button.mind:not([aria-pressed=true]){background:#e5f4ee;color:#116350;border-color:#baded1}li button.guard:not([aria-pressed=true]){background:#fff5e7;color:#8c501c;border-color:#ecdabb}pre{overflow:auto;background:#142d30;color:#e1efec;border-radius:9px;padding:16px;margin:10px 0;max-height:46vh;tab-size:4}pre span{display:block}pre i{display:inline-block;color:#86aaa2;width:4em;user-select:none;font-style:normal}pre span:hover{background:#214348}.tag{display:inline-block;background:#edf1ef;padding:3px 7px;margin:2px;border-radius:4px;font-size:13px}#details{margin-top:12px}#links button{font-size:12px;margin:2px;padding:3px 7px}footer{margin-top:16px;color:#57706b;font-size:13px}#steps{margin-top:18px;border-top:1px solid #dde4df;padding-top:12px}select{max-width:100%;font:13px monospace;padding:6px;border:1px solid #ccd7d2;border-radius:6px;background:white;color:inherit}#intro{max-width:900px}#launch{overflow-wrap:anywhere} @media(max-width:850px){section{grid-template-columns:1fr}aside{position:static}main{padding:18px 3vw}article,aside{padding:12px}ul ul{padding-left:12px;margin-left:4px}ul ul>li:before{left:-12px;width:12px}li button{font-size:13px}li button code{font-size:10px}}
+</style>
+<main>
+<header><small>生生　/　SHENGSHENG KERNEL</small><code id="status">正在读取源码…</code></header>
+<h1>谁决定下一次上下文？</h1>
+<p id="intro"></p><div id="launch"></div><div id="warn" role="alert"></div>
+<nav id="tabs"></nav>
+<section>
+<article><div class="spread"><h2>调用顺序</h2><small>绿 · 心智可参与　橙 · 内核限制</small></div>
+<p id="summary"></p><ul id="tree"></ul><div id="steps"></div></article>
+<aside id="panel"><div class="spread"><h2 id="title"></h2><select id="pick" aria-label="跳转到源码函数"></select></div>
+<div id="details"></div><code id="path"></code><pre id="src"></pre>
+<small>识别出的相关调用</small><div id="links"></div></aside>
+</section>
+<footer>每 2 秒检查本地源码。树按调用位置展开，分支可能互斥。仅显示与上下文有关的调用，右侧可查看其他已识别函数。未执行模型，也未读取私人笔记或会话。</footer>
+</main>
+<script>
+const $=id=>document.getElementById(id), el=(tag,text)=>{let e=document.createElement(tag);e.textContent=text;return e}
+const notes={
+'assembler._channels':['13394392','排列来源','按位置、权重、名称排列已配置的来源，再逐项筛选。'],
+'desk._turn':['20cd67e0','用户提交','新请求先按 capture 筛选来源。锚定时只保留已开启的 history。写入 desk/current.json 后直接唤醒，结束后清空。重复请求可复用结果。'],
+'desk.schedule':['0115c43c','后台检查','Desk 每秒检查一次。暂停或正在推理时跳过后台检查。'],
+'kernel._tick':['8badab88','检查触发条件','收件箱直接排队。定时器和文件变化可交给信号脚本决定是否唤醒。没有待处理原因或仍在退避时，不组装。'],
+'kernel.on_signal':['850515d1','处理信号','需要 evolve 和已启用的 on_signal。脚本可更新状态、写文件、设定时器或返回 wake。异常写入错误记录。','mind'],
+'kernel._wake':['9f43624c','启动一轮','先检查预算，再装载规则、准备工具、组装消息、调用模型。成功后才处理本轮写入。'],
+'kernel._fuse':['e24f146f','检查预算','窗口内模型调用次数或 token 用尽，停止本次唤醒。','guard'],
+'kernel.offered_tools':['9702b86b','准备工具','桌面工具从当前请求独立读取。body_tool 为真时增加身体写入工具。组装脚本可返回步骤名和消息。','guard'],
+'assembler.assemble':['d3f8e246','组装消息','入口列出 JS 步骤路径，每步独立运行。单步失败时跳过，继续下一步。内核会补上遗漏的当前用户消息。旧调用按原记录回放。'],
+'assembler._script_messages':['5c8743e3','运行组装脚本','脚本可选择内容、顺序和角色。超时、返回格式错误或超出输入限制时，改发修复提示和脚本源码。','mind'],
+'sandbox.run_assemble_script':['4d1dc812','读取材料','独立步骤可用 view_source 读取已筛选的材料。脚本获得 step_ids、trigger、view_file、view_events 和 view_ledger。它可以重新选取可读的旧记录，渠道停采不会抹去已有文件。','mind'],
+'rules.resolved_steps':['d0a0f289','展开规则','把每一步里的参数名换成当前规则版本里的值。图下方展示初始脚本与规则。'],
+'assembler._notes':['8315ea29','补入笔记','脚本选中 notes 时读取 index/ 中最近修改的笔记，受 memory 开关、数量和字符预算限制。','mind'],
+'kernel._infer':['0ff9a2ad','调用模型','同一轮内的工具结果可继续进入模型历史。写入先暂存，被抢占或推理失败时不进入后续提交。'],
+'kernel._evolve':['d6714db3','写回下一轮','写入私有文件。写 on_signal.js 会安装信号处理器。next_timer_s 在 0 到 86400 秒内可设置一次性定时器，同名会替换。','mind'],
+'kernel._checked':['e192baf8','检查写入','检查路径与内容。两个脚本各自最多 4096 字节。','guard'],
+'kernel._private':['8318d877','限制路径','身体工具只能读写 data/ 和 index/ 下的规范路径。','guard'],
+'kernel._install':['a6fb7540','安装触发器','按名称替换并启用触发器，由内核写入。'],
+'assembler._channel':['bb6746f7','筛选单个来源','按开关、窗口、新近程度、投递方式和字符预算筛选，并记录取舍。'],
+'desk.control':['96a5a710','用户控制','用户可更改渠道采集开关、撤销变更或暂停后台检查。'],
+'models.body_read':['69537f7d','本轮读取','读取私有文件，返回给本轮模型。','mind'],
+'models.body_write_or_evolve':['d1000ed3','本轮暂存','登记写入，等待本轮结束。','mind']
+}
+const routes=[['组装流水线','assemble.js','下方按初始入口源码列出所有分支中的步骤。桌面和后台选用不同分支，心智可在身体副本里修改。'],['桌面对话','desk._turn','用户请求直接进入内核，信号脚本没有否决入口。'],['后台唤醒','desk.schedule','定时到期只代表可以处理。仍需后台检查、唤醒理由和预算。'],['信息筛选','assembler._channels','脚本选择 observations 后，规则按渠道排序，再分别决定哪些条目进入消息。'],['用户开关','desk.control','用户控制本轮来源和后台暂停状态。']]
+let data,tab=0,selected='assemble.js'
+function button(label,fn){let b=el('button',label);b.onclick=fn;return b}
+function inspect(k,scroll=false){
+ selected=k;let n=data.nodes[k],note=notes[k]
+ $('pick').value=k;$('title').textContent=note?.[1]||(k.endsWith('.js')?k:k.split('.').pop())
+ $('details').textContent=!n?'当前源码中未找到该函数。':!note?(k.endsWith('.js')?'仓库里的初始模板。运行时读取身体内的 data/'+k:'查看下方实际调用和源码。'):note[0]===n.hash?note[2]:'函数已变更，原说明已隐藏。请核对最新源码。'
+ $('path').textContent=n?n.file+' · L'+n.line+'–'+(n.line+n.code.split('\n').length-1):k
+ $('src').replaceChildren();$('links').replaceChildren()
+ if(n){
+ n.code.split('\n').forEach((line,i)=>{let s=el('span','');s.append(el('i',i+n.line),line);$('src').append(s)})
+ $('src').scrollTop=0
+ for(let [to,line] of Object.entries(n.edges))$('links').append(button(to+' · '+line,()=>inspect(to)))
+ }
+ document.querySelectorAll('#tree button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.key===k))
+ if(scroll&&innerWidth<=850)$('panel').scrollIntoView({behavior:'smooth'})
+}
+function branch(k,seen=new Set(),line){
+ let li=el('li',''), n=data.nodes[k], note=notes[k], b=button('',()=>inspect(k,true))
+ b.dataset.key=k;b.className=k.endsWith('.js')?'mind':note?.[3]||''
+ b.append(el('span',note?.[1]||(k.endsWith('.js')?k:k.split('.').pop())),el('code',(k.endsWith('.js')?'':k.split('.').pop()+' · ')+(n?'L'+n.line:'缺失')))
+ if(line)b.title='上级调用位于第 '+line+' 行'
+ li.append(b)
+ if(n&&!seen.has(k)){
+ let list=el('ul','')
+ if(k==='assemble.js')for(let match of n.code.matchAll(/["'](assembly\/[\w-]+\.js)["']/gu))list.append(branch(match[1]))
+ for(let [to,l] of Object.entries(n.edges))if(notes[to]||to==='assembler._channels')list.append(branch(to,new Set([...seen,k]),l))
+ if(list.children.length)li.append(list)
+ }
+ return li
+}
+function draw(){
+ let [,root,summary]=routes[tab]
+ let changed=Object.keys(notes).filter(k=>data.nodes[k]?.hash!==notes[k][0])
+ $('warn').textContent=changed.length?'相关函数已变化，以下解读需复核。'+changed.join('、'):''
+ $('intro').textContent=changed.length?'图已按最新代码重建。点击节点查看当前实现。':'开启 evolve 后，心智能设定时器、筛选部分信号，也能写脚本决定下轮消息。用户直接发来的话、工具列表和调用预算仍由内核把关。'
+ $('launch').textContent=data.launch?'本地启动脚本　'+(data.launch.includes('--evolve')?'传入':'未传入')+' --evolve　·　仅表示启动参数，非进程状态':'未识别本地启动参数'
+ $('launch').title=data.launch
+ $('tabs').replaceChildren(...routes.map(([name,key],i)=>{let b=button(name,()=>{tab=i;selected=key;draw()});b.setAttribute('aria-pressed',i===tab);return b}))
+ $('summary').textContent=changed.length?'按源码调用位置展开。':summary
+ $('tree').replaceChildren(branch(root))
+ $('steps').replaceChildren(el('small','assemble.js　/　新身体的初始脚本，已有副本可自行修改'),el('pre',data.template),el('small','defaults.json　/　规则定义的步骤'),el('br',''))
+ for(let s of data.defaults.assembly.steps){let t=el('span',s.id);t.className='tag';t.title=JSON.stringify(s);$('steps').append(t)}
+ $('steps').append(el('p','渠道　'+data.channels.join(' · ')))
+ if(root==='assemble.js')$('steps').replaceChildren(el('small','入口或步骤源码变动时自动更新。此图不读取私人身体目录。'))
+ $('pick').replaceChildren(...Object.keys(data.nodes).sort().map(k=>new Option(k,k)))
+ inspect(selected)
+}
+const snapshot=null
+async function refresh(){
+ try{
+ if(location.protocol==='file:')throw Error('请运行 python3 scripts/context-map/serve.py 并访问 http://127.0.0.1:8769')
+ let next=await (await fetch('/map')).json()
+ if(next.error)throw Error(next.error)
+ if(next.rev!==data?.rev){data=next;draw()}
+ $('status').className='';$('status').textContent='● 自动更新　'+data.rev
+ }catch(e){$('status').className='bad';$('status').textContent='未同步　'+e.message}
+ finally{setTimeout(refresh,2000)}
+}
+if(snapshot){
+ data=snapshot;draw()
+ $('status').textContent='离线快照　'+data.rev
+ document.querySelector('footer').firstChild.replaceData(0,'每 2 秒检查本地源码。'.length,'离线快照不会自动更新。')
+}else refresh()
+</script>
+</html>
