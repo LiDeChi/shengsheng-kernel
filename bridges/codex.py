@@ -15,6 +15,9 @@ from shengsheng.codex import codex_prompt
 ARGUMENTS = TypeAdapter(dict)
 ENV_KEYS = ("HOME PATH USER CODEX_HOME LANG TMPDIR SYSTEMROOT USERPROFILE LOCALAPPDATA APPDATA "
             "XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS").split()
+CLOUD_NETWORK = ("HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy "
+                 "SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS "
+                 "CODEX_CA_CERTIFICATE CODEX_PROXY_CERT").split()
 
 
 class LoginRequired(RuntimeError):
@@ -48,8 +51,9 @@ class CodexModel:
         self.name = model or os.environ.get("SHENGSHENG_CODEX_MODEL") or MAIN_MODEL
 
     def _command(self, cwd, names=None, dialogue=False):
-        # Only the official client manages login. Never inherit API provider overrides.
-        options = dict(cwd=cwd, env={k: os.environ[k] for k in ENV_KEYS if k in os.environ})
+        # Only opt in on the managed machine. Never import API keys or provider overrides.
+        keys = ENV_KEYS + CLOUD_NETWORK if os.getenv("SHENGSHENG_CODEX_CLOUD") == "1" else ENV_KEYS
+        options = dict(cwd=cwd, env={k: os.environ[k] for k in keys if k in os.environ})
         if names is None:
             return ["codex", "login", "status"], options, 10
         schema = Path(cwd) / "response.json"
@@ -100,7 +104,8 @@ class CodexModel:
 
 def _result(code, stdout, stderr, names, prompt):
     if names is None:
-        if code or "logged in using chatgpt" not in (stdout + stderr).lower():
+        if code or not any(line.strip().lower() == "logged in using chatgpt"
+                           for line in (stdout + "\n" + stderr).splitlines()):
             raise LoginRequired("Run codex login and select Sign in with ChatGPT")
         return
     if code:
