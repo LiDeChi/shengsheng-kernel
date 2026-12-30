@@ -101,7 +101,8 @@ class Kernel:
             self.body.write(path, raw, KERNEL)
             # Deliver the exact bytes just committed. Older programs can still read the source by address.
             mark = dict(address="file:" + path, last_seq=self.body.ledger_seq, signal=dict(project=project), source=raw.decode())
-            action = self._local("data/habitat/world.js", mark)
+            program = self._program("data/habitat/world.js")
+            action = self._local("data/habitat/world.js", mark, pinned=program)
             require(action.get("wake"), "unprojected observation")
             for key, text in self._checked(action)["writes"].items():
                 if key.startswith(f"data/archive/{project}/") and key.endswith(".jsonl"):
@@ -112,8 +113,7 @@ class Kernel:
                 else:
                     raise BodyError("wrong project")
             forward = data["kind"] == "creator_csv" and data.get("eligible") is True and action.get("forward", True) is True
-            info = dict(kind=data["kind"], project=project, forward=forward, path=path,
-                        program=self.body.blob_put(self.body.read("data/habitat/world.js", KERNEL), KERNEL))
+            info = dict(kind=data["kind"], project=project, forward=forward, path=path, program=program)
             event = self.archive("world_signal", dict(kind="world_signal", path=path, request=digest), info=info)
         if forward:
             self.commission("feedback", data["author_id"], feedback=path)

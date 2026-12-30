@@ -11,8 +11,7 @@ GENESIS = "0" * 64
 class EventLog:
     def __init__(self, body):
         self.body = body
-        path = body.path(LOG)
-        raw = path.read_bytes() if path.exists() else b""
+        raw = path.read_bytes() if (path := body.path(LOG)).exists() else b""
         self.seq = raw.count(b"\n") + int(bool(raw) and not raw.endswith(b"\n"))
         self._last = json.loads(raw.removesuffix(b"\n").rsplit(b"\n", 1)[-1])["hash"] if raw else GENESIS
 

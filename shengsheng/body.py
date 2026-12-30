@@ -6,6 +6,7 @@ import struct
 import hashlib
 import json
 import os
+from stat import S_ISDIR, S_ISREG
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
@@ -84,6 +85,7 @@ class Body:
         self.root = Path(root).resolve()
         self.clock = clock or time.time
         self.root.mkdir(parents=True, exist_ok=True)
+        self._directory = self.root.stat()
         if exclusive or (self.root / ".writer.lock").exists():
             self.writer = self.path(".writer.lock").open("ab")
             try:
@@ -94,15 +96,19 @@ class Body:
         for tmp in self.root.rglob("*.tmp"):
             if tmp.is_file() or tmp.is_symlink():
                 tmp.unlink(missing_ok=True)
-        ledger = self.path(LEDGER)
+        self.ledger_seq = count_lines(ledger := self.path(LEDGER))
         ledger.parent.mkdir(parents=True, exist_ok=True)
-        self._ledger = str(self.root / LEDGER)
-        self.ledger_seq = count_lines(ledger)
 
     def path(self, rel):
-        p = (self.root / rel).resolve()
-        require(p.is_relative_to(self.root), f"path escapes body: {rel}")
-        return p
+        root = str(self.root)
+        require(os.path.samestat(self._directory, os.lstat(root)), "body replaced")
+        require(isinstance(rel, str) and "\\" not in rel and "\0" not in rel and not {"", ".", ".."}.intersection(parts := rel.split("/")), "private record")
+        # Check every live component, beginning at the bound directory. Never follow an alias.
+        with suppress(FileNotFoundError):
+            for depth, part in enumerate(parts, 1):
+                node = os.lstat(root := root + "/" + part)
+                require(S_ISDIR(node.st_mode) or depth == len(parts) and S_ISREG(node.st_mode) and node.st_nlink == 1, "unexpected link")
+        return self.root / rel
 
     @staticmethod
     def timer():
@@ -112,14 +118,12 @@ class Body:
         """Append one cost row. The ledger itself is not metered, so metering cannot loop."""
         origin = resolve_origin(actor, origin)
         row = {"seq": self.ledger_seq + 1, "ts": self.clock(), "actor": actor, "origin": origin,
-               "op": op, "path": rel, "bytes": nbytes, "prompt_tokens": 0, "completion_tokens": 0}
-        row.update(extra)
+               "op": op, "path": rel, "bytes": nbytes, "prompt_tokens": 0, "completion_tokens": 0} | extra
         if started is not None:
             wall, cpu = self.timer()
             row["wall_ms"] = (wall - started[0]) / 1_000_000
             row["cpu_ms"] = (cpu - started[1]) / 1_000_000
-        require(os.path.realpath(self._ledger) == self._ledger, "unexpected ledger link")
-        with open(self._ledger, "ab") as stream:
+        with self.path(LEDGER).open("ab") as stream:
             stream.write(canonical(row) + b"\n")
         self.ledger_seq += 1
         return row
@@ -139,9 +143,8 @@ class Body:
 
     def script_path(self, rel):
         """Audit blobs, driver requests and the user's relationship are host-only."""
-        full = f"{self.root}/{rel}"
-        require(isinstance(rel, str) and "\\" not in rel and os.path.realpath(full) == full and
-                not rel.casefold().startswith(("desk/relationship/", "calls/", "blobs/")), "private record")
+        require(isinstance(rel, str) and not rel.casefold().startswith(("desk/relationship/", "calls/", "blobs/")), "private record")
+        self.path(rel)
         return rel
 
     def material(self, rel, project, *, writing=False):
@@ -179,13 +182,12 @@ class Body:
         self.meter(actor, "read", rel, len(data), origin, started)
         return data
 
-    def _check_write(self, path, actor, origin, op):
-        norm = path.relative_to(self.root).as_posix()
+    def _check_write(self, norm, actor, origin, op):
         require(origin != "self" or norm.partition("/")[0] not in PROTECTED_DIRS, f"{norm} is protected from self writes")
         require(norm != "sys/pain.jsonl" or actor == KERNEL and op == "append", "only the kernel can append pain records")
         require(norm != LEDGER, "the ledger is written only by metering")
         require(actor == DESIGNER or not norm.startswith("meta/"), f"{norm} is read-only for {actor}")
-        require(not norm.startswith(IMMUTABLE) or not path.exists(), f"{norm} is immutable")
+        require(not norm.startswith(IMMUTABLE) or not (self.root / norm).exists(), f"{norm} is immutable")
 
     def append(self, rel, data, actor, origin=None):
         self.write(rel, data, actor, origin, append=True)
@@ -195,7 +197,7 @@ class Body:
         origin = resolve_origin(actor, origin)
         started = self.timer()
         p = self.path(rel)
-        self._check_write(p, actor, origin, op)
+        self._check_write(rel, actor, origin, op)
         p.parent.mkdir(parents=True, exist_ok=True)
         if append:
             with p.open("ab") as stream:
@@ -219,7 +221,7 @@ class Body:
     def visible(self, names, project):
         for name in names:
             with suppress(BodyError):
-                if self.exists(key := self.material(name, project)):
+                if (self.root / (key := self.material(name, project))).is_file():
                     yield name, key
 
     def snapshot(self, pattern, project):
