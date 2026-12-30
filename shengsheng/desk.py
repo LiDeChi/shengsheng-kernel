@@ -53,20 +53,21 @@ class Desk:
         op, project, owner = wire.envelope(body)
         with self.lock:
             self.bind_workspace(owner)
-            if op in ("control", "signal"):
-                getattr(self, op)(body)
+            if op == "control":
+                return self.control(body) or self.state(project)
+            if op == "signal":
+                self.signal(body)
             if op == "state" and "requestId" in body:
                 return self._recover(body)
             return self._turn(body) if op == "turn" else self.state(project) if op != "pulse" else None
 
     def _recover(self, body):
         """Return only a committed ordinary reply. Never replay an action on reconnect."""
-        _, params = self._channels(body)
         project, session, request = (body[k] for k in ("projectId", "sessionId", "requestId"))
-        state = self.state(project, public=True)
+        state = self.state(project, public=True, request=body)
         receipt = self.receipts.get((project, request))
         if (not receipt or receipt[2] != state["version"] or self.history.get((project, session)) != receipt[1]
-                or params["channels"]["history"]["capture"] != "on"):
+                or state["rules"]["history"]["capture"] != "on"):
             return state
         call = self.body.read_json(f"calls/{receipt[1]}.json", DESK)
         state["lastPaperReply"] = dict(sessionId=session, requestId=request, manifest=manifest(call),
@@ -113,8 +114,8 @@ class Desk:
                 self.public[project] = [trace, *self.public.get(project, [])[:7]]
                 self.history[project, reason.get("sessionId", "")] = call["call_id"]
 
-    def state(self, project, *, public=False):
-        version, params = self._channels()
+    def state(self, project, *, public=False, request=None):
+        version, params = self._channels(request)
         traces = (self.public if public else self.recent).get(project, [])
         result = wire.state(self.mind_id, project, self.kernel.model.name, version, params["channels"], self._desk_state(), traces)
         if not public:
@@ -123,12 +124,14 @@ class Desk:
 
     def control(self, body):
         version, params = self._channels(body)
-        action, desk = body.get("action"), self._desk_state()
+        action = body.get("action")
         if action == "cancel":
-            self.cancelled.append(wire.cancel_scope(body))
-            if self.kernel.active and wire.matches_turn(self.kernel.active[0], self.cancelled[-1]):
+            scope = wire.cancel_scope(body)
+            require((scope[0], scope[2]) not in self.receipts, 409, "TURN_COMMITTED")
+            self.cancelled.append(scope)
+            if self.kernel.active and wire.matches_turn(self.kernel.active[0], scope):
                 self.kernel.preempt()
-            return
+            return wire.cancel_receipt(body)
         if action == "relationship":
             project = body["projectId"]
             updated = relationship.apply(self.body, project, body)
@@ -140,7 +143,7 @@ class Desk:
                                 and relationship.quiet(self.body, active.get("project"))):
                     self.kernel.preempt()
             return
-        channels = params["channels"]
+        channels, desk = params["channels"], self._desk_state()
         if action == "capture":
             channel, value = body.get("channel"), body.get("value")
             require(channel in CHANNELS and value in ("on", "off"))
@@ -211,10 +214,9 @@ class Desk:
         """One user turn = one wake. Returns the done payload."""
         with self.lock:
             payload = self._turn(body)
-            if with_decision:
-                decision = self.decisions.get(body["projectId"])
-                if decision and decision["callId"] == payload["manifest"]["callId"]:
-                    payload["decision"] = {k: v for k, v in decision.items() if k != "session"}
+            decision = self.decisions.get(body["projectId"]) if with_decision else None
+            if decision and decision["callId"] == payload["manifest"]["callId"]:
+                payload["decision"] = {k: v for k, v in decision.items() if k != "session"}
             return payload
 
     def _turn(self, body):

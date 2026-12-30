@@ -236,5 +236,10 @@ def cancel_scope(body):
     return body["projectId"], body["sessionId"], body["requestId"]
 
 
+def cancel_receipt(body):
+    scope = {key: body[key] for key in ("projectId", "sessionId", "requestId", "mindId", "version")}
+    return dict(scope, cancelled=True)
+
+
 def matches_turn(reason, scope):
     return reason.get("kind") == "desk_turn" and (reason["project"], reason["sessionId"], reason["request"]) == scope
