@@ -44,15 +44,10 @@ class LiveView:
             key = self.body.script_path(dirty_path(self.scope))
         else:
             key = self.body.material(rel, self.scope, source=self.trigger.get("basis"))
-            require(not key.startswith("index/") or self.note_allowed(key), "note outside this project", ValueError)
+            require(not key.startswith("index/") or "relationshipRevision" not in self.trigger, "private turn", ValueError)
         data = self.body.read(key, ACTOR) if self.body.exists(key) else None
         self.files[rel] = self.body.blob_put(data, ACTOR) if data is not None else None
         return data
-
-    def note_allowed(self, path):
-        project = self.scope or (self.trigger["reasons"][0]["project"] if self.desk else None)
-        return not project or (self.memory and "relationshipRevision" not in self.trigger and
-                (path.startswith(f"index/{project}/") or project == "proj-default" and path.count("/") == 1))
 
     def events(self):
         rows = self._events.read(self.actor, upto=self.log_seq)
@@ -125,7 +120,9 @@ def _candidates(step, view):
     if "relationshipRevision" in view.trigger or "off" in (rule.get("capture"), rule.get("delivery")):
         return []
     if not view.frozen:
-        paths = [p for p in view.body.glob("index/**/*") if view.note_allowed(p) and view.body.available(p, view.trigger.get("basis"), view.scope)]
+        if not enabled(rule): return []
+        project = view.scope or (view.trigger["reasons"][0]["project"] if view.desk else None)
+        paths = (p for p, _ in view.body.visible(view.body.glob("index/**/*"), project, view.trigger.get("basis")))
         view.note_paths = sorted(paths, key=lambda p: view.body.path(p).stat().st_mtime_ns, reverse=True)[:rule.get("window", 16)]
     return view.note_paths
 
@@ -173,7 +170,6 @@ def assemble(assembly, params, view, tools=None):
         for path in {s["path"] for s in steps.values() if "path" in s}:
             view.body.script_path(path)
     memory = params.get("channels", {}).get("memory", {})
-    view.memory = enabled(memory)
     order = list(steps)
     if view.modern and "identity" in steps and "notes" not in steps:
         order.insert(order.index("identity") + 1, "notes")

@@ -50,23 +50,10 @@ class Desk:
             self.bind_workspace(owner)
             if op == "pulse": return
             if op == "control": return self.control(body) or self.state(project, choices=True)
-            if op == "state" and "requestId" in body: return self._recover(body)
+            if op == "state" and "requestId" in body: return self.state(project, public=True, request=body)
             if op in ("turn", "encounter"): return self._turn(body)
             if op == "signal": self.signal(body)
             return self.state(project, choices=op == "state")
-
-    def _recover(self, body):
-        """Return only a committed ordinary reply. Never replay an action on reconnect."""
-        project, session, request = (body[k] for k in ("projectId", "sessionId", "requestId"))
-        state = self.state(project, public=True, request=body)
-        receipt = self.receipts.get((project, request))
-        recent = self.history.get((project, session))
-        if (receipt and receipt[2] == state["version"] and recent and recent[-1][0] == receipt[1]
-                and state["rules"]["history"]["capture"] == "on"):
-            call = self.body.read_json(f"calls/{receipt[1]}.json", DESK)
-            state["lastPaperReply"] = dict(sessionId=session, requestId=request, manifest=manifest(call),
-                                            content=self._answer(call, project, False))
-        return state
 
     def bind_workspace(self, owner):
         identity = self.body.read_json(MIND_ID, DESK)
@@ -95,12 +82,10 @@ class Desk:
         self.receipts[project, request] = (reason["digest"], call_id, int(call["rules_version"]))
         if reason["kind"] == "encounter": return
         update = call.get("continuity", {})
+        if update.keys() & {"decision", "forget", "withheld"} or reason.get("oneUse") or reason.get("historyDisabled"):
+            self.boundaries[project] = call_id
         if update.keys() & {"decision","forget"}:
-            self.history = {k:v for k,v in self.history.items() if k[0] != project}
             self.decisions.pop(project, None)
-            change = update.get("decision", {})
-            if "forget" in update or change.get("change") == "correct" or change.get("replaces"):
-                self.boundaries[project] = call_id
             if "decision" in update and self.body.links.get(project,call_id) == call_id:
                 self.decisions[project] = dict(update["decision"], session=update["session"])
         if "quietUntil" in update: self.body.chat_pauses[project] = update["quietUntil"]
@@ -109,7 +94,8 @@ class Desk:
         if "relationshipRevision" not in call["trigger"]:
             self.public[project] = [trace, *self.public.get(project, [])[:7]]
             recent = self.history.setdefault((project, reason.get("sessionId","")), deque(maxlen=32))
-            recent.append((call_id, call["files"].get(OBSERVATION), call["response"]))
+            pin = None if reason.get("historyDisabled") else call["files"].get(OBSERVATION)
+            recent.append((call_id, pin, call["response"], wire.history_class(call)))
 
     def state(self, project, *, public=False, request=None, choices=False):
         version, params = self._channels(request)
@@ -119,6 +105,15 @@ class Desk:
         if project in self.boundaries: result["recallAfter"] = self.boundaries[project]
         if choices and (key := self._offer(desk, project, version)): result["interruptedWake"] = key
         if not public: result["relationship"] = relationship.state(self.body, project)
+        # Reconnection recovers only a retained, current reply. Never execute the action again.
+        if request and result["rules"]["history"]["capture"] == "on":
+            session, rid = request["sessionId"], request["requestId"]
+            receipt, recent = self.receipts.get((project, rid)), self.history.get((project, session))
+            if (receipt and receipt[2] == result["version"] and recent and recent[-1][1]
+                    and recent[-1][0] == receipt[1] and int(receipt[1]) >= int(result.get("recallAfter", 0))):
+                call = self.body.read_json(f"calls/{receipt[1]}.json", DESK)
+                result["lastPaperReply"] = dict(sessionId=session, requestId=rid, manifest=manifest(call),
+                                                content=self._answer(call, project, False))
         return result
 
     def _offer(self, desk, project, version):
@@ -232,18 +227,23 @@ class Desk:
             reason["relationshipRevision"] = revision
         else:
             sources = observation["sources"]
-            recent = self.history.get((project, session), ()) if "history" in sources and wire.enabled(channels["history"]) else ()
+            keep = "history" in sources and wire.enabled(channels["history"])
+            recent = self.history.get((project, session), ()) if keep else ()
+            reason.update(wire.input_origin(observation, keep, project not in self.decisions, recent))
             if boundary:
-                wire.after_change(observation, ((d, self.body.blob_get(d, DESK), r)
-                                  for c,d,r in recent if d and int(c) > int(boundary)))
+                pins = ((c, d, self.body.blob_get(d, DESK), r if int(c) > int(boundary) else None)
+                        for c, d, r, tag in recent if d and (int(c) > int(boundary) or tag == "direct" and not body.get("anchored")))
+                wire.after_change(observation, pins)
+                if recent and int(recent[-1][0]) <= int(boundary): recent = ()
             if recent and not body.get("anchored") and self.body.exists(path := f"desk/history/{recent[-1][0]}.json"):
                 reason["previous"] = path
             if (getattr(self.kernel.model, "supports_continuity", False) and isinstance(user, str)
                     and not user.startswith("【内部任务回报") and not body.get("anchored")):
-                if "memory" in sources and wire.enabled(channels["memory"]):
+                if "memory" in sources and self.body.notes_allowed and not reason.get("oneUse"):
                     quiet = relationship.chat_quiet_until(self.body, project)
                     prior = self.decisions.get(project)
-                    dialogue = wire.continuity_input(prior if prior and self.body.available(project, prior["callId"]) else None, session, quiet)
+                    if prior and not self.body.available(project, prior["callId"]): prior = None
+                    dialogue = wire.continuity_input(prior, session, quiet, self.kernel.evolve or observation["surfaceTools"])
                 else:
                     reason["controlsOnly"] = True
             if sources.get("component") and not self._desk_state()["paused"]:
@@ -256,7 +256,7 @@ class Desk:
         call = self.body.read_json(f"calls/{call_id}.json", DESK)
         self._index(call)
         payload = self._payload(call, project, remember=True, meeting=meeting)
-        if not private and "history" in sources and not call.get("continuity", {}).keys() & {"decision", "forget"}:
+        if not private and "history" in sources and self.boundaries.get(project) != call_id:
             self.body.write_json(f"desk/history/{call_id}.json", dict(project=project, user=user, output=payload["content"]), DESK)
         return payload
 

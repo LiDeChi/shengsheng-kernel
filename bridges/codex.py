@@ -39,6 +39,8 @@ def response_schema(names, dialogue=False):
             }
         else:
             fields = {key: {"type": "string"} for key in ("quote", "interpretation", "reason", "next", "clue", "quietQuote")}
+            fields["quote"]["description"] = ("start 和 correct 只在本人本轮明确愿意保留或纠正时使用，须逐字保留完整本人原话和限制。"
+                                               "片段不授权保存。forget 只引用本人本次的撤回原话。")
             fields["change"] = {"type": "string", "enum": ["keep", "start", "correct", "forget"]}
         properties["continuity"] = dict(type="object", properties=fields,
                                         required=list(fields), additionalProperties=False)

@@ -151,12 +151,48 @@ def signal(body):
     return dict(project=body["projectId"], component=readings)
 
 
+def history_class(call):
+    """A direct question does not authorize automatic reuse of the mixed response."""
+    if update := call.get("continuity"):
+        return "unconfirmed" if update.get("withheld") else None
+    trigger = call["trigger"]
+    reason = next(iter(trigger.get("reasons", ())), {})
+    if not trigger.get("basis") and reason.get("directInput") and not reason.get("controlsOnly"):
+        return "direct"
+
+
+def input_origin(packet, history_enabled, independent, recent):
+    """Describe this request, never infer the meaning of a user's words."""
+    user = packet["user"]
+    result = {} if history_enabled else {"historyDisabled": True}
+    if packet.get("anchored") or not isinstance(user, str) or user != own_words(user):
+        return dict(result, oneUse=True)
+    if user.startswith("【内部任务回报"):
+        return result
+    if independent and history_enabled and packet.get("sessionId"):
+        result["directInput"] = sha256(user.encode()).hexdigest()
+    if recent and recent[-1][3] == "unconfirmed":
+        result["unconfirmed"] = recent[-1][0]
+    return result
+
+
+def _history_binding(call):
+    reason = next(iter(call["trigger"].get("reasons", ())), {})
+    if reason.get("historyDisabled"):
+        return {"historyDisabled": True}
+    if history_class(call) == "direct":
+        return dict(independentInput=dict(projectId=reason["project"], sessionId=reason["sessionId"],
+                                          requestId=reason["request"], sha256=reason["directInput"]))
+    return {}
+
+
 def manifest(call):
     """What Freestyle's context panel shows for a turn, derived from the replayable call record."""
     rows = next((s["audit"] for s in call["segments"] if "audit" in s), [])
     rows = [{**row, "evidence": f"{call['call_id']}:{row['channel']}"} for row in rows]
     history = next((r["delivered"] for r in rows if r["channel"] == "history"), 0)
     return dict(version=int(call["rules_version"]), callId=call["call_id"], contextHash=call["context_hash"],
+                **_history_binding(call),
                 **({"relationshipRevision": r} if (r := call["trigger"].get("relationshipRevision")) else {}),
                 script_sha256=call.get("script_sha256"), optionalChars=sum(r["chars"] for r in rows),
                 historyMessages=history, rows=rows, shared=[])
@@ -283,28 +319,33 @@ def _observation(channel, row, user):
 
 
 def after_change(record, confirmed):
-    """Project legacy and new desk packets onto post-change material only.
+    """Accept material from after the change or a verified, independent speaker.
 
-    The host supplies pins from this session, after the latest correction.
+    The host supplies pins from this session. Older pins never authorize an answer.
     Original blocks remain editable on paper. Never reattach a missing block,
     broaden a prefix quote or trust a call number supplied by the browser.
     """
     sources = record["sources"]
     if incoming := sources.get("history"):
         approved = []
-        for expected, data, reply in confirmed:
+        for call_id, expected, data, reply in confirmed:
             if sha256(data).hexdigest() != expected:
                 continue
-            user = json.loads(data)["user"]
+            original = json.loads(data)
+            if "history" not in original["sources"]:
+                continue
+            user = original["user"]
+            source = (None,None) if reply else (call_id, original["requestId"])
             if isinstance(user, str):
-                approved.append(("user", sha256(user.encode()).hexdigest()))
-            approved.append(("assistant", reply))
+                approved.append(("user", sha256(user.encode()).hexdigest(), *source))
+            if reply:
+                approved.append(("assistant", reply, *source))
         history, start = [], 0
         for entry in incoming:
             if not isinstance(entry, dict) or not isinstance(entry.get("content"), str):
                 continue
             role, text = entry.get("role"), entry["content"]
-            candidate = (role, sha256(text.encode()).hexdigest())
+            candidate = (role, sha256(text.encode()).hexdigest(), entry.get("sourceCall"), entry.get("sourceRequest"))
             if candidate in approved[start:]:
                 start = approved.index(candidate, start) + 1
                 history.append(dict(role=role, content=text))
@@ -415,22 +456,44 @@ def own_words(text):
     return question
 
 
-def continuity(proposal, previous, call_id):
+def continuity(proposal, previous, call_id, words=None, *, acting=False):
     """Normalize an already grounded chat proposal. It cannot establish a quote by itself."""
     kind = proposal.get("change")
     if kind == "forget":
         return {"forget": True}
+    clipped = words is not None and words.strip() != proposal["quote"].strip()
+    prior = (previous or {}).get("callId")
+    citation = prior or (previous or {}).get("pending")
+    if clipped and kind in ("start", "correct"):
+        # A fragment can omit the speaker's qualification. A legacy text-only
+        # conversation can refer to a previous message or a distinct clue.
+        # Neither gives permission to perform an action.
+        if kind == "correct" and not acting and _bounded(proposal.get("next"), 320):
+            clue, follow = proposal.get("clue"), proposal.get("next")
+            hypothesis = dict(change="hypothesis", callId=call_id, next=follow)
+            if _bounded(clue, 240) and proposal["quote"] not in clue:
+                hypothesis["clue"] = clue
+            if citation:
+                return dict(decision=dict(hypothesis, quote=proposal["quote"], replaces=citation))
+            if "clue" in hypothesis and proposal["quote"] not in follow:
+                return dict(decision=hypothesis)
+        if kind == "correct" and prior:
+            # The old choice is disputed. Do not act on either version.
+            return {"withheld": True, "forget": True}
+        return {"withheld": True}
     fields = {key: proposal.get(key) for key in ("interpretation", "reason", "next")}
     if kind in ("start", "correct") and all(_bounded(v, 320) for v in fields.values()):
         if _bounded(proposal.get("clue"), 240):
             fields["clue"] = proposal["clue"]
         return dict(decision=dict(fields, change=kind, quote=proposal["quote"], callId=call_id,
-                                  replaces=previous.get("callId") if previous else None))
+                                  replaces=prior))
     return {}
 
 
-def continuity_input(decision, session, quiet):
+def continuity_input(decision, session, quiet, acting=False):
     previous = decision.copy() if decision else None
+    if acting and previous and previous["change"] == "hypothesis":
+        previous = None
     if previous and previous.pop("session") != session:
         previous.pop("quote", None)
     return dict(previous=previous, quietUntil=quiet)
@@ -450,7 +513,7 @@ def reply(state, call, content, allowed):
     # A withdrawal can invalidate inputs seen by this very invocation. Keep
     # the response as evidence, but never forward its proposed paper effects.
     update = call.get("continuity", {})
-    if update.get("forget") or update.get("decision", {}).get("replaces"):
+    if update.get("forget") or update.get("withheld") or update.get("decision", {}).get("replaces"):
         allowed = set()
     calls = [dict(id=c["id"], name=c["name"], args=c["args"], status="done")
              for c in call["tool_calls"] if c["name"] in allowed]

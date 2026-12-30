@@ -178,8 +178,7 @@ class Kernel:
         self._checked(change, change["author_id"])
         kind, writes = change.pop("kind"), change.pop("writes")
         data = dict(change, paths=list(writes), decision=change.get("decision"))
-        events = self.events.verified(KERNEL)
-        require(events is not None, "invalid author history")
+        events = self.events.verified(KERNEL, error="invalid author history")
         event = next((e for e in reversed(events) if e["type"] == kind and e["data"] == data), None)
         if not event:
             # A receipt can survive a crash before the corresponding file is replaced.
@@ -519,17 +518,16 @@ class Kernel:
             return True
 
     def _profile(self, view):
-        scope, log = view.scope, self.events.verified(KERNEL)
-        require(log is not None, "corrupt history")
+        scope, log = view.scope, self.events.verified(KERNEL, error="corrupt history")
         prior = next((c for e in reversed(log) if (c := self.events.response(KERNEL, e))
                       and "actions" in c and c["trigger"].get("scope") == scope), {})
         effects = [e["data"] for e in log if e["type"]=="action_result" and e["data"]["call_id"]==prior.get("call_id")]
         project = "data/" if scope == DEFAULT_PROJECT else f"data/projects/{scope}/"
         names = {"data/" + p[len(project):] for p in self.body.glob(project + "**/*")} | TEMPLATES
-        names.update(p for p in self.body.glob("index/**/*") if view.note_allowed(p))
+        names.update(self.body.glob("index/**/*"))
         sources = sorted(name for name,_ in self.body.visible(names, scope))
         last = None if not prior else dict(call_id=prior["call_id"], script=prior["script_sha256"], response=prior["response"])
-        if last and view.memory:
+        if last and self.body.notes_allowed:
             last["public"] = next(e["data"]["text"][:240] for e in log if e["type"]=="model_response" and e["data"]["call_id"]==last["call_id"])
         info = runtime_profile.overview(now=self.body.clock(), sources=sources, plan=prior.get("actions",[]),
                                         effects=effects, prior=last, sample=view.file, **self._fuse(report=True))
@@ -550,7 +548,7 @@ class Kernel:
     def _wake(self, reasons, *, private=None, observation=None, dialogue=None, selection=None):
         reason = next(iter(reasons), {})
         trigger = dict(reasons=reasons, history_from_wakes=True, project_inbox=True, delivered_history=True,
-                       scope=reason.get("project") or DEFAULT_PROJECT, body_tool=self.evolve and not private,
+                       scope=reason.get("project") or DEFAULT_PROJECT, body_tool=self.evolve and not private and not reason.get("oneUse"),
                        runtime=2, history_chars=512 if self.evolve else 4096)
         basis = dialogue and (dialogue["previous"] or {}).get("callId")
         if basis: trigger["basis"] = basis
@@ -584,7 +582,6 @@ class Kernel:
             self._seed(SCRIPT)
             rules = self.rules.load(version, KERNEL)
             if "claim" in reason:
-                view.memory = self.body.notes_allowed
                 self._profile(view)
             tools = offered_tools(view)
             messages, segments = assemble(*rules, view, tools)
@@ -609,9 +606,12 @@ class Kernel:
         call_id = f"{len(self.body.glob('calls/*.json')) + 1:06d}"
         record.update(call_id=call_id, ts=self.body.clock(), model=self.model.name, steps=result["steps"],
                       tool_calls=result.get("tool_calls") or [], internal_calls=result.get("internal_calls", []), **usage(result))
-        if mode and (update := relationship.change(result.get("continuity"), observation["user"], dialogue and dialogue["previous"],
-                                                    call_id, record["ts"], controls_only=not dialogue)):
+        # A superseded proposal is a citation, not authority to read or write via its source.
+        prior = dict(callId=basis, pending=reason.get("unconfirmed"))
+        if mode and (update := relationship.change(result.get("continuity"), observation["user"], prior, call_id,
+                                                    record["ts"], controls_only=not dialogue, acting=bool(tools))):
             record["continuity"] = dict(update, session=observation.get("sessionId") or "")
+            if update.get("withheld"): basis = False
             if "decision" in update or update.get("forget"):
                 current = call_id if "decision" in update else False
                 self.body.bind(trigger["scope"], current)

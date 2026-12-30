@@ -236,10 +236,12 @@ class Body:
     def glob(self, pattern):
         return sorted(p.relative_to(self.root).as_posix() for p in self.root.glob(pattern) if p.is_file())
 
-    def visible(self, names, project):
+    def visible(self, names, project, source=None):
         for name in names:
             with suppress(BodyError):
-                if (self.root / (key := self.material(name, project))).is_file():
+                key = self.material(name, project, source=source)
+                # Only enumerate real note paths. A root alias may resolve to the same project note.
+                if (key == name or not name.startswith("index/")) and (self.root / key).is_file():
                     yield name, key
 
     def snapshot(self, pattern, project):

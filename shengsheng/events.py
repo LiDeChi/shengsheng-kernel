@@ -2,7 +2,7 @@
 
 import json
 
-from .body import KERNEL, canonical, json_rows, resolve_origin, sha256
+from .body import KERNEL, canonical, json_rows, require, resolve_origin, sha256
 
 LOG = "log/events.jsonl"
 GENESIS = "0" * 64
@@ -27,12 +27,13 @@ class EventLog:
     def read(self, actor, upto=None):
         return json_rows(self.body.read(LOG, actor), upto) if self.body.exists(LOG) else []
 
-    def verified(self, actor):
+    def verified(self, actor, *, error=None):
         """Use the same records for verification and recovery."""
         rows, prev = self.read(actor), GENESIS
         for n, event in enumerate(rows, 1):
             digest = event.pop("hash")
             if event["seq"] != n or event["prev"] != prev or digest != sha256(canonical(event)):
+                require(error is None, error)
                 return None
             event["hash"] = prev = digest
         return rows
