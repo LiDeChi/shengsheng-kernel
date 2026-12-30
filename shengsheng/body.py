@@ -129,10 +129,10 @@ class Body:
 
     def script_path(self, rel):
         """Audit blobs, driver requests and the user's relationship are host-only."""
-        name = self.path(rel).relative_to(self.root).as_posix()
-        if name.casefold().startswith(("desk/relationship/", "calls/", "blobs/")):
+        full = f"{self.root}/{rel}"
+        if os.path.realpath(full) != full or rel.casefold().startswith(("desk/relationship/", "calls/", "blobs/")):
             raise BodyError("private record")
-        return name
+        return rel
 
     def read(self, rel, actor, origin=None, *, scoped=False):
         origin = resolve_origin(actor, origin)
