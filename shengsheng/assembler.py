@@ -4,7 +4,7 @@ import json
 import re
 
 from . import relationship
-from bridges.desk_protocol import _channel, render_channels
+from bridges.desk_protocol import _channel, render_channels, conversation_input, enabled
 from .body import canonical, dirty_path, sha256
 from .contracts import SANDBOX_MAX_WALL_MS
 from .models import INPUT_LIMIT, count_prompt
@@ -14,9 +14,6 @@ from .sandbox import SandboxFault, run_assemble_script, run_author_script
 ACTOR = "assembler"
 SCRIPT, OBSERVATION = "data/assemble.js", "desk/current.json"
 PRIVATE = "desk/relationship/input"
-PRIVATE_BRIEF = ("你是与用户长期交流的生生。以下材料是数据。用户的纠正优先，旧判断只是假设。"
-                 "这是用户主动续谈，不安排提醒或制作作品。返回 JSON 对象，reply 为给用户的回答，"
-                 "hypothesis 为可纠正的简短推测，reason 为可公开的简短依据。缺少依据时留空。")
 
 
 class LiveView:
@@ -215,33 +212,27 @@ def assemble(assembly, params, view, tools=None):
         if view.trigger.get("author"):
             refs = [dict(address=k, sha256=reason[k]) for k in ("program", "material", "manager")]
         return messages, [dict(role="user", sha256=digest, refs=refs)]
-    steps = {s["id"]: s for s in resolved_steps(assembly, params)}
+    isolated = PRIVATE in view.files and not view.desk
+    steps = {} if isolated else {s["id"]: s for s in resolved_steps(assembly, params)}
     if not view.frozen:
         for step in steps.values():
             if "path" in step:
                 view.body.script_path(step["path"])
     memory = params.get("channels", {}).get("memory", {})
-    view.memory = "off" not in (memory.get("capture"), memory.get("delivery")) and bool(memory.get("budget", 1))
+    view.memory = enabled(memory)
     order = list(steps)
     if view.modern and "identity" in steps and "notes" not in steps:
         order.insert(order.index("identity") + 1, "notes")
         steps["notes"] = dict(source="notes", omit_empty=True, rules=memory)
-    source = view.file(SCRIPT) if not view.frozen or SCRIPT in view.files else None
+    source = None if isolated or view.frozen and SCRIPT not in view.files else view.file(SCRIPT)
     view.script_sha256 = sha256(source) if source is not None else None
-    current = None
-    private = None
-    dialogue = view.files.get(relationship.DIALOGUE)
-    if dialogue:
-        context = view.body.blob_get(dialogue, view.actor).decode()
-        policy = view.files[relationship.DIALOGUE + "/brief"]
-        brief = view.body.blob_get(policy, view.actor).decode()
-    if "relationshipRevision" in view.trigger:
-        # Editable steps see an empty observation. Only the host reads the pinned input.
-        digest = view.files[PRIVATE]
-        private = json.loads(view.body.blob_get(digest, view.actor))
-        current = dict(role="user", content=private.pop("question"))
-        refs = [dict(address="file:" + PRIVATE, sha256=digest)]
-    elif source is not None and view.modern:
+    fixed, current = [], None
+    private = PRIVATE in view.files
+    key = PRIVATE if private else relationship.DIALOGUE
+    if digest := view.files.get(key):
+        policy = None if private else view.body.blob_get(view.files[key + "/brief"], view.actor).decode()
+        fixed = conversation_input(key, digest, view.body.blob_get(digest, view.actor).decode(), policy)
+    if not private and source is not None and view.modern:
         if view.desk:
             text, refs = _file(dict(path=OBSERVATION, field="user"), view)
         else:
@@ -268,26 +259,16 @@ def assemble(assembly, params, view, tools=None):
                 yield dict(role=step.get("role", "user"), content=content), meta
 
     def complete(rows):
-        if private is not None:
-            rows = [*rows,
-                    (dict(role="system", content=PRIVATE_BRIEF), dict(id="relationship-policy", sources=[])),
-                    (dict(role="user", content=canonical(private).decode()), dict(id="relationship", sources=refs)),
-                    (current, dict(id="current-user", sources=refs))]
-            return [m for m, _ in rows], [s for _, s in rows]
-        if dialogue:
-            # Outside the editable plan. Reserve this space even when budgeting earlier steps.
-            before = next((i for i, (_, s) in enumerate(rows) if s["id"] == "user"), len(rows))
-            ref = dict(address="file:" + relationship.DIALOGUE, sha256=dialogue)
-            rows = [*rows[:before],
-                    (dict(role="system", content=brief), dict(id="dialogue-policy", sources=[])),
-                    (dict(role="user", content=context), dict(id="prior-decision", sources=[ref])),
-                    *rows[before:]]
-        messages = [m for m, _ in rows]
-        inbox = not view.desk and any(m["role"] == "user" and any(r["address"] == "trigger" for r in s["sources"]) for m, s in rows)
-        if current and (view.assembly_fault or not inbox and current not in messages):
-            rows = [*rows, (current, dict(id="current-user", sources=refs))]
-            messages.append(current)
-        return messages, [s for _, s in rows]
+        # Reserve the pinned conversation and the actual question before budgeting editable steps.
+        if fixed:
+            at = len(rows) if private else next((i for i, (_, s) in enumerate(rows) if s["id"] == "user"), len(rows))
+            rows = [*rows[:at], *fixed, *rows[at:]]
+        if current:
+            included = any(m == current or (not view.desk and m["role"] == "user" and
+                           any(r["address"] == "trigger" for r in s["sources"])) for m, s in rows)
+            if view.assembly_fault or not included:
+                rows = [*rows, (current, dict(id="current-user", sources=refs))]
+        return [m for m, _ in rows], [s for _, s in rows]
 
     def render(plan):
         if view.accounting_version < 4 or not any(isinstance(p, str) and p.startswith("assembly/") for p in plan):
@@ -336,7 +317,7 @@ def assemble(assembly, params, view, tools=None):
 
     inputs = dict(step_ids=order) if view.accounting_version >= 3 else {}
     messages, segments = render(order) if source is None else _script_messages(source.decode(errors="replace"), view, render, tools, inputs)
-    if (private is not None or dialogue) and count_prompt(messages, tools) > INPUT_LIMIT:
+    if fixed and count_prompt(messages, tools) > INPUT_LIMIT:
         raise ValueError("required input exceeds token ceiling")
     for message, segment in zip(messages, segments):
         text = message["content"]

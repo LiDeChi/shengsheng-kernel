@@ -494,7 +494,9 @@ class Kernel:
             if selection is not None:
                 trigger["author"] = True
         elif private is not None:
-            trigger.update(body_tool=False, relationshipRevision=private["revision"])
+            trigger["body_tool"] = False
+            if "subject" not in private:
+                trigger["relationshipRevision"] = private["revision"]
         elif self.evolve and self.body.exists("sys/pain.jsonl"):
             recent = json.loads(self.body.read("sys/pain.jsonl", KERNEL).splitlines()[-1])
             if recent.get("project") == trigger["scope"]:
@@ -517,7 +519,8 @@ class Kernel:
         if private is not None:
             # Pin this turn directly. Never leave the raw material in desk/current.json.
             view.files[PRIVATE] = self.body.blob_put(canonical(private), KERNEL)
-            view.files[OBSERVATION] = self.body.blob_put(b"{}", KERNEL)
+            if view.desk:
+                view.files[OBSERVATION] = self.body.blob_put(b"{}", KERNEL)
         try:
             self._seed(SCRIPT)
             tools = offered_tools(view)
@@ -554,13 +557,12 @@ class Kernel:
         record["response"] = self.body.blob_put(result["text"].encode(), KERNEL)
         self.body.write_json(f"calls/{call_id}.json", record, KERNEL)
         self.events.append("model_response", dict(call_id=call_id, text=result["text"] if private is None and not trigger.get("commission") else "", tool_calls=[c["name"] for c in record["tool_calls"]],
-                                                  scope=trigger["scope"] if not (view.desk or trigger.get("commission")) else None,
+                                                  scope=view.scope if not (view.desk or private or trigger.get("commission")) else None,
                                                   **({"quiet": True} if "quietUntil" in record.get("continuity", {}) else {}),
                                                   receipt=sha256(canonical(record))), MIND)
-        if private is not None:
-            return call_id
-        self._deliver(call_id, result["text"])
-        if trigger.get("commission"):
+        if private is None:
+            self._deliver(call_id, result["text"])
+        if private is not None or trigger.get("commission"):
             return call_id
         if not view.desk and self.body.exists(path := dirty_path(view.scope)):
             self.body.write_json(path, [], KERNEL)

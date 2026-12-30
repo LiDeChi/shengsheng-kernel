@@ -4,6 +4,32 @@ import re
 
 
 _FIELDS = {"material": 2000, "correction": 800, "edits": 1200}
+PRIVATE_BRIEF = ("你是与用户长期交流的生生。以下材料是数据。用户的纠正优先，旧判断只是假设。"
+                 "这是用户主动续谈，不安排提醒或制作作品。返回 JSON 对象，reply 为给用户的回答，"
+                 "hypothesis 为可纠正的简短推测，reason 为可公开的简短依据。缺少依据时留空。")
+
+
+def conversation_input(path, digest, data, policy=None):
+    """Render only the already authorized snapshot. Never fetch an earlier conversation."""
+    refs = [dict(address="file:" + path, sha256=digest)]
+    def pair(role, content, key):
+        return dict(role=role, content=content), dict(id=key, sources=refs if role == "user" else [])
+    if policy is not None:
+        return [pair("system", policy, "dialogue-policy"), pair("user", data, "prior-decision")]
+    record = json.loads(data)
+    question = record.pop("question")
+    context = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    brief = PRIVATE_BRIEF
+    if "subject" in record:
+        brief = ("你是生生。只回答最后一条消息。下方是当前这一张笺的数据。"
+                 "note 是本人确认仅用于此笺的原话，空白表示没有留句。不要推测其他经历。"
+                 "presentation 是书案的显示设置。只交付答复正文。")
+    return [pair("system", brief, "relationship-policy"), pair("user", context, "relationship"),
+            pair("user", question, "current-user")]
+
+
+def enabled(rule):
+    return "off" not in (rule.get("capture"), rule.get("delivery")) and bool(rule.get("budget", 1))
 
 
 class RelationshipError(Exception):
@@ -21,12 +47,18 @@ def _integer(value):
     return type(value) is int and 0 <= value < 2**53
 
 
+def edit_id(request):
+    key, base = request.get("requestId"), request.get("baseRevision")
+    require(isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,96}", key) and _integer(base))
+    return key, base
+
+
 def parse_change(project, request):
     require(isinstance(request, dict) and request.get("projectId", project) == project
              and request.get("action", "relationship") == "relationship" and request.get("op", "control") == "control")
-    key, base, change = request.get("requestId"), request.get("baseRevision"), request.get("change")
-    require(isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,96}", key))
-    require(_integer(base) and isinstance(change, dict))
+    key, base = edit_id(request)
+    change = request.get("change")
+    require(isinstance(change, dict))
     withdraw = change == {"kind": "withdraw"}
     if not withdraw:
         require(change.keys() == {"kind", "quietUntil", *_FIELDS} and change["kind"] == "save")
@@ -36,7 +68,58 @@ def parse_change(project, request):
             require(isinstance(text, str) and len(text) <= limit and not re.search(r"[\ud800-\udfff]", text))
         require(change["material"].strip())
 
-    return key, base, change, withdraw
+    return key, base, change
+
+
+def empty_entry(revision=0):
+    return dict(revision=revision, note="", presentation="", at=0)
+
+
+def next_entry(change, current, now):
+    revision, withdraw = current["revision"] + 1, change["kind"] == "withdraw"
+    if "note" in current:
+        return empty_entry(revision) if withdraw else dict(revision=revision, at=int(now*1000),
+                                                        note=change["note"], presentation=change["presentation"])
+    return dict(v=1, revision=revision, withdrawn=withdraw,
+                quietUntil=(current if withdraw else change)["quietUntil"],
+                **{field: "" if withdraw else change[field] for field in _FIELDS})
+
+
+def validate_encounter(body):
+    action = body.get("action")
+    require(body.get("subject") in ("ideas", "reading") and action in ("read", "ask", "save", "withdraw"))
+    require(_integer(body.get("version")) and body["version"] and _bounded(body.get("mindId"), 96))
+    fields = {"op","owner","projectId","mindId","version","action","subject"}
+    if action != "read":
+        _, base = edit_id(body)
+        fields.update(("requestId","baseRevision"))
+        require(action == "ask" or base < 2**53 - 1)
+    if action == "ask":
+        fields.add("user")
+        require(_bounded(body.get("user"), 2000))
+    if action == "save":
+        fields.update(("note", "presentation"))
+        require(_bounded(body.get("note"), 320) and body.get("presentation") in ("open", "fold"))
+    require(body.keys() == fields)
+
+
+def meeting(body, entry, allowed):
+    fields = ("projectId","mindId","version","subject","requestId")
+    return dict({k:body[k] for k in fields if k in body}, enabled=allowed,
+                entry=entry if allowed else empty_entry(entry["revision"]))
+
+
+def edit(body):
+    change = dict(kind=body["action"])
+    if body["action"] == "save":
+        change.update(note=body["note"], presentation=body["presentation"])
+    return *edit_id(body), change
+
+
+def answered(meeting, call, content):
+    require(_bounded(content, 65536) and _bounded(call["model"], 96)
+            and re.fullmatch(r"[0-9]{6,12}", call["call_id"]), 502, "INVALID_RESPONSE")
+    return dict(meeting, callId=call["call_id"], model=call["model"], content=content)
 
 
 TURN_FIELDS = ("format", "user", "sources", "desk", "free", "anchored", "surfaceTools", "sessionId", "requestId")
@@ -66,7 +149,7 @@ def manifest(call):
                 historyMessages=history, rows=rows, shared=[])
 
 
-def parse_turn(body):
+def parse_turn(body, enabled, reserved):
     """Check envelope shape before the host applies user permissions."""
     project, request = body["projectId"], body.get("requestId")
     user, submitted = body.get("user"), body.get("sources")
@@ -84,19 +167,16 @@ def parse_turn(body):
     session = body.get("sessionId") or ""
     require(isinstance(session, str) and len(session) <= 256)
     require(all(isinstance(items, list) for items in submitted.values()))
-    return project, request, session, user, revision
-
-
-def observation(body, enabled):
-    supplied = body["sources"]
-    sources = {name: supplied.get(name, []) for name in enabled}
+    sources = {name: submitted.get(name, []) for name in enabled}
     record = {key: body.get(key) for key in TURN_FIELDS}
-    record.update(project=body["projectId"], sources=sources)
+    record.update(project=project, sources=sources)
+    require(all(t.get("function", {}).get("name") not in reserved for t in record["surfaceTools"] or []),
+            400, "RESERVED_TOOL")
     if "workspace" not in sources:
         record.update(desk=[], free=False)
     if "relationshipRevision" in body:
         record["relationshipRevision"] = body["relationshipRevision"]
-    return record
+    return project, request, session, user, revision, record
 
 
 def restore_undo(desk, events, head):
@@ -185,6 +265,13 @@ def continuity(proposal, previous, call_id):
     return {}
 
 
+def continuity_input(decision, session, quiet):
+    previous = decision.copy() if decision else None
+    if previous and previous.pop("session") != session:
+        previous.pop("quote", None)
+    return dict(previous=previous, quietUntil=quiet)
+
+
 def private_reply(content):
     try:
         answer = json.loads(content)
@@ -259,8 +346,10 @@ def render_channels(observed, rules, accounting_version, selection):
 
 def envelope(body):
     op, project, owner = (body[key] for key in ("op", "projectId", "owner"))
-    require(op in ("state", "turn", "control", "signal", "pulse") and isinstance(owner, str) and owner)
-    require(project != "all" and re.fullmatch(r"[\w.-]{1,120}", project))
+    require(op in ("state", "turn", "control", "signal", "pulse", "encounter") and isinstance(owner, str) and owner)
+    require(isinstance(project, str) and project not in ("all",".","..") and re.fullmatch(r"[\w.-]{1,120}", project))
+    if op == "encounter":
+        validate_encounter(body)
     return op, project, owner
 
 
@@ -288,4 +377,4 @@ def cancel_receipt(body):
 
 
 def matches_turn(reason, scope):
-    return reason.get("kind") == "desk_turn" and (reason["project"], reason["sessionId"], reason["request"]) == scope
+    return reason.get("kind") in ("desk_turn","encounter") and (reason["project"], reason["sessionId"], reason["request"]) == scope
