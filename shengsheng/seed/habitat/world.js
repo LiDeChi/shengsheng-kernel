@@ -3,9 +3,8 @@ return (() => {
   const {address,signal:{project:p},last_seq:seq}=signal, path=address.slice(5)
   if (/(^|\/)\.|\.(tmp|swp|log|lock|noise)$|~$/i.test(path)) return {wake:false}
   const base='index/'+p+'/', index=base+'world.json', writes={}, json=JSON.stringify
-  const world=JSON.parse(read(index)||'null')||{last_seq:0,facts:[],decisions:{}}
-  if(seq<=world.last_seq) return {wake:false}
-  const text=read(path)?.trim()
+  const changes=[]
+  const text=(signal.source ?? read(path))?.trim()
   if(!text) return {wake:false}
   // Avoid merging long project-relative filenames with the same directory prefix.
   function key(name) {
@@ -19,7 +18,11 @@ return (() => {
     value=String(value).slice(0,320)
     const rel=key(entity)+'/'+key(attribute)
     const slot=base+'facts/'+rel+'.json', archive='data/archive/'+p+'/facts/'+rel+'.jsonl'
-    const old=JSON.parse(writes[slot]||read(slot)||'null')
+    changes.push({entity,attribute,value,slot,archive})
+  }
+  function commit({entity,attribute,value,slot,archive}) {
+    if(!previous.has(slot)) previous.set(slot,read(slot))
+    const old=JSON.parse(writes[slot] || previous.get(slot) || 'null')
     if(old?.value===value) return
     const version=(old?.version||0)+1
     const fact={entity,attribute,value,seq,version,source:path}
@@ -45,6 +48,15 @@ return (() => {
     else for(const [k,v] of Object.entries(row||{}).slice(0,8))
       if(!['timestamp','mtime','updated_at','id','entity'].includes(k)) update(name,k,v)
   }
+  if(!changes.length) return {wake:false}
+  // One index and up to seven distinct prior records. Each name is still scoped
+  // and metered by the host. Later writes in this batch see earlier versions.
+  const slots=[...new Set(changes.map(change=>change.slot))].slice(0,7)
+  const [summary,...values]=read(index,...slots)
+  const previous=new Map(slots.map((slot,i)=>[slot,values[i]]))
+  const world=JSON.parse(summary || 'null') || {last_seq:0,facts:[],decisions:{}}
+  if(seq<=world.last_seq) return {wake:false}
+  for(const change of changes) commit(change)
   if(!Object.keys(writes).length) return {wake:false}
   world.last_seq=seq
   const dkeys=Object.keys(world.decisions||{})

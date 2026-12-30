@@ -56,7 +56,7 @@ python3 -m shengsheng --body ./body set-param recent_events_n 5
 
 默认使用不需要密钥的确定性模型 `echo`。设置 `SHENGSHENG_API_KEY`、`SHENGSHENG_MODEL`（可选 `SHENGSHENG_BASE_URL`）后使用 OpenAI 兼容接口。
 
-## 用 ChatGPT 订阅驱动本机工作台
+## 用 ChatGPT 订阅驱动工作台
 
 安装官方 Codex CLI（命令行选项按 0.180.0 验证），执行 `codex login` 并选择 ChatGPT 登录。确认 `codex login status` 显示 `Logged in using ChatGPT`。按下一节初始化和配对，把内核启动命令替换成：
 
@@ -67,6 +67,15 @@ python3 -m shengsheng --model codex desk --link "$HOME/.shengsheng/freestyle.jso
 每次唤醒启动一个临时只读 Codex 会话，使用订阅额度，默认请求 gpt-6.3-astra。可用 SHENGSHENG_CODEX_MODEL 指定其他订阅型号。调用清单记录请求的型号，失败时不自动降级。仅支持文本。输入包括组装后的消息和本轮 Freestyle 工具定义，发送给 OpenAI。工具请求由 Freestyle 处理。登录由官方客户端管理，API 密钥登录会被拒绝。
 
 重放校验内核交给 CLI 的文本。Codex 内部指令和推理过程由客户端管理。账本按一次 CLI 回合计一次调用，令牌数来自回合用量，订阅剩余额度以官方页面为准。
+
+在受管云端，外层任务的登录状态不能代替内层 CLI 的真实回合。选用已核验的官方客户端，把专用 `CODEX_HOME` 放在仓库、身体和验收材料之外，仅允许当前用户访问。需要登录时由本人在自己的终端执行 `codex login --device-auth` 并在官方页面确认。不要传递凭据、设备码或登录目录。只在受管环境显式设置 `SHENGSHENG_CODEX_CLOUD=1`，将系统提供的代理、免代理域名和证书设置传递给订阅子进程。API 密钥和服务地址覆盖项仍被排除。使用内核时显式指定 `--model codex`。
+
+下面两条命令各使用一次真实订阅回合，使用临时空白身体，结束即清理。第一条从书案发出随机标记，核对回复、用量和重开后的回放。第二条由测试程序安排一次定时唤醒，不写用户消息，检查身体工具、动作回执和回放。动作数可以是零。两项都只测通路，不能证明主体主动发现问题或形成可迁移的新能力。
+
+```sh
+python3 -B scripts/check_subscription.py
+python3 -B scripts/check_subscription.py --timer
+```
 
 ## 连接 Freestyle
 

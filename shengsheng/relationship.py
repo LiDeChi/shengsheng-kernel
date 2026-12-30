@@ -4,46 +4,40 @@ import re
 from bridges.listener import listen, experience_turn
 
 from .body import canonical, sha256
-from bridges.desk_protocol import RelationshipError, require, parse_change, _FIELDS
+from bridges.desk_protocol import RelationshipError, require, parse_change, edit, empty_entry, next_entry, _bounded, continuity, own_words
 
 _ROOT = "desk/relationship"
 
 
-def _path(project):
-    require(isinstance(project, str) and project not in ("all", ".", "..")
-             and re.fullmatch(r"[\w.-]{1,120}", project))
-    return f"{_ROOT}/{sha256(project.encode())}.json"
+def _path(project, subject=None):
+    require(isinstance(project, str) and project not in ("all", ".", "..") and re.fullmatch(r"[\w.-]{1,120}", project))
+    key = "notes/" + sha256(canonical([project,subject])) if subject is not None else sha256(project.encode())
+    return f"{_ROOT}/{key}.json"
 
 
-def _load(body, project):
-    initial = dict(v=1, revision=0, material="", correction="", edits="", quietUntil=0, withdrawn=False)
-    return body.read_json(_path(project), "desk", dict(state=initial, receipts={}))
+def _load(body, project, subject=None):
+    initial = empty_entry() if subject else dict(v=1, revision=0, material="", correction="", edits="", quietUntil=0, withdrawn=False)
+    return body.read_json(_path(project,subject), "desk", dict(state=initial, receipts={}))
 
 
-def state(body, project):
-    return _load(body, project)["state"]
+def state(body, project, subject=None):
+    return _load(body, project, subject)["state"]
 
 
-def apply(body, project, request):
-    key, base, change, withdraw = parse_change(project, request)
-    record = _load(body, project)
+def apply(body, project, request, subject=None):
+    record = _load(body, project, subject)
     current, receipts = record["state"], record["receipts"]
-    # Check retries before the revision. Never cache a response containing old material.
+    key, base, change = edit(request) if subject else parse_change(project, request)
     digest = sha256(canonical([base, change]))
     if key in receipts:
-        if receipts[key] != digest:
-            raise RelationshipError(409, "REQUEST_CONFLICT")
+        require(receipts[key] == digest, 409, "REQUEST_CONFLICT")
         return current
-    if current["revision"] != base:
-        raise RelationshipError(409, "STALE_RELATIONSHIP")
-
-    updated = dict(v=1, revision=base + 1, withdrawn=withdraw,
-                   quietUntil=current["quietUntil"] if withdraw else change["quietUntil"])
-    updated.update({field: "" if withdraw else change[field] for field in _FIELDS})
+    require(current["revision"] == base, 409, "STALE_ENCOUNTER" if subject else "STALE_RELATIONSHIP")
+    if change["kind"] == "ask": return current
+    updated = next_entry(change, current, body.clock())
     receipts[key] = digest
-    # A single replacement also drops the previous revision's model decision.
     body.quiet_until = None
-    body.write_json(_path(project), dict(state=updated, receipts=receipts), "desk")
+    body.write_json(_path(project,subject), dict(state=updated, receipts=receipts), "desk")
     return updated
 
 
@@ -85,14 +79,10 @@ def decision(body, project, revision):
 
 def remember(body, project, revision, call_id, decision):
     record = _load(body, project)
-    if not active(record["state"], revision):
+    if not active(record["state"], revision) or call_id in record.get("calls", ()):
         return False
     require(isinstance(decision, dict) and isinstance(call_id, str) and call_id)
-    # Calls may be retried out of order. Keep only their IDs and the latest judgment.
-    calls = record.setdefault("calls", [])
-    if call_id in calls:
-        return False
-    calls.append(call_id)
+    record.setdefault("calls", []).append(call_id)
     record["decision"] = decision
     body.write_json(_path(project), record, "desk")
     return True
@@ -103,25 +93,15 @@ DIALOGUE = "desk/relationship/dialogue"
 POLICY = "data/dialogue.md"
 
 
-def change(proposal, user, previous, call_id, timestamp):
+def change(proposal, user, previous, call_id, timestamp, *, controls_only=False, acting=False):
     """Accept only grounded updates. A model interpretation never becomes a user quote."""
     from datetime import datetime, timedelta
-    if not isinstance(proposal, dict):
-        return None
-    result = {}
+    if not isinstance(proposal, dict): return
+    user, quote = own_words(user), proposal.get("quote")
+    result = continuity(proposal, previous, call_id, user, acting=acting) if _bounded(quote, 500) and quote in user else {}
+    if controls_only: result.pop("decision", None)
     pause = proposal.get("quietQuote")
-    if isinstance(pause, str) and pause.strip() and len(pause) <= 200 and pause in user:
+    if _bounded(pause, 200) and pause in user:
         tomorrow = datetime.fromtimestamp(timestamp).date() + timedelta(days=1)
         result.update(quietQuote=pause, quietUntil=int(datetime.combine(tomorrow, datetime.min.time()).timestamp() * 1000))
-    kind, quote = proposal.get("change"), proposal.get("quote")
-    if kind in ("start", "correct", "forget") and isinstance(quote, str) and quote.strip() and len(quote) <= 500 and quote in user:
-        fields = {key: proposal.get(key) for key in ("interpretation", "reason", "next")}
-        if kind == "forget":
-            result["forget"] = True
-        elif all(isinstance(v, str) and v.strip() and len(v) <= 320 for v in fields.values()):
-            result["decision"] = dict(fields, change=kind, quote=quote, callId=call_id,
-                                      replaces=previous.get("callId") if previous else None)
-            clue = proposal.get("clue")
-            if isinstance(clue, str) and clue.strip() and len(clue) <= 240:
-                result["decision"]["clue"] = clue
     return result or None

@@ -16,9 +16,17 @@ def main(bind, argv):
     parser.add_argument("--evolve", action="store_true")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("pulse").add_argument("--agent", action="store_true")
-    sub.add_parser("init", help="create a new body")
+    startup = sub.add_parser("init", help="create a new body").add_mutually_exclusive_group()
+    startup.add_argument("--autonomous", action="store_true", help="permit one initial wake and future self-scheduled actions")
+    startup.add_argument("--workspace", choices=("fixed", "notes", "programs"),
+                         help="read-only foreground; set the maximum write scope of separately approved offline activity")
     sub.add_parser("say", help="drop a user message in the inbox").add_argument("text")
-    sub.add_parser("tick", help="run the triggers once")
+    tick = sub.add_parser("tick", help="run the triggers once")
+    decision = tick.add_mutually_exclusive_group()
+    decision.add_argument("--disable-autonomous", action="store_true", help="permanently stop autonomous work without running a turn")
+    decision.add_argument("--enable-autonomous", action="store_true", help="issue the first offline permit for this workspace")
+    tick.add_argument("--observe", action="append", metavar="RECEIPT",
+                      help="also allow the exact original text of this authenticated foreground reply's input")
     sub.add_parser("run", help="tick forever").add_argument("--interval", type=float, default=1.0)
     sub.add_parser("replay", help="rebuild recorded contexts and compare").add_argument("call_id", nargs="?")
     sub.add_parser("ledger", help="cost totals by actor and operation")
@@ -34,7 +42,10 @@ def main(bind, argv):
         print_pulse(ROOT, args.agent)
         return 0
 
-    if cmd not in ("desk", "run", "tick"):
+    disable = getattr(args, "disable_autonomous", False)
+    if cmd == "tick" and args.observe and not args.enable_autonomous:
+        parser.error("--observe needs --enable-autonomous")
+    if cmd not in ("desk", "run", "tick") or disable:
         model = None
     elif args.model == "echo":
         from .echo import EchoModel
@@ -54,13 +65,20 @@ def main(bind, argv):
     # The parser never receives a kernel, a live body or a file reader.
     actions = bind(args.body, model, args.evolve)
     if cmd == "init":
-        actions["init"]()
+        if args.autonomous and not args.evolve:
+            parser.error("--autonomous requires --evolve")
+        actions["init"](autonomous=args.autonomous, **({"workspace": args.workspace} if args.workspace else {}))
         print(f"initialised {Path(args.body).resolve()}")
     elif cmd == "say":
         print(actions["say"](args.text))
     elif cmd == "set-param":
         print(actions["set-param"](args.name, args.value))
+    elif disable:
+        actions["disable"]()
+        print("autonomous operation disabled")
     elif cmd in ("tick", "run"):
+        if cmd == "tick" and args.enable_autonomous:
+            actions["authorize"](args.observe or [])
         ticks(actions["tick"], getattr(args, "interval", None))
     elif cmd == "desk":
         if not actions["ready"]():

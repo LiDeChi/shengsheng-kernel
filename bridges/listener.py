@@ -91,14 +91,11 @@ def quoted_work(kernel, user, sources, rules, reason):
         from .work_notes import attention
         attention(kernel, row, target)
     fast = CodexModel("gpt-6-luna")
-    started = kernel.body.timer()
     messages = _messages(dict(target=target, observation=None), question.strip())
     try:
         result = kernel._infer(messages, [], reason, {"files": {}}, model=fast)
     except (RuntimeError, OSError, TimeoutError, ValueError):
         return
     require(result is not None, 499, "PREEMPTED")
-    usage = {k: result[k] for k in ("prompt_tokens", "completion_tokens")}
-    kernel.body.meter("mind", "model", fast.name, 0, started=started, **usage)
     if not result.get("tool_calls") and result.get("text", "").strip():
         row["listener"] = dict(model=fast.name, text=result["text"].strip())

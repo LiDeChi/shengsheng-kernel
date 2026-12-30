@@ -9,7 +9,8 @@ import sys
 from threading import Lock
 from time import monotonic, process_time
 
-from .body import canonical
+from bridges.quickjs_wire import bind_json, packet
+from .body import canonical, require
 from .contracts import SANDBOX_MAX_MEM_BYTES, SANDBOX_MAX_WALL_MS, SANDBOX_WRITABLE_PREFIXES, SignalOutcome
 
 _worker = None
@@ -25,23 +26,20 @@ class SandboxFault(Exception):
 def _serve(pipe):
     import quickjs
 
-    pipe.send_bytes(b"ready")
     while True:
-        code, inputs, names = json.loads(pipe.recv_bytes())
+        # Prepare a new, empty realm while the parent is handling the previous
+        # result. No input or program crosses the pipe until its deadline is set.
+        ctx = quickjs.Context()
+        ctx.set_memory_limit(SANDBOX_MAX_MEM_BYTES)
+        ctx.eval("delete globalThis.Date; delete Math.random")
+        # The Python binding truncates primitive JS strings at NUL. Pass JSON
+        # across the boundary, so neither source bytes nor paths are shortened.
+        wrap = ctx.eval("((parse, stringify) => f => (...args) => parse(f(stringify(args))))(JSON.parse,JSON.stringify)")
+        assign = ctx.eval("(name, value) => { globalThis[name] = JSON.parse(value); }")
+        pipe.send_bytes(b"ready")
         start = process_time()
         try:
-            ctx = quickjs.Context()
-            ctx.set_memory_limit(SANDBOX_MAX_MEM_BYTES)
-            ctx.eval("delete globalThis.Date; delete Math.random")
-
-            def read(name, *args):
-                pipe.send_bytes(canonical([name, args, None]))
-                return ctx.parse_json(pipe.recv_bytes().decode())
-
-            for name in names:
-                ctx.add_callable(name, lambda *args, key=name: read(key, *args))
-            for name, value in inputs.items():
-                ctx.set(name, ctx.parse_json(canonical(value).decode()))
+            code = bind_json(ctx, pipe, wrap, assign)
             reply = ["result", ctx.eval(f"JSON.stringify((function(){{\n{code}\n}})())")]
         except Exception as exc:
             reply = ["memory" if "out of memory" in str(exc) else "runtime", str(exc)]
@@ -61,8 +59,7 @@ def _stop():
 
 def _start():
     global _worker
-    if _worker and _worker[0].poll() is not None:
-        _stop()
+    if _worker and _worker[0].poll() is not None: _stop()
     if not _worker:
         pipe, child = Pipe()
         with child:
@@ -70,31 +67,35 @@ def _start():
             proc = subprocess.Popen([sys.executable, "-m", "shengsheng.sandbox", str(fd)],
                                     cwd=Path(__file__).resolve().parents[1], env={}, pass_fds=(fd,))
         _worker = proc, pipe
-        try:
-            ready = pipe.poll(5) and pipe.recv_bytes(5) == b"ready"
-        except (EOFError, OSError):
-            ready = False
-        if not ready:
-            _stop()
-            raise SandboxFault("runtime", "sandbox worker failed to start")
+    if not _worker[1].poll(5):
+        _stop()
+        raise SandboxFault("runtime", "sandbox worker failed to start")
     return _worker[1]
 
 
 def prewarm():
-    with _lock:
-        _start()
+    with _lock: _start()
 
 
 def _execute(code, inputs, readers, usage):
     with _lock:
         pipe = _start()
-        deadline = monotonic() + SANDBOX_MAX_WALL_MS / 1000
         try:
-            pipe.send_bytes(canonical([code, inputs, list(readers)]))
+            # No input, source or callback has reached this fresh context yet.
+            if pipe.recv_bytes(5) != b"ready":
+                raise SandboxFault("runtime", "sandbox worker failed to start")
+            deadline = monotonic() + SANDBOX_MAX_WALL_MS / 1000
+            # Opt-in source sections. The complete program is pinned and metered, and selection
+            # is inside the same wall deadline. Source text, never input data, supplies the code.
+            if code.startswith("// @phase *\n") and isinstance(signal := inputs.get("signal"), dict):
+                sections = (s.partition("\n") for s in ("\n"+code).split("\n// @phase ")[1:])
+                code = "\n".join(src for tags,_,src in sections if tags == "*" or signal.get("phase") in tags.split())
+            # Reuse the host's JSON bytes in QuickJS. JSON escapes literal newlines;
+            # only the final field is code. Keep serialization inside the deadline.
+            pipe.send_bytes(packet(code, inputs, readers, canonical))
             while monotonic() < deadline and pipe.poll(max(0, deadline - monotonic())):
                 name, value, cpu = json.loads(pipe.recv_bytes(SANDBOX_MAX_MEM_BYTES * 2))
-                if monotonic() >= deadline:
-                    break
+                if monotonic() >= deadline: break
                 if cpu is not None:
                     usage["cpu_ms"] = cpu
                     return name, value
@@ -102,8 +103,7 @@ def _execute(code, inputs, readers, usage):
                 if monotonic() < deadline:
                     pipe.send_bytes(canonical(data.decode() if isinstance(data, bytes) else data))
         finally:
-            if "cpu_ms" not in usage:
-                _stop()
+            if "cpu_ms" not in usage: _stop()
         raise SandboxFault("timeout", f"{SANDBOX_MAX_WALL_MS}ms")
 
 
@@ -111,22 +111,17 @@ def _run(code, inputs, readers, body):
     start, usage, failed = monotonic(), {}, True
     try:
         kind, value = _execute(code, inputs, readers, usage)
-        if kind != "result":
-            raise SandboxFault(kind, value)
+        if kind != "result": raise SandboxFault(kind, value)
         result = json.loads(value)
         canonical(result)
         if isinstance(result, dict) and ("candidates" in inputs or "channels" in inputs):
-            if set(result) not in ({"notes"}, {"observations"}):
-                raise ValueError("invalid selection")
+            require(set(result) in ({"notes"}, {"observations"}), "invalid selection", ValueError)
         elif "trigger" in inputs:
-            if not isinstance(result, list) or not result and "step_path" not in inputs:
-                raise ValueError("expected messages")
+            require(isinstance(result, list) and (result or "step_path" in inputs), "expected messages", ValueError)
             for message in result:
-                if isinstance(message, str) and "step_ids" in inputs:
-                    continue
-                if (not isinstance(message, dict) or set(message) != {"role", "content"} or
-                        not isinstance(message["content"], str) or message["role"] not in ("system", "user", "assistant")):
-                    raise ValueError("invalid message")
+                if isinstance(message, str) and "step_ids" in inputs: continue
+                require(isinstance(message, dict) and set(message) == {"role", "content"} and isinstance(message["content"], str)
+                        and message["role"] in ("system", "user", "assistant"), "invalid message", ValueError)
         else:
             for path, text in result.get("writes", {}).items():
                 if (not path.startswith(SANDBOX_WRITABLE_PREFIXES) or not isinstance(text, str)
@@ -158,8 +153,7 @@ def run_signal_script(code, signal, state, read_fn, *, body=None) -> SignalOutco
 
 def run_assemble_script(code, trigger, view, source=None, **inputs) -> list[dict | str]:
     readers = dict(view_file=view.file, view_events=lambda n: view.events()[-n:] if n > 0 else [], view_ledger=view.ledger)
-    if source:
-        readers["view_source"] = source
+    if source: readers["view_source"] = source
     return _run(code, {"trigger": trigger, **inputs}, readers, getattr(view, "body", None))
 
 

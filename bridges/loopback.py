@@ -56,6 +56,8 @@ def listen(desk, port):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             if stream:
+                # Both frames are already final. Incremental producers must omit this hint.
+                self.send_header("X-Shengsheng-Delivery", "complete-v1")
                 self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
