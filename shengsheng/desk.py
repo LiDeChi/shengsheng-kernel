@@ -21,7 +21,7 @@ class Desk:
         self.receipts, self.recent, self.public, self.boundaries = {}, {}, {}, {}
         events = kernel.events.verified(DESK)
         require(events is not None, 409, "INVALID_HISTORY")
-        self.cancelled = {e["data"]["digest"] for e in events if e["type"] == "desk_cancel"}
+        self.cancelled = kernel.cancelled = {e["data"]["digest"] for e in events if e["type"] == "desk_cancel"}
         self.decisions, self.body.chat_pauses, self.history = {}, {}, {}
         latest = {}
         for event in events:
@@ -132,9 +132,7 @@ class Desk:
         if action == "cancel":
             scope = wire.cancel_scope(body)
             require((scope[0], scope[2]) not in self.receipts, 409, "TURN_COMMITTED")
-            if (digest := sha256(canonical(scope))) not in self.cancelled:
-                self.kernel.events.append("desk_cancel", dict(digest=digest), "user")
-                self.cancelled.add(digest)
+            self.kernel.cancel_turn(scope, "user")
             if wire.matches_turn(active, scope): self.kernel.preempt()
             return wire.cancel_receipt(body)
         if action == "relationship":
@@ -154,14 +152,13 @@ class Desk:
         if edit or action in ("resume", "resumeWake", "veto"):
             desk.pop("interruptedWake", None)
             desk["resumeWake"] = version if action == "resumeWake" else None
-        if edit:
-            if edit.get("checkout"):
-                self.kernel.rules.checkout(edit["checkout"], "user", "desk undo")
-            else:
-                channels[edit["channel"]]["capture"] = edit["after"]
-                new = self.kernel.rules.set_param("channels", channels, "user")
-                if action == "capture":
-                    wire.captured(desk, version, new, edit, self.body.clock())
+        if edit and edit.get("checkout"):
+            self.kernel.rules.checkout(edit["checkout"], "user", "desk undo")
+        elif edit:
+            channels[edit["channel"]]["capture"] = edit["after"]
+            new = self.kernel.rules.set_param("channels", channels, "user")
+            if action == "capture":
+                wire.captured(desk, version, new, edit, self.body.clock())
         if action=="preempt" or action=="pause" and "claim" in active or edit or action=="share" and not desk["share"]:
             self.kernel.preempt(action)
         if action == "veto": self.kernel.disable_autonomous()
@@ -194,9 +191,8 @@ class Desk:
             return payload
 
     def _turn(self, body):
-        _, params = self._channels(body)
+        channels = self._channels(body)[1]["channels"]
         meeting = dialogue = private = observation = None
-        channels = params["channels"]
         active = self.kernel.active[0] if self.kernel.active else {}
         if body.get("op") == "encounter":
             action, project, subject = body["action"], body["projectId"], body["subject"]
@@ -249,7 +245,7 @@ class Desk:
                 prior = self.decisions.get(project)
                 dialogue = wire.continuity_input(prior if prior and self.body.available(project, prior["callId"]) else None, session, quiet)
             if sources.get("component") and not self._desk_state()["paused"]:
-                listener.quoted_work(self.kernel, user, sources, params["channels"], reason)
+                listener.quoted_work(self.kernel, user, sources, channels, reason)
                 self._channels(body)
         call_id = self.kernel._wake([reason], private=private, observation=None if private else observation, dialogue=dialogue)
         require(call_id is not False, 499, "PREEMPTED")

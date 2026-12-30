@@ -69,10 +69,9 @@ class Kernel:
     def _local(self, path, signal, *, pinned=None):
         if path == "data/habitat/world.js":
             allowed, source = ("index/" + signal["signal"]["project"] + "/",), signal["address"][5:]
-        elif path == "data/habitat/author.js":
-            allowed, source = ("data/authors/" + signal["author_id"] + "/", "world/search/", "world/feedback/"), None
         else:
-            raise BodyError("unknown habitat script")
+            require(path == "data/habitat/author.js", "unknown habitat script")
+            allowed, source = ("data/authors/" + signal["author_id"] + "/", "world/search/", "world/feedback/"), None
 
         def load(key):
             require((key == source or key.startswith(allowed)) and self.body.available(key), "out of scope")
@@ -106,10 +105,9 @@ class Kernel:
                 if key.startswith(f"data/archive/{project}/") and key.endswith(".jsonl"):
                     for line in text.splitlines():
                         self.body.archive_append(key, line, json.loads(line)["version"], KERNEL)
-                elif key.startswith(f"index/{project}/") and key.endswith(".json"):
-                    self.body.write_json(key, cap_hot_json(json.loads(text)), KERNEL)
                 else:
-                    raise BodyError("wrong project")
+                    require(key.startswith(f"index/{project}/") and key.endswith(".json"), "wrong project")
+                    self.body.write_json(key, cap_hot_json(json.loads(text)), KERNEL)
             forward = data["kind"] == "creator_csv" and data.get("eligible") is True and action.get("forward", True) is True
             info = dict(kind=data["kind"], project=project, forward=forward, path=path, program=program)
             event = self.archive("world_signal", dict(kind="world_signal", path=path, request=digest), info=info)
@@ -202,9 +200,16 @@ class Kernel:
             self.body.write(OBSERVATION, b"{}", KERNEL)
         return active
 
+    def cancel_turn(self, scope, actor):
+        if (digest := sha256(canonical(scope))) not in self.cancelled:
+            self.events.append("desk_cancel", dict(digest=digest), actor)
+            self.cancelled.add(digest)
+
     def preempt(self, reason="interrupted"):
         if not self.active: return
         trigger, cancel = self._release()
+        if self.paired and trigger.get("trigger") == "desk" and trigger.get("kind") in ("desk_turn", "encounter"):
+            self.cancel_turn((trigger["project"], trigger["sessionId"], trigger["request"]), KERNEL)
         if cancel: cancel()
         if claim := trigger.get("claim"):
             state = self.body.read_json(WAKE_STATE, KERNEL)
