@@ -350,6 +350,7 @@ class Kernel:
 
     def _seed(self, path, package=Path(__file__).with_name("seed")):
         if self.body.exists(path): return
+        if WORKSPACE in self.body.links and path in ("data/identity.md", relationship.POLICY): package /= "workspace"
         if path == SCRIPT:
             package = package.parent
             for file in (package / "assembly").glob("*.js"):
@@ -367,7 +368,8 @@ class Kernel:
             require(self.evolve and not autonomous and workspace in ("fixed", "notes", "programs"), "invalid workspace")
             self.body.bind(WORKSPACE, workspace)
         self.body.write_json(GUARD, DEFAULTS["guard"], DESIGNER)
-        self.body.write("data/identity.md", DEFAULT_IDENTITY.encode(), DESIGNER)
+        if workspace: self._seed("data/identity.md")
+        else: self.body.write("data/identity.md", DEFAULT_IDENTITY.encode(), DESIGNER)
         self._seed(SCRIPT)
         self.body.write_json(TRIGGERS, DEFAULTS["triggers"], DESIGNER)
         self.rules.commit(DEFAULT_ASSEMBLY, DEFAULT_PARAMS, DESIGNER)

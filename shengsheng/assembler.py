@@ -5,7 +5,7 @@ import re
 
 from . import relationship
 from bridges.desk_protocol import _channel, conversation_input, enabled
-from bridges.runtime_profile import cited, document, history, inbox, insert_context, ledger_totals, note_display, section, summary
+from bridges.runtime_profile import cited, document, history, inbox, insert_context, ledger_totals, note_display, repair, section, summary
 from .body import canonical, dirty_path, require, sha256
 from .contracts import SANDBOX_MAX_WALL_MS
 from .models import INPUT_LIMIT, count_prompt
@@ -72,16 +72,12 @@ def _source(step, view, selection=None):
     return document(step, view.file(path), view.files[path], view.accounting_version, selection)
 
 
-def _repair(code, fault):
-    return [{"role": "user", "content": f"Repair {SCRIPT}: {fault}\n{code}"}]
-
-
 def _script_messages(code, view, render, tools, inputs):
     # Old manifests held only the hash of the repair. New calls bind the actual
     # fault in their event receipt, independent of the replay machine's clock.
     if view.legacy_hash:
         faults = (f"timeout: {SANDBOX_MAX_WALL_MS}ms", "runtime: input exceeds token ceiling")
-        view.assembly_fault = next((f for f in faults if context_hash(_repair(code, f)) == view.legacy_hash), view.assembly_fault)
+        view.assembly_fault = next((f for f in faults if context_hash(repair(SCRIPT, code, f)) == view.legacy_hash), view.assembly_fault)
     if not view.assembly_fault:
         try:
             result = run_assemble_script(code, view.trigger, view, **inputs)
@@ -96,7 +92,7 @@ def _script_messages(code, view, render, tools, inputs):
                 # The authenticated sandbox boundary precedes the mandatory user message.
                 return render(json.loads(view.body.blob_get(view.script_output, "replay")))
             view.assembly_fault = str(fault)
-    return render(_repair(code, view.assembly_fault))
+    return render(repair(SCRIPT, code, view.assembly_fault))
 
 
 def _candidates(step, view):

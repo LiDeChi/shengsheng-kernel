@@ -11,6 +11,11 @@ def cited(name, message, path, digest):
     return message, dict(id=name, sources=[dict(address="file:" + path, sha256=digest)])
 
 
+def repair(path, code, fault):
+    """Retain the historical message bytes used when replaying a failed assembly."""
+    return [{"role": "user", "content": f"Repair {path}: {fault}\n{code}"}]
+
+
 def section(step, text, sources, *audit):
     content = f"## {step['label']}\n{text}" if step.get("label") else text
     meta = dict(id=step["id"], sources=sources)
