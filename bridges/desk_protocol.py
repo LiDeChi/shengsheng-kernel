@@ -192,6 +192,96 @@ def parse_turn(body, enabled, reserved):
     return project, request, session, user, revision, record
 
 
+def _desk_key(value):
+    return isinstance(value, str) and re.fullmatch(r"[\w.:-]{1,180}", value) is not None
+
+
+def _current_reference(row, user):
+    """Work text has a separate, one-turn grant in the explicit quote header."""
+    if not isinstance(user, str):
+        return {}
+    header, _, question = user.rpartition("【用户提问】")
+    key, digest = row.get("id"), row.get("manifest_sha256")
+    if (not _desk_key(key) or key != row.get("work_id") or not question.strip()
+            or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+            or f"【作品引用 {key} {digest}】" not in header):
+        return {}
+    fields = {"kind", "id", "work_id", "author_id", "work_version", "manifest_sha256",
+              "title", "question", "reading_rows", "left_to_right"}
+    return {k:v for k,v in row.items() if k in fields}
+
+
+def _observation(channel, row, user):
+    """Project a legacy record onto the structural fields produced by the desk.
+
+    A row's position is significant for matching the model's tool input to a
+    live object. Unknown rows have an empty projection, never a new position.
+    """
+    if not isinstance(row, dict):
+        return {}
+    if channel == "tools":
+        name, status = row.get("tool"), row.get("status")
+        if not _desk_key(name) or status not in ("done","failed","cancelled","skipped","error","spec"):
+            return {}
+        out = dict(tool=name, status=status)
+        if status == "spec" and isinstance(spec := row.get("spec"), dict):
+            # Static paper API shape. Arguments and past tool results are not a spec.
+            allowed = {"fields","styleTokens","columns","mode","items","op","props","envStage"}
+            out["spec"] = {k:v for k,v in spec.items() if k in allowed and _bounded(v, 1024)}
+            if isinstance(required := spec.get("required"), list) and all(map(_desk_key, required)):
+                out["spec"]["required"] = required
+        return out
+    number = lambda v: type(v) in (int,float) and abs(v) <= 1e9
+    if channel == "component" and row.get("kind") == "quoted_work":
+        return _current_reference(row, user)
+    if channel == "component" and _desk_key(row.get("softwareId")):
+        if not _integer(row.get("revision")) or not isinstance(row.get("metrics"), dict):
+            return {}
+        metrics = {k:v for k,v in row["metrics"].items() if type(v) is bool or number(v)}
+        clean = dict(softwareId=row["softwareId"], revision=row["revision"], metrics=metrics)
+        if not valid_reading(clean):
+            return {}
+        if _desk_key(row.get("ifMatch")):
+            clean["ifMatch"] = row["ifMatch"]
+        return clean
+    if channel == "component" and row.get("kind") == "checklist" and _desk_key(row.get("instanceId")):
+        ordinals, total = row.get("checkedOrdinals"), row.get("total")
+        if (_desk_key(row.get("hash")) and _integer(total) and isinstance(ordinals, list)
+                and all(_integer(n) and 1 <= n <= total for n in ordinals)):
+            return dict(kind="checklist", instanceId=row["instanceId"], hash=row["hash"], total=total,
+                        checkedOrdinals=ordinals, numbering="序号从1开始")
+        return {}
+    if row.get("name") != channel or not _desk_key(row.get("kind")):
+        return {}
+    if row["kind"] == "yuwan_offer" and channel == "interactions":
+        keys = ("name","kind","id","event_id","first")
+        return {k:row[k] for k in keys if _desk_key(row.get(k))} | ({"base":row["base"]} if _integer(row.get("base")) else {})
+    if row.get("type") not in ("check","uncheck","progress","open","move","expand","quote","error",
+                               "highlight","save_request","summary","annotation","apply") or not _integer(row.get("at")):
+        return {}
+    names = ("name","kind","type","targetId","id","hash","sessionId","blockId","ifMatch")
+    counts = ("at","line","index","total","completed","taps","seeks","hits","lit")
+    clean = {k:row[k] for k in names if _desk_key(row.get(k))}
+    clean.update({k:row[k] for k in counts if _integer(row.get(k))})
+    if number(row.get("time")):
+        clean["time"] = row["time"]
+    if isinstance(anchor := row.get("anchor"), dict):
+        clean["anchor"] = {k:v for k,v in anchor.items() if k in ("x","y","time") and number(v)}
+    if isinstance(changes := row.get("changes"), list):
+        clean["changes"] = []
+        for patch in changes[:64]:
+            if not isinstance(patch, dict) or not _desk_key(patch.get("rule_id")):
+                continue
+            change = dict(rule_id=patch["rule_id"])
+            change.update({k:v for k,v in patch.items() if k in ("deleted","locked") and type(v) is bool})
+            if number(patch.get("threshold")):
+                change["threshold"] = patch["threshold"]
+            if isinstance(ids := patch.get("removedBasis"), list):
+                change["removedBasis"] = [n for n in ids[:8] if _integer(n)]
+            clean["changes"].append(change)
+    return clean
+
+
 def after_change(record, confirmed):
     """Project legacy and new desk packets onto post-change material only.
 
@@ -224,8 +314,7 @@ def after_change(record, confirmed):
     desk = []
     for item in (record["desk"] or [])[-32:]:
         if isinstance(item, dict):
-            row = {k:v for k,v in item.items() if k in ("id","kind","instanceId","hash")
-                   and isinstance(v,str) and re.fullmatch(r"[\w.:-]{1,180}", v)}
+            row = {k:v for k,v in item.items() if k in ("id","kind","instanceId","hash") and _desk_key(v)}
             if "id" in row and "kind" in row:
                 desk.append(row)
     record["desk"] = desk
@@ -234,6 +323,9 @@ def after_change(record, confirmed):
     for key in ("memory", "environment"):
         if key in sources:
             sources[key] = []
+    for key in ("interactions", "component", "tools"):
+        if key in sources:
+            sources[key] = [_observation(key, row, record["user"]) for row in sources[key]]
 
 
 def restore_undo(desk, events, head):
