@@ -517,7 +517,8 @@ class Kernel:
     def _profile(self, view):
         scope, log = view.scope, self.events.verified(KERNEL)
         require(log is not None, "corrupt history")
-        prior = next((c for c in self.events.responses(KERNEL, newest=True) if "actions" in c and c["trigger"].get("scope")==scope), {})
+        prior = next((c for e in reversed(log) if (c := self.events.response(KERNEL, e))
+                      and "actions" in c and c["trigger"].get("scope") == scope), {})
         effects = [e["data"] for e in log if e["type"]=="action_result" and e["data"]["call_id"]==prior.get("call_id")]
         project = "data/" if scope == DEFAULT_PROJECT else f"data/projects/{scope}/"
         names = {"data/" + p[len(project):] for p in self.body.glob(project + "**/*")} | TEMPLATES

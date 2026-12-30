@@ -39,11 +39,14 @@ class EventLog:
 
     def verify(self, actor): return self.verified(actor) is not None
 
+    def response(self, actor, event):
+        # Only use records from verified(). A call file alone is not a receipt.
+        if event["type"] != "model_response": return
+        data = event["data"]
+        call = self.body.read_json(f"calls/{data['call_id']}.json", actor)
+        if call and sha256(canonical(call)) == data.get("receipt"): return call
+
     def responses(self, actor, *, quiet_only=False, newest=False):
         events = self.verified(actor) or ()
-        for event in reversed(events) if newest else events:
-            data = event["data"]
-            if event["type"] != "model_response" or quiet_only and not data.get("quiet"):
-                continue
-            call = self.body.read_json(f"calls/{data['call_id']}.json", actor)
-            if call and sha256(canonical(call)) == data.get("receipt"): yield call
+        rows = reversed(events) if newest else events
+        return filter(None, (self.response(actor,e) for e in rows if not quiet_only or e["data"].get("quiet")))
