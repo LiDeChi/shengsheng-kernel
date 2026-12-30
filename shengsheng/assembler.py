@@ -43,7 +43,7 @@ class LiveView:
         elif not self.desk and rel == "wake/dirty.json":
             key = self.body.script_path(dirty_path(self.scope))
         else:
-            key = self.body.material(rel, self.scope)
+            key = self.body.material(rel, self.scope, source=self.trigger.get("basis"))
             require(not key.startswith("index/") or self.note_allowed(key), "note outside this project", ValueError)
         data = self.body.read(key, ACTOR) if self.body.exists(key) else None
         self.files[rel] = self.body.blob_put(data, ACTOR) if data is not None else None
@@ -56,10 +56,8 @@ class LiveView:
 
     def events(self):
         rows = self._events.read(self.actor, upto=self.log_seq)
-        if not self.scope:
-            return rows
-        if self.desk:
-            return rows[-1:]
+        if not self.scope: return rows
+        if self.desk: return rows[-1:]
         return [e for e in rows if e["type"] in ("wake", "model_response") and e["data"].get("scope") == self.scope
                 and not any(r.get("kind") in ("desk_turn", "commission", "encounter") for r in e["data"].get("reasons", []))]
 
@@ -127,7 +125,7 @@ def _candidates(step, view):
     if "relationshipRevision" in view.trigger or "off" in (rule.get("capture"), rule.get("delivery")):
         return []
     if not view.frozen:
-        paths = [p for p in view.body.glob("index/**/*") if view.note_allowed(p)]
+        paths = [p for p in view.body.glob("index/**/*") if view.note_allowed(p) and view.body.available(p, view.trigger.get("basis"))]
         view.note_paths = sorted(paths, key=lambda p: view.body.path(p).stat().st_mtime_ns, reverse=True)[:rule.get("window", 16)]
     return view.note_paths
 
@@ -139,8 +137,7 @@ def _notes(step, view, selection=None):
         raise ValueError("invalid note selection")
     notes, sources, budget = [], [], min(1200, rule.get("budget", 1200))
     for path in choices:
-        if budget <= 0:
-            break
+        if budget <= 0: break
         text, refs = _file({"path": path}, view)
         notes.append(f"[{path}] {text}"[:budget])
         sources.extend(refs)
@@ -234,8 +231,7 @@ def assemble(assembly, params, view, tools=None):
         if view.accounting_version < 4 or not any(isinstance(p, str) and p.startswith("assembly/") for p in plan):
             return complete(list(parts(plan, SCRIPT)))
         rows = []
-        if len(plan) > 16:
-            raise SandboxFault("runtime", "maximum 16 assembly steps")
+        if len(plan) > 16: raise SandboxFault("runtime", "maximum 16 assembly steps")
         for i, name in enumerate(plan):
             try:
                 require(isinstance(name, str) and re.fullmatch(r"assembly/[\w-]{1,64}\.js", name), "expected assembly/name.js", ValueError)
@@ -243,8 +239,7 @@ def assemble(assembly, params, view, tools=None):
                 code = view.file(path)
                 require(code and len(code) <= 4096, "missing or oversized script", ValueError)
                 result = view.step_runs.get(str(i), {}).get("output") if view.frozen else None
-                if isinstance(result, str):
-                    raise ValueError(result)
+                if isinstance(result, str): raise ValueError(result)
                 if result is None:
                     def read_source(key):
                         return next((msg["content"] for msg, _ in parts([key], path)), None)

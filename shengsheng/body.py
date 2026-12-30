@@ -14,22 +14,19 @@ import time
 
 from .contracts import ACTOR_DEFAULT_ORIGIN, ORIGINS, PROTECTED_DIRS, SANDBOX_WRITABLE_PREFIXES
 
-LEDGER = "ledger/costs.jsonl"
-DESIGNER = "designer"
-KERNEL = "kernel"
+LEDGER, LINKS = "ledger/costs.jsonl", "wake/decision-sources.json"
+DESIGNER, KERNEL = "designer", "kernel"
 IMMUTABLE = ("rules/versions/", "blobs/", "calls/")
 DEFAULT_PROJECT = "proj-default"
 TEMPLATES = {"data/assemble.js", "data/identity.md", "data/dialogue.md",
              *("data/assembly/" + p.name for p in Path(__file__).with_name("assembly").glob("*.js"))}
 
 
-class BodyError(Exception):
-    pass
+class BodyError(Exception): pass
 
 
 def require(ok, message, error=BodyError):
-    if not ok:
-        raise error(message)
+    if not ok: raise error(message)
 
 
 def dirty_path(project):
@@ -98,6 +95,7 @@ class Body:
                 tmp.unlink(missing_ok=True)
         self.ledger_seq = count_lines(ledger := self.path(LEDGER))
         ledger.parent.mkdir(parents=True, exist_ok=True)
+        self.links = self.read_json(LINKS, KERNEL, {})
 
     def path(self, rel):
         root = str(self.root)
@@ -147,7 +145,21 @@ class Body:
         self.path(rel)
         return rel
 
-    def material(self, rel, project, *, writing=False):
+    def bind(self, key, source):
+        # Project IDs have no slash. File keys are fully resolved, project-specific addresses.
+        # None records a neutral replacement of an existing output. False bars every reader.
+        self.write_json(LINKS, self.links | {key: source}, KERNEL)
+        self.links[key] = source
+
+    def available(self, key, source=None):
+        return self.links.get(key) is None or bool(source and self.notes_allowed and self.links[key] == source)
+
+    def material(self, rel, project, *, source=None):
+        key = self.address(rel, project)
+        require(self.available(key, source), "retired or private material")
+        return key
+
+    def address(self, rel, project, *, writing=False):
         """Resolve an untrusted logical name without exposing the physical project tree."""
         require(self.script_path(rel).startswith(SANDBOX_WRITABLE_PREFIXES), "private record")
         if project is None:
@@ -172,12 +184,23 @@ class Body:
             return shared if self.exists(shared) else rel
         return target
 
+    def publish(self, rel, text, actor, project, source):
+        require(not source or rel not in TEMPLATES and rel != "data/on_signal.js" and
+                not rel.startswith("data/assembly/"), "shared program")
+        key = self.address(rel, project, writing=True)
+        linked = source or self.links.get(key) is not None
+        if linked:
+            require(key in self.links or not self.exists(key), "independent file")
+            # Quarantine across replacement. A crash at either boundary cannot expose the previous bytes.
+            self.bind(key, False)
+        self.write(key, text.encode(), actor)
+        if linked: self.bind(key, source)
+
     def read(self, rel, actor, origin=None, *, scoped=False):
         origin = resolve_origin(actor, origin)
         started = self.timer()
         path = self.root / self.script_path(rel) if scoped else self.path(rel)
-        if scoped and not path.is_file():
-            return None
+        if scoped and not path.is_file(): return None
         data = path.read_bytes()
         self.meter(actor, "read", rel, len(data), origin, started)
         return data

@@ -33,8 +33,7 @@ def apply(body, project, request, subject=None):
         require(receipts[key] == digest, 409, "REQUEST_CONFLICT")
         return current
     require(current["revision"] == base, 409, "STALE_ENCOUNTER" if subject else "STALE_RELATIONSHIP")
-    if change["kind"] == "ask":
-        return current
+    if change["kind"] == "ask": return current
     updated = next_entry(change, current, body.clock())
     receipts[key] = digest
     body.quiet_until = None
@@ -97,8 +96,7 @@ POLICY = "data/dialogue.md"
 def change(proposal, user, previous, call_id, timestamp):
     """Accept only grounded updates. A model interpretation never becomes a user quote."""
     from datetime import datetime, timedelta
-    if not isinstance(proposal, dict):
-        return
+    if not isinstance(proposal, dict): return
     quote = proposal.get("quote")
     result = continuity(proposal, previous, call_id) if _bounded(quote, 500) and quote in user else {}
     pause = proposal.get("quietQuote")

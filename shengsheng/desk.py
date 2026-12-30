@@ -10,9 +10,7 @@ from bridges.desk_protocol import RelationshipError as DeskError, require, manif
 from .body import DESIGNER, canonical, sha256
 from .kernel import BODY, CHANNELS, DEFAULT_ASSEMBLY, DEFAULT_PARAMS, OBSERVATION
 
-DESK = "desk"
-STATE = "desk/state.json"
-MIND_ID = "meta/mind.json"
+DESK, STATE, MIND_ID = "desk", "desk/state.json", "meta/mind.json"
 
 
 class Desk:
@@ -49,13 +47,12 @@ class Desk:
         op, project, owner = wire.envelope(body)
         with self.lock:
             self.bind_workspace(owner)
-            if op == "control":
-                return self.control(body) or self.state(project)
-            if op == "signal":
-                self.signal(body)
-            if op == "state" and "requestId" in body:
-                return self._recover(body)
-            return self._turn(body) if op in ("turn","encounter") else self.state(project) if op != "pulse" else None
+            if op == "pulse": return
+            if op == "control": return self.control(body) or self.state(project)
+            if op == "state" and "requestId" in body: return self._recover(body)
+            if op in ("turn", "encounter"): return self._turn(body)
+            if op == "signal": self.signal(body)
+            return self.state(project)
 
     def _recover(self, body):
         """Return only a committed ordinary reply. Never replay an action on reconnect."""
@@ -93,17 +90,16 @@ class Desk:
 
     def _index(self, call):
         reason = next(iter(call["trigger"]["reasons"]), {})
-        if reason.get("kind") not in ("desk_turn", "encounter"):
-            return
+        if reason.get("kind") not in ("desk_turn", "encounter"): return
         project, request, call_id = reason["project"], reason["request"], call["call_id"]
         self.receipts[project, request] = (reason["digest"], call_id, int(call["rules_version"]))
-        if reason["kind"] == "encounter":
-            return
+        if reason["kind"] == "encounter": return
         update = call.get("continuity", {})
-        if update.get("forget"):
+        if update.keys() & {"decision","forget"}:
+            self.history = {k:v for k,v in self.history.items() if k[0] != project}
             self.decisions.pop(project, None)
-        elif "decision" in update:
-            self.decisions[project] = dict(update["decision"], session=update["session"])
+            if "decision" in update and self.body.links.get(project,call_id) == call_id:
+                self.decisions[project] = dict(update["decision"], session=update["session"])
         if "quietUntil" in update:
             self.body.chat_pauses[project] = update["quietUntil"]
         trace = wire.trace(call["ts"], request, manifest(call))
@@ -231,7 +227,8 @@ class Desk:
             if (getattr(self.kernel.model, "supports_continuity", False) and isinstance(user, str)
                     and not user.startswith("【内部任务回报") and "memory" in sources and wire.enabled(channels["memory"])):
                 quiet = relationship.chat_quiet_until(self.body, project)
-                dialogue = wire.continuity_input(self.decisions.get(project), session, quiet)
+                prior = self.decisions.get(project)
+                dialogue = wire.continuity_input(prior if prior and self.body.available(project, prior["callId"]) else None, session, quiet)
             if sources.get("component") and not self._desk_state()["paused"]:
                 listener.quoted_work(self.kernel, user, sources, params["channels"], reason)
                 self._channels(body)
@@ -242,7 +239,7 @@ class Desk:
         call = self.body.read_json(f"calls/{call_id}.json", DESK)
         self._index(call)
         payload = self._payload(call, project, remember=True, meeting=meeting)
-        if not private and "history" in sources:
+        if not private and "history" in sources and not call.get("continuity", {}).keys() & {"decision", "forget"}:
             self.body.write_json(f"desk/history/{call_id}.json", dict(project=project, user=user, output=payload["content"]), DESK)
         return payload
 
@@ -258,8 +255,7 @@ class Desk:
 
     def _payload(self, call, project, remember=False, meeting=None):
         content = self._answer(call, project, remember)
-        if meeting:
-            return wire.answered(meeting, call, content)
+        if meeting: return wire.answered(meeting, call, content)
         allowed = {t["function"]["name"] for t in call["tools"] or []}
         state = self.state(project, public="relationshipRevision" not in call["trigger"])
         return wire.reply(state, call, content, allowed - {BODY})

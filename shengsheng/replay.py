@@ -14,8 +14,7 @@ ARTIFACTS = {"process", "world_fetch", "favorite", "facts", "world_signal", "stu
 
 def _receipts(kernel):
     events = kernel.events.verified(ACTOR)
-    if events is None:
-        return None
+    if events is None: return None
     return {e["data"]["call_id"]: e["data"].get("receipt") for e in events
             if e["type"] in ("model_request", "model_response") or e["type"] in ARTIFACTS}
 

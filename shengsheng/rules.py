@@ -16,13 +16,11 @@ types = Draft202012Validator.TYPE_CHECKER.redefine("integer", lambda _, v: type(
 validator = validators.extend(Draft202012Validator, type_checker=types)(SCHEMA)
 
 
-class RuleError(ValueError):
-    pass
+class RuleError(ValueError): pass
 
 
 def resolve(value, params):
-    if isinstance(value, list):
-        return [resolve(v, params) for v in value]
+    if isinstance(value, list): return [resolve(v, params) for v in value]
     if isinstance(value, str) and value.startswith("$"):
         require(value[1:] in params, f"unknown param {value}", RuleError)
         return params[value[1:]]
