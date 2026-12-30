@@ -121,11 +121,9 @@ class Desk:
     def _offer(self, desk, project, version):
         if project != DEFAULT_PROJECT or not self.kernel.grant or desk.get("wakeClosed"): return
         state = self.body.read_json(WAKE_STATE,DESK,{})
-        if state.get("held") and state.get("started") == self.kernel.grant:
-            if key := state["held"].get(self.kernel.rules.activation()):
-                return sha256(canonical([key,desk["paused"]]))[:32]
-        elif desk["paused"]:
-            return desk.get("interruptedWake", {}).get(version)
+        if not state.get("held"): return desk.get("interruptedWake", {}).get(version) if desk["paused"] else None
+        if state.get("started") == self.kernel.grant and (key := state["held"].get(self.kernel.rules.activation())):
+            return sha256(canonical([key,desk["paused"]]))[:32]
 
     def control(self, body):
         version, params = self._channels(body)
@@ -153,7 +151,7 @@ class Desk:
         edit = wire.plan_control(body, desk, channels, version)
         if edit or action in ("resume", "resumeWake", "veto"):
             desk.pop("interruptedWake", None)
-            desk["resumeWake"] = self.kernel.rules.activation() if action == "resumeWake" else None
+            desk["resumeWake"] = {self.kernel.rules.activation(): sha256(offer.encode())} if action == "resumeWake" else None
         if edit and edit.get("checkout"):
             self.kernel.rules.checkout(edit["checkout"], "user", "desk undo")
         elif edit:
@@ -163,6 +161,7 @@ class Desk:
                 wire.captured(desk, version, new, edit, self.body.clock())
         if action=="preempt" or action=="pause" and "claim" in active or edit or action=="share" and not desk["share"]:
             self.kernel.preempt(action)
+            if action=="pause" and active.get("kind")=="resumed": desk["wakeClosed"] = False
         if action == "veto": self.kernel.disable_autonomous()
         self.body.write_json(STATE, desk, DESK)
         if action in ("undo", "dismiss", "veto"):

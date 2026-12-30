@@ -204,9 +204,9 @@ class Kernel:
             self.events.append("desk_cancel", dict(digest=digest), actor)
             self.cancelled.add(digest)
 
-    def _hold(self, state, reason):
+    def _hold(self, state, reason, *, paused=False):
         # Called only while settling the original claim, under the writer lock.
-        if reason["kind"] == "initial" and state["started"] == self.grant:
+        if (reason["kind"] == "initial" or paused and reason["kind"] == "resumed") and state["started"] == self.grant:
             state["held"] = {self.rules.activation(): uuid.uuid4().hex}
             return True
 
@@ -219,7 +219,7 @@ class Kernel:
         if claim := trigger.get("claim"):
             state = self.body.read_json(WAKE_STATE, KERNEL)
             require(state.pop("claim", None) == claim, "wrong cancellation")
-            if reason in ("user_turn", "pause"): self._hold(state, trigger)
+            if reason in ("user_turn", "pause"): self._hold(state, trigger, paused=reason=="pause")
             self.body.write_json(WAKE_STATE, state, KERNEL)
             self.events.append("wake_cancelled", dict(claim=claim, reason=reason), KERNEL)
 
@@ -424,9 +424,12 @@ class Kernel:
                     (not t.get("basis") or self.body.notes_allowed and self.body.links.get(t["project"]) == t["basis"]) and
                     (auto or t["kind"]=="inbox" or self.grant is None and not t.get("automatic",t.get("origin")=="self") and t["kind"]!="on_signal")}
         pending = [r for r in state.get("pending",[]) if r["trigger"] in triggers and "component" not in r.get("signal",{})]
-        continuation = desk.get("resumeWake") and not state.get("resumed") and desk["resumeWake"] in (self.rules.activation(), self.rules.head(KERNEL))
+        # Keep the consumed permit across a pause, including a crash before the panel's acknowledgement.
+        permit = desk.get("resumeWake")
+        if isinstance(permit, dict): continuation = permit != state.get("resumed") and self.rules.activation() in permit
+        else: continuation = permit and not state.get("resumed") and permit in (self.rules.activation(), self.rules.head(KERNEL))
         if auto and (not state.get("started") or continuation) and not relationship.quiet(self.body) and not self._fuse() and now >= state.get("retry_at",0):
-            state["resumed" if continuation else "started"] = auto
+            state["resumed" if continuation else "started"] = permit if continuation else auto
             ready.append(dict(kind="resumed" if continuation else "initial",trigger=auto,project=DEFAULT_PROJECT))
         if auto and self.body.exists("wake/signals.jsonl"):
             rows = self.body.read("wake/signals.jsonl", KERNEL).splitlines()
@@ -533,8 +536,7 @@ class Kernel:
         effects = [e["data"] for e in log if e["type"]=="action_result" and e["data"]["call_id"]==prior.get("call_id")]
         project = "data/" if scope == DEFAULT_PROJECT else f"data/projects/{scope}/"
         names = {"data/" + p[len(project):] for p in self.body.glob(project + "**/*")} | TEMPLATES
-        names.update(self.body.glob("index/**/*"))
-        sources = sorted(name for name,_ in self.body.visible(names, scope))
+        sources = sorted(name for name,_ in self.body.visible(names.union(self.body.glob("index/**/*")), scope))
         last = None if not prior else dict(call_id=prior["call_id"], script=prior["script_sha256"], response=prior["response"])
         if last and self.body.notes_allowed:
             last["public"] = next(e["data"]["text"][:240] for e in log if e["type"]=="model_response" and e["data"]["call_id"]==last["call_id"])
