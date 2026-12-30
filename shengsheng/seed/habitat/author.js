@@ -1,3 +1,5 @@
+// @phase *
+// The complete file and each selected subset are ordinary JavaScript.
 // Only the kernel supplies the current committed version and chooses file paths.
 const {phase,author_id:id,inputs:q,answer:a,call}=signal
 const check=(ok,why)=>{if(!ok) throw Error(why)}
@@ -42,14 +44,16 @@ const opening=[root+'profile.json',root+'research.json']
 if(q.head && (q.batch || q.feedback || ['produce','next'].includes(phase)))
   opening.push(root+'env/'+q.head+'.json',root+'specs/'+q.head+'.json')
 if(q.feedback && /^world\/feedback\/[a-f0-9]{64}\.json$/.test(q.feedback)) opening.push(q.feedback)
-if(phase==='create' && q.local_author===true && /^world\/search\/[a-f0-9]{64}\.json$/.test(q.delegate))
-  opening.push(q.delegate)
+const isSearch=path=>typeof path==='string' && /^world\/search\/[a-f0-9]{64}\.json$/.test(path)
+if(phase==='create' && isSearch(q.delegate)) opening.push(q.delegate)
+if(phase==='create' && a) opening.push(root+'expectations.json',root+'env/v0001.json')
+if(['create','evolve'].includes(phase) && !q.local_author && Array.isArray(q.sources))
+  opening.push(root+'selection.json',...q.sources.filter(isSearch))
 // Check the same author-owned destination in the same snapshot as its sources.
 // Every search receipt is still checked by both the host and searchReceipt().
 if(phase==='select'||phase==='supplement'){
   if(!q.feedback) opening.push(root+'selection.json')
-  if(Array.isArray(q.searches)) for(const path of q.searches)
-    if(typeof path==='string' && /^world\/search\/[a-f0-9]{64}\.json$/.test(path)) opening.push(path)
+  if(Array.isArray(q.searches)) opening.push(...q.searches.filter(isSearch))
 }
 fetchInputs(...new Set(opening))
 const profile=load('profile.json'), inquiry=load('research.json')
@@ -84,6 +88,7 @@ if(q.batch){
   }
   check(plan?.version===version && Object.keys(binding).every(k=>plan[k]===binding[k]),'wrong continuation')
 }
+// @phase search
 if(phase==='search'){
   check(!research && (revision || !previous && text(q.topic)),'expected new topic')
   const topic=revision?inquiry.topic:q.topic
@@ -94,14 +99,20 @@ if(phase==='search'){
   put(rel('research'),{topic,queries:local?[]:a.queries.slice(0,4),question:a.question,task:revision?undefined:a.task,feedback:q.feedback,call})
   return finish('research_planned')
 }
+// @phase *
 if(revision&&!local) check(research?.feedback===q.feedback,'another revision in progress')
-function selectionState(){
+// @phase select supplement create evolve feedback
+function selectionState(titles){
   const base=load(rel('selection'))
   check(/^[0-9]{6,}$/.test(base?.call) && list(base.pages),'missing selection')
   const pages=[...base.pages], prefix='supplements/'+base.call+'/'
   let previous=base.call, version=1
   if(phase==='supplement' && Number.isInteger(q.version) && q.version>0 && q.version<=8)
     fetchInputs(...Array.from({length:q.version},(_,i)=>root+prefix+(i+1)+'.json'))
+  if(titles){
+    const refs=pages.filter(p=>titles.has(p.title)).map(p=>p.source).filter(isSearch)
+    fetchInputs(...[1,2,3,4].map(n=>root+prefix+n+'.json'),...new Set(refs))
+  }
   while(get(root+prefix+version+'.json')!=null){
     const item=load(prefix+version+'.json')
     check(item?.author_id===id && item.project==='proj-default' && item.inquiry===research.call &&
@@ -120,6 +131,7 @@ function searchReceipt(path){
     research.queries.includes(s.query),'unbound search')
   return s
 }
+// @phase select supplement
 if(phase==='select'||phase==='supplement'){
   check(!local && (!q.feedback || revision && feedback.project==='proj-default'),'wrong selection scope')
   const extra=phase==='supplement' && selectionState()
@@ -146,6 +158,7 @@ if(phase==='select'||phase==='supplement'){
   put(rel('selection'),{pages,call})
   return finish('sources_selected')
 }
+// @phase create evolve feedback
 const format='环境 env 有 current_zone (区域id), zones 和 instruments (各至少 3 个 {id,name,state}，各字段均为非空字符串，name 用具体行话，id 用英文), sensory_apertures (感知渠道数组), causal_wires (因果关系数组), patrol (简短角色巡检记录字符串), rules (含 intro_seconds 非负整数、guidance_steps 正整数和 detail 字符串)。'
 if(['create','evolve','feedback'].includes(phase)){
   const first=phase==='create'
@@ -193,9 +206,10 @@ if(['create','evolve','feedback'].includes(phase)){
       }
     }else{
     check(list(q.sources,first?3:1),'not enough sources')
-    const {pages,selection}=selectionState()
+    const evidence=new Map(q.sources.map(path=>[path,world(path,'search')]))
+    const {pages,selection}=selectionState(new Set([...evidence.values()].map(page=>page.title)))
     sources=q.sources.map(path=>{
-      const d=world(path,'search')
+      const d=evidence.get(path)
       const page=pages.find(p=>p.title===d.title)
       check(d.kind==='web_page' && d.project==='proj-default' && d.selection===selection && page &&
         (d.selected_by??selection)===(page.selected_by??selection) && d.status===200 && text(d.quote) &&
@@ -230,6 +244,7 @@ if(['create','evolve','feedback'].includes(phase)){
   put('env/'+version+'.json',{...env,version,author_id:id,call,decision,reason:a.reason,research:rel('research'),pinned_artifacts:[...(previous?.pinned_artifacts||[]),...sources]})
   return finish(decision?.kind||'environment_changed',decision)
 }
+// @phase produce next
 check(['produce','next'].includes(phase) && previous && q.env_event===q.anchor && !load('specs/'+q.head+'.json'),'missing environment event')
 const game='game 字段 mechanic=catch|dodge|collect，player,entity,hazard 为角色道具中文名称，goal 3–15、lives 2–9、speed 80–200、tone 220–800 均整数，controls=arrows|wasd，visual=waves|grid|orbit，另写 controls_note 和胜负规则 state_machine。实际只有单屏追逐收集（collect，四向）、接取（catch，左右）和躲避（dodge，左右），可键盘或拖动。达到目标分胜，生命耗尽败。文字不能添加机制，不得声称可做记忆判别、场景切换或其他模板外操作。'
 const movie='movie 字段 shots 恰好5镜，每镜 {scene,composition,motion,voice,seconds,mood}。scene=waves|grid|orbit|ridge|rays 各用一次，motion=left|right|rise|zoom，seconds 整数 4–6，voice 8–12 个中文字符，mood=quiet|pulse|bright，composition 写出具体物件与运动。'
@@ -272,3 +287,5 @@ if(old?.genre===w.genre){
 }
 put('specs/'+q.head+'.json',[{...w,work_id:id+'_'+w.genre+'_'+q.head,author_id:id,env_version:q.head,env_event:q.anchor,call,rules:previous.rules}])
 return finish('works_commissioned')
+// @phase *
+throw Error("unsupported phase")

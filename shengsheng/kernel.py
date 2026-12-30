@@ -70,11 +70,9 @@ class Kernel:
 
     def _local(self, path, signal, *, pinned=None):
         if path == "data/habitat/world.js":
-            allowed = ("index/" + signal["signal"]["project"] + "/",)
-            source = signal["address"][5:]
+            allowed, source = ("index/" + signal["signal"]["project"] + "/",), signal["address"][5:]
         elif path == "data/habitat/author.js":
-            allowed = ("data/authors/" + signal["author_id"] + "/", "world/search/", "world/feedback/")
-            source = None
+            allowed, source = ("data/authors/" + signal["author_id"] + "/", "world/search/", "world/feedback/"), None
         else:
             raise BodyError("unknown habitat script")
 

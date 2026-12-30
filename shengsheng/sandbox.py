@@ -89,6 +89,11 @@ def _execute(code, inputs, readers, usage):
             if not pipe.poll(5) or pipe.recv_bytes(5) != b"ready":
                 raise SandboxFault("runtime", "sandbox worker failed to start")
             deadline = monotonic() + SANDBOX_MAX_WALL_MS / 1000
+            # Opt-in source sections. The complete program is pinned and metered, and selection
+            # is inside the same wall deadline. Source text, never input data, supplies the code.
+            if code.startswith("// @phase *\n") and isinstance(signal := inputs.get("signal"), dict):
+                sections = (s.partition("\n") for s in ("\n"+code).split("\n// @phase ")[1:])
+                code = "\n".join(src for tags,_,src in sections if tags == "*" or signal.get("phase") in tags.split())
             pipe.send_bytes(canonical([code, inputs, list(readers)]))
             while monotonic() < deadline and pipe.poll(max(0, deadline - monotonic())):
                 name, value, cpu = json.loads(pipe.recv_bytes(SANDBOX_MAX_MEM_BYTES * 2))
