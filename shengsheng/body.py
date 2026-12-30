@@ -82,7 +82,10 @@ class Body:
         for tmp in self.root.rglob("*.tmp"):
             if tmp.is_file() or tmp.is_symlink():
                 tmp.unlink(missing_ok=True)
-        self.ledger_seq = count_lines(self.root / LEDGER)
+        ledger = self.path(LEDGER)
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        self._ledger = str(self.root / LEDGER)
+        self.ledger_seq = count_lines(ledger)
 
     def path(self, rel):
         p = (self.root / rel).resolve()
@@ -104,7 +107,10 @@ class Body:
             wall, cpu = self.timer()
             row["wall_ms"] = (wall - started[0]) / 1_000_000
             row["cpu_ms"] = (cpu - started[1]) / 1_000_000
-        self._append(self.path(LEDGER), canonical(row) + b"\n")
+        if os.path.realpath(self._ledger) != self._ledger:
+            raise BodyError("unexpected ledger link")
+        with open(self._ledger, "ab") as stream:
+            stream.write(canonical(row) + b"\n")
         self.ledger_seq += 1
         return row
 
@@ -128,18 +134,17 @@ class Body:
             raise BodyError("private record")
         return name
 
-    def read(self, rel, actor, origin=None):
+    def read(self, rel, actor, origin=None, *, scoped=False):
         origin = resolve_origin(actor, origin)
         started = self.timer()
-        data = self.path(rel).read_bytes()
+        if scoped and self.script_path(rel) != rel:
+            raise BodyError("out of scope")
+        path = self.root / rel if scoped else self.path(rel)
+        if scoped and not path.is_file():
+            return None
+        data = path.read_bytes()
         self.meter(actor, "read", rel, len(data), origin, started)
         return data
-
-    @staticmethod
-    def _append(path, data):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("ab") as stream:
-            stream.write(data)
 
     def _check_write(self, path, actor, origin, op):
         norm = path.relative_to(self.root).as_posix()
@@ -163,10 +168,11 @@ class Body:
         started = self.timer()
         p = self.path(rel)
         self._check_write(p, actor, origin, op)
+        p.parent.mkdir(parents=True, exist_ok=True)
         if append:
-            self._append(p, data)
+            with p.open("ab") as stream:
+                stream.write(data)
         else:
-            p.parent.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(dir=p.parent, suffix=".tmp", delete=False) as tmp:
                 tmp.write(data)
             os.replace(tmp.name, p)

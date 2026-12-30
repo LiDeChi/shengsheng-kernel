@@ -32,7 +32,7 @@ if(feedback){
 const local=q.local_author===true
 if(local) check(!q.batch && !q.sources && (!feedback || revision && feedback.project==='proj-default'),'invalid local inputs')
 const rel=name=>name+(revision&&!local?'/'+version:'')+'.json'
-const inquiry=load('research.json'), research=load(rel('research'))
+const inquiry=load('research.json'), research=revision&&!local?load(rel('research')):inquiry
 const planPath='plans/'+version+'.json', plan=q.batch && load(planPath)
 if(q.batch){
   check(!feedback && ['plan','evolve'].includes(phase) && /^[a-zA-Z0-9_-]{1,64}$/.test(q.batch) &&

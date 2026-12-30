@@ -35,19 +35,17 @@ def offered_tools(view):
 
 def split_pending(reasons, limit):
     """Keep the unacknowledged suffix, including any remainder of a large message."""
-    batch = []
-    for index, reason in enumerate(reasons):
+    for index, reason in enumerate(reasons[:32]):
         text = reason.get("text", "")
-        if batch and (len(batch) >= 32 or len(text) > limit):
-            return batch, reasons[index:]
         if len(text) > limit:
+            if index:
+                return reasons[:index], reasons[index:]
             offset = reason.get("offset", 0)
             first = {**reason, "text": text[:limit], "offset": offset, "continues": True}
             rest = {**reason, "text": text[limit:], "offset": offset + limit}
-            return [first], [rest, *reasons[index + 1:]]
-        batch.append(reason)
+            return [first], [rest, *reasons[1:]]
         limit -= len(text)
-    return batch, []
+    return reasons[:32], reasons[32:]
 
 
 @cache
@@ -81,9 +79,9 @@ class Kernel:
             raise BodyError("unknown habitat script")
 
         def read(key):
-            if self.body.script_path(key) != key or not (key == source or key.startswith(allowed)):
+            if not (key == source or key.startswith(allowed)):
                 raise BodyError("out of scope")
-            raw = self.body.read(key, "sandbox") if self.body.exists(key) else None
+            raw = self.body.read(key, "sandbox", scoped=True)
             if raw and source is None and key.startswith("world/"):
                 item = json.loads(raw)
                 if (Path(key).stem != sha256(raw) or item.get("origin") != "env"
@@ -350,26 +348,20 @@ class Kernel:
         self.body.write(path, text.encode(), KERNEL)
         return path
 
-    def _seed(self, path):
+    def _seed(self, path, package=Path(__file__).with_name("seed")):
         if not self.body.exists(path):
-            seed = Path(__file__).with_name("seed") / path.removeprefix("data/")
-            self.body.write(path, seed.read_bytes(), DESIGNER)
-
-    def _seed_script(self):
-        package = Path(__file__).parent
-        if self.body.exists(SCRIPT):
-            return
-        for file in (package / "assembly").glob("*.js"):
-            if not self.body.exists(path := f"data/assembly/{file.name}"):
-                self.body.write(path, file.read_bytes(), DESIGNER)
-        self.body.write(SCRIPT, (package / "assemble.js").read_bytes(), DESIGNER)
+            if path == SCRIPT:
+                package = package.parent
+                for file in (package / "assembly").glob("*.js"):
+                    self._seed(f"data/assembly/{file.name}", package)
+            self.body.write(path, (package / path.removeprefix("data/")).read_bytes(), DESIGNER)
 
     def init(self):
         if self.body.exists(GUARD):
             raise BodyError("body already initialised")
         self.body.write_json(GUARD, DEFAULTS["guard"], DESIGNER)
         self.body.write("data/identity.md", DEFAULT_IDENTITY.encode(), DESIGNER)
-        self._seed_script()
+        self._seed(SCRIPT)
         self.body.write_json(TRIGGERS, DEFAULTS["triggers"], DESIGNER)
         self.rules.commit(DEFAULT_ASSEMBLY, DEFAULT_PARAMS, DESIGNER)
 
@@ -531,7 +523,7 @@ class Kernel:
             view.files[PRIVATE] = self.body.blob_put(canonical(private), KERNEL)
             view.files[OBSERVATION] = self.body.blob_put(b"{}", KERNEL)
         try:
-            self._seed_script()
+            self._seed(SCRIPT)
             tools = offered_tools(view)
             messages, segments = assemble(*self.rules.load(version, KERNEL), view, tools)
         except Exception as exc:
