@@ -1,14 +1,14 @@
 """Wake scheduling, guard rails and the wake -> assemble -> model -> record cycle."""
 
-import asyncio
 import json
 import os
 import re
 import threading
 import uuid
-from functools import cache, partial
+from functools import partial
 from pathlib import Path
 
+from bridges.inference import prepare, usage
 from .assembler import LiveView, OBSERVATION, PRIVATE, SCRIPT, assemble, author_selection, context_hash
 from . import relationship
 from .body import DESIGNER, KERNEL, Body, BodyError, canonical, cap_hot_json, count_lines, sha256
@@ -46,13 +46,6 @@ def split_pending(reasons, limit):
             return [first], [rest, *reasons[1:]]
         limit -= len(text)
     return reasons[:32], reasons[32:]
-
-
-@cache
-def _model_loop():
-    loop = asyncio.new_event_loop()
-    threading.Thread(target=loop.run_forever, daemon=True, name="shengsheng-model").start()
-    return loop
 
 
 class Kernel:
@@ -218,70 +211,64 @@ class Kernel:
 
     def _infer(self, messages, tools, reason, snapshot, *, model=None):
         model = model or self.model
-        run = getattr(model, "run", None) if self.paired or not getattr(model, "cli", False) else None
         reads, steps, staged, actions = {}, [], {}, []
+        permitted = self.evolve and snapshot.get("trigger", {}).get("body_tool") and BODY_TOOL in (tools or ())
 
         def read(path):
-            with self.lock:
-                if self.active is not flight:
-                    raise asyncio.CancelledError
-                self._private(path)
-                if path in staged:
-                    data = staged[path].encode()
-                else:
-                    data = self.body.read(path, MIND) if self.body.exists(path) else None
-                reads[path] = self.body.blob_put(data, KERNEL) if data is not None else None
-                return data.decode(errors="replace") if data is not None else None
+            self._private(path)
+            data = staged[path].encode() if path in staged else self.body.read(path, MIND, scoped=True)
+            reads[path] = self.body.blob_put(data, KERNEL) if data is not None else None
+            return data.decode(errors="replace") if data is not None else None
 
         def stage(action):
             actions.append(self._checked(action))
-            staged.update(action["writes"])
+            staged.update(action.get("writes", {}))
 
         def record(event):
-            with self.lock:
-                if self.active is not flight:
-                    raise asyncio.CancelledError
-                if event["phase"] == "request":
-                    if steps and self._fuse():
-                        raise RuntimeError("budget exhausted during tool run")
-                    request = self.body.blob_put(canonical(event["request"]), KERNEL)
-                    entry = {**snapshot, "request": request, "tool_reads": dict(reads)}
-                    receipt = self.archive("model_request", entry)
-                    steps.append(dict(id=receipt["data"]["call_id"], started=self.body.timer()))
-                else:
-                    usage = {key: event[key] for key in ("prompt_tokens", "completion_tokens")}
-                    steps[-1].update(usage)
-                    self.body.meter(MIND, "model", model.name, 0, started=steps[-1].pop("started"), **usage)
+            if event["phase"] == "request":
+                if steps and self._fuse():
+                    raise RuntimeError("budget exhausted during tool run")
+                request = self.body.blob_put(canonical(event["request"]), KERNEL)
+                receipt = self.archive("model_request", dict(snapshot, request=request, tool_reads=dict(reads)))
+                steps.append(dict(id=receipt["data"]["call_id"], started=self.body.timer()))
+            else:
+                steps[-1].update(usage(event))
+                self.body.meter(MIND, "model", model.name, 0, started=steps[-1].pop("started"), **usage(event))
 
-        self.active = flight = [reason, getattr(model, "cancel", None)]
-        if run:
-            options = {"dialogue": True} if relationship.DIALOGUE in snapshot["files"] else {}
-            future = asyncio.run_coroutine_threadsafe(
-                run(messages, tools, read=read, evolve=stage, record=record, **options), _model_loop())
-            flight[1] = future.cancel
-        self.lock.release()
-        error = None
+        def guarded(callback):
+            def apply(arg):
+                with self.lock:
+                    if self.active is not flight:
+                        raise RuntimeError("expired model operation")
+                    return callback(arg)
+            return apply
+
+        self.active = flight = [reason, None]
+        started = self.body.timer()
         try:
-            args = (messages, tools) if tools else (messages,)
-            if not run and snapshot.get("role") == "delegate":
-                record(dict(phase="request", request=dict(messages=messages, tools=tools)))
-            result = future.result() if run else model.complete(*args)
-            if not run and snapshot.get("role") == "delegate":
-                record(dict(phase="response", prompt_tokens=result["prompt_tokens"], completion_tokens=result["completion_tokens"]))
-        except Exception as exc:
-            error = exc
-        finally:
-            self.lock.acquire()
-        if steps and "started" in steps[-1]:
-            self.body.meter(MIND, "model", model.name, 0, started=steps[-1]["started"], failed=True)
-        if self.active is not flight:
+            wait, flight[1] = prepare(model, messages, tools, paired=self.paired, delegate=snapshot.get("role") == "delegate",
+                                      dialogue=relationship.DIALOGUE in snapshot["files"], record=guarded(record),
+                                      read=guarded(read) if permitted else None, evolve=guarded(stage) if permitted else None)
+            self.lock.release()
+            try:
+                result = wait()
+            finally:
+                self.lock.acquire()
+        except Exception:
+            if not steps or "started" in steps[-1]:
+                self.body.meter(MIND, "model", model.name, 0, started=steps[-1]["started"] if steps else started, failed=True)
+            if self.active is not flight:
+                return None
+            self.active = None
+            raise
+        current = self.active is flight
+        if current:
+            self.active = None
+        if not steps:
+            self.body.meter(MIND, "model", model.name, 0, started=started, **usage(result))
+        if not current:
             return None
-        self.active = None
-        if error:
-            if not steps:
-                self.body.meter(MIND, "model", model.name, 0, failed=True)
-            raise error
-        if self.evolve:
+        if permitted:
             actions.extend(call["args"] for call in result.get("tool_calls", []) if call["name"] == BODY)
         return dict(result, steps=steps, actions=actions)
 
@@ -511,7 +498,7 @@ class Kernel:
         if tripped:
             self.events.append("fuse_tripped", tripped, KERNEL)
             return None
-        started, version = self.body.timer(), self.rules.head(KERNEL)
+        version = self.rules.head(KERNEL)
         view = LiveView(self.body, self.events, trigger)
         if selection is not None:
             view.selection = selection
@@ -547,12 +534,9 @@ class Kernel:
             self.auth_failed = getattr(exc, "status_code", getattr(exc, "code", None)) in (401, 403)
             self.events.append("model_error", {"error": type(exc).__name__}, KERNEL)
             return None
-        usage = {key: result[key] for key in ("prompt_tokens", "completion_tokens")}
-        if not result["steps"]:
-            self.body.meter(MIND, "model", self.model.name, 0, started=started, **usage)
         call_id = f"{len(self.body.glob('calls/*.json')) + 1:06d}"
         record.update(call_id=call_id, ts=self.body.clock(), model=self.model.name, steps=result["steps"],
-                      tool_calls=result.get("tool_calls") or [], internal_calls=result.get("internal_calls", []), **usage)
+                      tool_calls=result.get("tool_calls") or [], internal_calls=result.get("internal_calls", []), **usage(result))
         if dialogue is not None:
             received = json.loads(view.file(OBSERVATION))
             update = relationship.change(result.get("continuity"), received["user"], dialogue["previous"],
