@@ -137,9 +137,7 @@ class Body:
     def read(self, rel, actor, origin=None, *, scoped=False):
         origin = resolve_origin(actor, origin)
         started = self.timer()
-        if scoped and self.script_path(rel) != rel:
-            raise BodyError("out of scope")
-        path = self.root / rel if scoped else self.path(rel)
+        path = self.root / self.script_path(rel) if scoped else self.path(rel)
         if scoped and not path.is_file():
             return None
         data = path.read_bytes()
