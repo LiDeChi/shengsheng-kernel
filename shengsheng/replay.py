@@ -34,12 +34,10 @@ def _verify_request(body, name, receipts, artifacts=None):
 def replay_call(kernel, call_id, receipts=None, pending=None):
     body = kernel.body
     manifest = body.read_json(f"calls/{call_id}.json", ACTOR)
-    if receipts is None:
-        receipts = _receipts(kernel) or {}
+    if receipts is None: receipts = _receipts(kernel) or {}
     authenticated = sha256(canonical(manifest)) == receipts.get(call_id)
     steps = [step["id"] for step in manifest.get("steps", [])]
-    if pending is not None:
-        pending.difference_update([call_id, *steps])
+    if pending is not None: pending.difference_update([call_id, *steps])
     snap = manifest if authenticated else dict(manifest, assembly_fault=None, script_output=None, step_runs={}, context_hash=None)
     view = LiveView(body, kernel.events, manifest["trigger"], snap)
     stored = []

@@ -205,11 +205,14 @@ class Kernel:
         return active
 
     def preempt(self, reason="interrupted"):
-        active = self._release()
-        if active and active[1]:
-            active[1]()
-        if active and "claim" in active[0]:
-            self.events.append("wake_cancelled", dict(claim=active[0]["claim"], reason=reason), KERNEL)
+        if not self.active: return
+        trigger, cancel = self._release()
+        if cancel: cancel()
+        if claim := trigger.get("claim"):
+            state = self.body.read_json(WAKE_STATE, KERNEL)
+            require(state.pop("claim", None) == claim, "wrong cancellation")
+            self.body.write_json(WAKE_STATE, state, KERNEL)
+            self.events.append("wake_cancelled", dict(claim=claim, reason=reason), KERNEL)
 
     def _infer(self, messages, tools, reason, snapshot, *, model=None):
         model = model or self.model
@@ -263,8 +266,7 @@ class Kernel:
         finally:
             accepted = self.active is flight
             if accepted: self._release()
-        if not steps:
-            self.body.meter(MIND, "model", model.name, 0, started=started, **usage(result))
+        if not steps: self.body.meter(MIND, "model", model.name, 0, started=started, **usage(result))
         if not accepted: return None
         if permitted:
             actions.extend(call["args"] for call in result.get("tool_calls", []) if call["name"] == BODY)
@@ -347,12 +349,12 @@ class Kernel:
         return path
 
     def _seed(self, path, package=Path(__file__).with_name("seed")):
-        if not self.body.exists(path):
-            if path == SCRIPT:
-                package = package.parent
-                for file in (package / "assembly").glob("*.js"):
-                    self._seed(f"data/assembly/{file.name}", package)
-            self.body.write(path, (package / path.removeprefix("data/")).read_bytes(), DESIGNER)
+        if self.body.exists(path): return
+        if path == SCRIPT:
+            package = package.parent
+            for file in (package / "assembly").glob("*.js"):
+                self._seed(f"data/assembly/{file.name}", package)
+        self.body.write(path, (package / path.removeprefix("data/")).read_bytes(), DESIGNER)
 
     def _program(self, path):
         self._seed(path)
@@ -398,7 +400,8 @@ class Kernel:
 
     def _tick(self):
         """Collect changes, then consume one authorized batch from just one project."""
-        if self.body.read_json("desk/state.json", KERNEL, {}).get("paused"): return
+        desk = self.body.read_json("desk/state.json", KERNEL, {})
+        if desk.get("paused"): return
         now, auto = self.body.clock(), self.evolve and self.grant
         state = self.body.read_json(WAKE_STATE, KERNEL, dict(timers={},files={},inbox=[]))
         if ticket := state.pop("claim", None):
@@ -412,9 +415,10 @@ class Kernel:
                     (not t.get("basis") or self.body.notes_allowed and self.body.links.get(t["project"]) == t["basis"]) and
                     (auto or t["kind"]=="inbox" or self.grant is None and not t.get("automatic",t.get("origin")=="self") and t["kind"]!="on_signal")}
         pending = [r for r in state.get("pending",[]) if r["trigger"] in triggers and "component" not in r.get("signal",{})]
-        if auto and not state.get("started") and not relationship.quiet(self.body) and not self._fuse() and now >= state.get("retry_at",0):
-            state["started"] = auto
-            ready.append(dict(kind="initial",trigger=auto,project=DEFAULT_PROJECT))
+        continuation = desk.get("resumeWake") and not state.get("resumed") and desk["resumeWake"] == self.rules.head(KERNEL)
+        if auto and (not state.get("started") or continuation) and not relationship.quiet(self.body) and not self._fuse() and now >= state.get("retry_at",0):
+            state["resumed" if continuation else "started"] = auto
+            ready.append(dict(kind="resumed" if continuation else "initial",trigger=auto,project=DEFAULT_PROJECT))
         if auto and self.body.exists("wake/signals.jsonl"):
             rows = self.body.read("wake/signals.jsonl", KERNEL).splitlines()
             handlers = {t.get("project", DEFAULT_PROJECT):k for k,t in triggers.items() if t["kind"]=="on_signal"}
@@ -435,8 +439,7 @@ class Kernel:
             if kind == "on_signal" or relationship.quiet(self.body, project): continue
             if kind in ("timer","once"):
                 due = t["due"] if kind=="once" else timers.setdefault(key,now) + t["every_s"]
-                if now < due or kind == "once" and timers.get(key)==due:
-                    continue
+                if now < due or kind == "once" and timers.get(key) == due: continue
                 timers[key] = due if kind=="once" else now
                 marks = [dict(trigger=key,kind="timer")]
             elif kind=="file_changed":
@@ -447,8 +450,7 @@ class Kernel:
             else:
                 continue
             for mark in marks:
-                if project:
-                    mark["project"] = project
+                if project: mark["project"] = project
                 if auto:
                     self.body.write_json(WAKE_STATE, dict(state, claim=uuid.uuid4().hex, pending=ready+pending), KERNEL)
                     self.on_signal(mark,queue=False)
@@ -476,8 +478,8 @@ class Kernel:
             self.body.write_json(WAKE_STATE,state,KERNEL)
         if blocked: return
         call = self._wake(batch)
-        if state.pop("claim",None) and call is None:
-            self.disable_autonomous()
+        if call is False: return False  # The cancelling owner has already settled its claim.
+        if state.pop("claim", None) and call is None: self.disable_autonomous()
         elif call:
             state["pending"] = remaining + held
             for k in ("retry_at","failures") if remaining else ("retry_at","failures","batch_limit"):
@@ -612,17 +614,16 @@ class Kernel:
                 basis = basis or current
         if "driver_input" in result:
             record["driver_input"] = self.body.blob_put(result["driver_input"].encode(), KERNEL)
-        if "claim" in reason:
-            record["actions"] = result["actions"]
+        if "claim" in reason: record["actions"] = result["actions"]
         record["response"] = self.body.blob_put(result["text"].encode(), KERNEL)
         self.body.write_json(f"calls/{call_id}.json", record, KERNEL)
         self.events.append("model_response", dict(call_id=call_id, text=result["text"] if private is None and not trigger.get("commission") else "", tool_calls=[c["name"] for c in record["tool_calls"]],
                                                   scope=view.scope if not (view.desk or private or trigger.get("commission")) else None,
                                                   **({"quiet": True} if "quietUntil" in record.get("continuity", {}) else {}),
                                                   receipt=sha256(canonical(record))), MIND)
-        if private is None:
-            self._deliver(call_id, result["text"])
-        if private is not None or trigger.get("commission"): return call_id
+        if private is not None: return call_id
+        self._deliver(call_id, result["text"])
+        if trigger.get("commission"): return call_id
         if not view.desk and self.body.exists(path := dirty_path(view.scope)):
             self.body.write_json(path, [], KERNEL)
         for index, action in enumerate(result["actions"]):

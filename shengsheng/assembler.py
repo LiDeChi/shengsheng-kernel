@@ -273,8 +273,7 @@ def assemble(assembly, params, view, tools=None):
     for message, segment in zip(messages, segments):
         text = message["content"]
         data = text.encode() if isinstance(text, str) else canonical(text)
-        if isinstance(text, list):
-            segment["multimodal"] = True
+        if isinstance(text, list): segment["multimodal"] = True
         segment.update(role=message["role"], sha256=sha256(data) if view.frozen else view.body.blob_put(data, ACTOR))
     return messages, segments
 

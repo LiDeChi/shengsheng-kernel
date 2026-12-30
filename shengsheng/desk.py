@@ -7,7 +7,7 @@ from . import relationship
 from bridges import desk_protocol as wire, listener
 from bridges.loopback import listen, write_link
 from bridges.desk_protocol import RelationshipError as DeskError, require, manifest, valid_reading
-from .body import DESIGNER, canonical, sha256
+from .body import DEFAULT_PROJECT, DESIGNER, canonical, sha256
 from .kernel import BODY, CHANNELS, DEFAULT_ASSEMBLY, DEFAULT_PARAMS, OBSERVATION
 
 DESK, STATE, MIND_ID = "desk", "desk/state.json", "meta/mind.json"
@@ -40,19 +40,18 @@ class Desk:
         self.mind_id = self.body.read_json(MIND_ID, DESK)["mind_id"]
 
     def stop(self):
-        with self.lock:
-            self.kernel.preempt()
+        with self.lock: self.kernel.preempt()
 
     def dispatch(self, body):
         op, project, owner = wire.envelope(body)
         with self.lock:
             self.bind_workspace(owner)
             if op == "pulse": return
-            if op == "control": return self.control(body) or self.state(project)
+            if op == "control": return self.control(body) or self.state(project, choices=True)
             if op == "state" and "requestId" in body: return self._recover(body)
             if op in ("turn", "encounter"): return self._turn(body)
             if op == "signal": self.signal(body)
-            return self.state(project)
+            return self.state(project, choices=op == "state")
 
     def _recover(self, body):
         """Return only a committed ordinary reply. Never replay an action on reconnect."""
@@ -85,7 +84,7 @@ class Desk:
         version = self.kernel.rules.head(DESK)
         if body is not None:
             require(body.get("mindId") == self.mind_id, 409, "STALE_MIND")
-            require(body.get("version") == int(version), 409, "STALE_VERSION")
+            require(type(body.get("version")) is int and body["version"] == int(version), 409, "STALE_VERSION")
         return version, self.kernel.rules.load(version, DESK)[1]
 
     def _index(self, call):
@@ -108,13 +107,19 @@ class Desk:
             self.public[project] = [trace, *self.public.get(project, [])[:7]]
             self.history[project, reason.get("sessionId","")] = call_id
 
-    def state(self, project, *, public=False, request=None):
+    def state(self, project, *, public=False, request=None, choices=False):
         version, params = self._channels(request)
         traces = (self.public if public else self.recent).get(project, [])
-        result = wire.state(self.mind_id, project, self.kernel.model.name, version, params["channels"], self._desk_state(), traces)
-        if not public:
-            result["relationship"] = relationship.state(self.body, project)
+        desk = self._desk_state()
+        result = wire.state(self.mind_id, project, self.kernel.model.name, version, params["channels"], desk, traces)
+        if choices and (key := self._offer(desk, project, version)):
+            result["interruptedWake"] = key
+        if not public: result["relationship"] = relationship.state(self.body, project)
         return result
+
+    def _offer(self, desk, project, version):
+        if desk["paused"] and project == DEFAULT_PROJECT and self.kernel.grant:
+            return desk.get("interruptedWake", {}).get(version)
 
     def control(self, body):
         version, params = self._channels(body)
@@ -124,8 +129,7 @@ class Desk:
             scope = wire.cancel_scope(body)
             require((scope[0], scope[2]) not in self.receipts, 409, "TURN_COMMITTED")
             self.cancelled.append(scope)
-            if wire.matches_turn(active, scope):
-                self.kernel.preempt()
+            if wire.matches_turn(active, scope): self.kernel.preempt()
             return wire.cancel_receipt(body)
         if action == "relationship":
             project = body["projectId"]
@@ -135,7 +139,16 @@ class Desk:
                 self.kernel.preempt()
             return
         channels, desk = params["channels"], self._desk_state()
+        if action == "resumeWake":
+            offer = self._offer(desk, body["projectId"], version)
+            require(offer and offer == body.get("wakeId"), 409, "STALE_WAKE")
+        if action == "pause" and self.kernel.grant and "claim" in active and active.get("kind") == "initial":
+            if active.get("project") == body.get("projectId") == DEFAULT_PROJECT:
+                desk["interruptedWake"] = {version: uuid.uuid4().hex}
         edit = wire.plan_control(body, desk, channels, version)
+        if edit or action in ("resume", "resumeWake", "veto"):
+            desk.pop("interruptedWake", None)
+            desk["resumeWake"] = version if action == "resumeWake" else None
         if edit:
             if edit.get("checkout"):
                 self.kernel.rules.checkout(edit["checkout"], "user", "desk undo")
@@ -146,8 +159,7 @@ class Desk:
                     wire.captured(desk, version, new, edit, self.body.clock())
         if action=="preempt" or action=="pause" and "claim" in active or edit or action=="share" and not desk["share"]:
             self.kernel.preempt(action)
-        if action == "veto":
-            self.kernel.disable_autonomous()
+        if action == "veto": self.kernel.disable_autonomous()
         self.body.write_json(STATE, desk, DESK)
         if action in ("undo", "dismiss", "veto"):
             self.kernel.pain("veto" if action == "veto" else "human_friction", body.get("targetId", version), action, "human")
@@ -164,8 +176,7 @@ class Desk:
         self.kernel.events.append("desk_signal", signal, DESK if "component" in signal else "user")
         active = self.kernel.grant and not desk["paused"] and not relationship.quiet(self.body, signal["project"])
         delivery = self.kernel.on_signal(signal, stream=desk if "component" in signal else None) if active else None
-        if "component" in signal:
-            self.body.write_json(STATE, desk, DESK)
+        if "component" in signal: self.body.write_json(STATE, desk, DESK)
         return delivery
 
     def turn(self, body, *, with_decision=False):
@@ -222,8 +233,7 @@ class Desk:
         else:
             sources = observation["sources"]
             last = self.history.get((project, session)) if "history" in sources and wire.enabled(channels["history"]) else None
-            if last and self.body.exists(path := f"desk/history/{last}.json"):
-                reason["previous"] = path
+            if last and self.body.exists(path := f"desk/history/{last}.json"): reason["previous"] = path
             if (getattr(self.kernel.model, "supports_continuity", False) and isinstance(user, str)
                     and not user.startswith("【内部任务回报") and "memory" in sources and wire.enabled(channels["memory"])):
                 quiet = relationship.chat_quiet_until(self.body, project)

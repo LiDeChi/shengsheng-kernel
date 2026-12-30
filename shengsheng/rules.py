@@ -44,8 +44,7 @@ def validate(assembly, params):
 class Rules:
     def __init__(self, body, events):
         self.body, self.events = body, events
-        if body.exists(HEAD):
-            self._access(self.load(self.head(KERNEL), KERNEL)[1])
+        if body.exists(HEAD): self._access(self.load(self.head(KERNEL), KERNEL)[1])
 
     def _access(self, params):
         # The single writer changes the active revision under the same lock as signal dispatch.
@@ -55,8 +54,14 @@ class Rules:
         return self.body.read(HEAD, actor).decode().strip()
 
     def load(self, version, actor):
-        return tuple(self.body.read_json(f"rules/versions/{version}/{name}.json", actor)
-                     for name in ("assembly", "params"))
+        base = f"rules/versions/{version}/"
+        return tuple(self.body.read_json(base + file, actor) for file in ("assembly.json", "params.json"))
+
+    def _activate(self, version, params, actor, kind, event):
+        self.body.write(HEAD, version.encode(), KERNEL)
+        self._access(params)
+        self.events.append(kind, event, actor)
+        return version
 
     def commit(self, assembly, params, actor, probation=0):
         """Validate and store a new immutable version, then point HEAD at it."""
@@ -65,10 +70,7 @@ class Rules:
         version = f"{len(self.body.glob('rules/versions/*/assembly.json')) + 1:04d}"
         for name, value in (("assembly", assembly), ("params", params)):
             self.body.write_json(f"rules/versions/{version}/{name}.json", value, KERNEL)
-        self.body.write(HEAD, version.encode(), KERNEL)
-        self._access(params)
-        self.events.append("rule_change", {"version": version, "prev": prev}, actor)
-        return version
+        return self._activate(version, params, actor, "rule_change", dict(version=version, prev=prev))
 
     def set_param(self, name, value, actor, probation=0):
         assembly, params = self.load(self.head(actor), actor)
@@ -77,9 +79,5 @@ class Rules:
     def checkout(self, version, actor, reason):
         """Point HEAD back at an existing version. Versions are never deleted."""
         require(self.body.exists(f"rules/versions/{version}/assembly.json"), f"no rule version {version}")
-        current = self.head(actor)
-        params = self.load(version, KERNEL)[1]
-        self.body.write(HEAD, version.encode(), KERNEL)
-        self._access(params)
-        self.events.append("rule_rollback", {"from": current, "to": version, "reason": reason}, actor)
-        return version
+        event = {"from": self.head(actor), "to": version, "reason": reason}
+        return self._activate(version, self.load(version, KERNEL)[1], actor, "rule_rollback", event)

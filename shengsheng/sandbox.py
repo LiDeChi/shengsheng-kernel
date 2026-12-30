@@ -62,8 +62,7 @@ def _stop():
 
 def _start():
     global _worker
-    if _worker and _worker[0].poll() is not None:
-        _stop()
+    if _worker and _worker[0].poll() is not None: _stop()
     if not _worker:
         pipe, child = Pipe()
         with child:
@@ -71,14 +70,14 @@ def _start():
             proc = subprocess.Popen([sys.executable, "-m", "shengsheng.sandbox", str(fd)],
                                     cwd=Path(__file__).resolve().parents[1], env={}, pass_fds=(fd,))
         _worker = proc, pipe
+    if not _worker[1].poll(5):
+        _stop()
+        raise SandboxFault("runtime", "sandbox worker failed to start")
     return _worker[1]
 
 
 def prewarm():
-    with _lock:
-        if not _start().poll(5):
-            _stop()
-            raise SandboxFault("runtime", "sandbox worker failed to start")
+    with _lock: _start()
 
 
 def _execute(code, inputs, readers, usage):
@@ -86,7 +85,7 @@ def _execute(code, inputs, readers, usage):
         pipe = _start()
         try:
             # No input, source or callback has reached this fresh context yet.
-            if not pipe.poll(5) or pipe.recv_bytes(5) != b"ready":
+            if pipe.recv_bytes(5) != b"ready":
                 raise SandboxFault("runtime", "sandbox worker failed to start")
             deadline = monotonic() + SANDBOX_MAX_WALL_MS / 1000
             # Opt-in source sections. The complete program is pinned and metered, and selection
@@ -97,8 +96,7 @@ def _execute(code, inputs, readers, usage):
             pipe.send_bytes(canonical([code, inputs, list(readers)]))
             while monotonic() < deadline and pipe.poll(max(0, deadline - monotonic())):
                 name, value, cpu = json.loads(pipe.recv_bytes(SANDBOX_MAX_MEM_BYTES * 2))
-                if monotonic() >= deadline:
-                    break
+                if monotonic() >= deadline: break
                 if cpu is not None:
                     usage["cpu_ms"] = cpu
                     return name, value
@@ -106,8 +104,7 @@ def _execute(code, inputs, readers, usage):
                 if monotonic() < deadline:
                     pipe.send_bytes(canonical(data.decode() if isinstance(data, bytes) else data))
         finally:
-            if "cpu_ms" not in usage:
-                _stop()
+            if "cpu_ms" not in usage: _stop()
         raise SandboxFault("timeout", f"{SANDBOX_MAX_WALL_MS}ms")
 
 
@@ -115,8 +112,7 @@ def _run(code, inputs, readers, body):
     start, usage, failed = monotonic(), {}, True
     try:
         kind, value = _execute(code, inputs, readers, usage)
-        if kind != "result":
-            raise SandboxFault(kind, value)
+        if kind != "result": raise SandboxFault(kind, value)
         result = json.loads(value)
         canonical(result)
         if isinstance(result, dict) and ("candidates" in inputs or "channels" in inputs):
@@ -126,8 +122,7 @@ def _run(code, inputs, readers, body):
             if not isinstance(result, list) or not result and "step_path" not in inputs:
                 raise ValueError("expected messages")
             for message in result:
-                if isinstance(message, str) and "step_ids" in inputs:
-                    continue
+                if isinstance(message, str) and "step_ids" in inputs: continue
                 if (not isinstance(message, dict) or set(message) != {"role", "content"} or
                         not isinstance(message["content"], str) or message["role"] not in ("system", "user", "assistant")):
                     raise ValueError("invalid message")
@@ -162,8 +157,7 @@ def run_signal_script(code, signal, state, read_fn, *, body=None) -> SignalOutco
 
 def run_assemble_script(code, trigger, view, source=None, **inputs) -> list[dict | str]:
     readers = dict(view_file=view.file, view_events=lambda n: view.events()[-n:] if n > 0 else [], view_ledger=view.ledger)
-    if source:
-        readers["view_source"] = source
+    if source: readers["view_source"] = source
     return _run(code, {"trigger": trigger, **inputs}, readers, getattr(view, "body", None))
 
 
