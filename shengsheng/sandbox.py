@@ -9,6 +9,7 @@ import sys
 from threading import Lock
 from time import monotonic, process_time
 
+from bridges.quickjs_wire import bind_json, packet
 from .body import canonical, require
 from .contracts import SANDBOX_MAX_MEM_BYTES, SANDBOX_MAX_WALL_MS, SANDBOX_WRITABLE_PREFIXES, SignalOutcome
 
@@ -37,19 +38,8 @@ def _serve(pipe):
         assign = ctx.eval("(name, value) => { globalThis[name] = JSON.parse(value); }")
         pipe.send_bytes(b"ready")
         start = process_time()
-        header, _, data = pipe.recv_bytes().decode().partition("\n")
-        names, keys = json.loads(header)
-        *values, code = data.split("\n", len(keys))
         try:
-            def read(name, args):
-                pipe.send_bytes(canonical([name, json.loads(args), None]))
-                return pipe.recv_bytes().decode()
-
-            for name in names:
-                ctx.add_callable(name, lambda args, key=name: read(key, args))
-                ctx.set(name, wrap(ctx.get(name)))
-            for name, value in zip(keys, values, strict=True):
-                assign(name, value)
+            code = bind_json(ctx, pipe, wrap, assign)
             reply = ["result", ctx.eval(f"JSON.stringify((function(){{\n{code}\n}})())")]
         except Exception as exc:
             reply = ["memory" if "out of memory" in str(exc) else "runtime", str(exc)]
@@ -102,8 +92,7 @@ def _execute(code, inputs, readers, usage):
                 code = "\n".join(src for tags,_,src in sections if tags == "*" or signal.get("phase") in tags.split())
             # Reuse the host's JSON bytes in QuickJS. JSON escapes literal newlines;
             # only the final field is code. Keep serialization inside the deadline.
-            keys = sorted(inputs)
-            pipe.send_bytes(b"\n".join([canonical([list(readers), keys]), *(canonical(inputs[k]) for k in keys), code.encode()]))
+            pipe.send_bytes(packet(code, inputs, readers, canonical))
             while monotonic() < deadline and pipe.poll(max(0, deadline - monotonic())):
                 name, value, cpu = json.loads(pipe.recv_bytes(SANDBOX_MAX_MEM_BYTES * 2))
                 if monotonic() >= deadline: break

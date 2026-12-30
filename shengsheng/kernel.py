@@ -9,11 +9,11 @@ from contextlib import suppress
 from functools import partial
 from pathlib import Path
 
-from bridges import runtime_profile
-from bridges.inference import prepare, usage
+from bridges import desk_protocol, runtime_profile
+from bridges.inference import prepare, result_details, usage
 from .assembler import LiveView, OBSERVATION, PRIVATE, PROFILE, SCRIPT, assemble, author_selection, context_hash
 from . import relationship
-from .body import DEFAULT_PROJECT, DESIGNER, KERNEL, TEMPLATES, Body, BodyError, canonical, cap_hot_json, count_lines, dirty_path, require, sha256
+from .body import DEFAULT_PROJECT, DESIGNER, KERNEL, SHARE, TEMPLATES, WORKSPACE, Body, BodyError, canonical, cap_hot_json, count_lines, dirty_path, require, sha256
 from .sandbox import prewarm, run_signal_script
 from .contracts import PROTECTED_DIRS
 from .events import EventLog
@@ -37,18 +37,7 @@ def offered_tools(view):
     return [*(tools or []), action] if view.trigger.get("body_tool") else tools or None
 
 
-def split_pending(reasons, limit):
-    """Keep the unacknowledged suffix, including any remainder of a large message."""
-    for index, reason in enumerate(reasons[:32]):
-        text = reason.get("text", "")
-        if len(text) > limit:
-            if index: return reasons[:index], reasons[index:]
-            offset = reason.get("offset", 0)
-            first = {**reason, "text": text[:limit], "offset": offset, "continues": True}
-            rest = {**reason, "text": text[limit:], "offset": offset + limit}
-            return [first], [rest, *reasons[1:]]
-        limit -= len(text)
-    return reasons[:32], reasons[32:]
+split_pending = partial(runtime_profile.split_pending, maximum=32)
 
 
 class Kernel:
@@ -326,6 +315,7 @@ class Kernel:
     def on_signal(self, signal, *, queue=True, stream=None):
         self.signal_intercepted = self.signal_wake = False
         project = signal.get("project") or DEFAULT_PROJECT
+        if WORKSPACE in self.body.links: return
         if not self.evolve or self.grant is False or not any(t["kind"] == "on_signal" and t.get("enabled", True) and (t.get("project") or DEFAULT_PROJECT) == project
                                       for t in self.body.read_json(TRIGGERS, KERNEL)):
             return
@@ -370,21 +360,51 @@ class Kernel:
         self._seed(path)
         return self.body.blob_put(self.body.read(path, KERNEL, scoped=True), KERNEL)
 
-    def init(self, *, autonomous=False):
+    def init(self, *, autonomous=False, workspace=None):
         require(not self.body.exists(GUARD), "body already initialised")
         require(type(autonomous) is bool and (not autonomous or self.evolve), "autonomy requires explicit opt-in and evolution")
+        if workspace is not None:
+            require(self.evolve and not autonomous and workspace in ("fixed", "notes", "programs"), "invalid workspace")
+            self.body.bind(WORKSPACE, workspace)
         self.body.write_json(GUARD, DEFAULTS["guard"], DESIGNER)
         self.body.write("data/identity.md", DEFAULT_IDENTITY.encode(), DESIGNER)
         self._seed(SCRIPT)
         self.body.write_json(TRIGGERS, DEFAULTS["triggers"], DESIGNER)
         self.rules.commit(DEFAULT_ASSEMBLY, DEFAULT_PARAMS, DESIGNER)
-        if autonomous:
-            self.grant = uuid.uuid4().hex
-            self.body.write_json(AUTHORITY, self.grant, KERNEL)
+        if autonomous: self._set_grant(uuid.uuid4().hex)
+
+    def _set_grant(self, grant):
+        self.body.write_json(AUTHORITY, grant, KERNEL)
+        self.grant = grant
+
+    def authorize(self, receipts):
+        """The owner selects exact originals, independently of the permission to work offline."""
+        with self.lock:
+            require(self.evolve and WORKSPACE in self.body.links and self.grant is None and not self.active, "not a new workspace")
+            require(not receipts or self.body.notes_allowed, "observation disabled")
+            originals = []
+            for event in self.events.verified(KERNEL, error="invalid history"):
+                if event["type"] in ("rule_change", "rule_rollback"): originals.clear()
+                if event["type"] != "model_response" or (token := event["data"].get("receipt")) not in receipts: continue
+                call = self.events.response(KERNEL, event)
+                require(call and call["rules_version"] == self.rules.head(KERNEL), "changed source")
+                reason = call["trigger"]["reasons"][0]
+                require(reason["kind"] == "desk_turn" and reason["project"] == DEFAULT_PROJECT and not
+                        reason.keys() & {"relationshipRevision", "oneUse", "historyDisabled", "controlsOnly"}, "not a public original")
+                independent = desk_protocol.history_class(call) == "direct"
+                decision = call.get("continuity", {}).get("decision", {})
+                require(independent or decision.get("change") in ("start","correct") and
+                        self.body.links.get(DEFAULT_PROJECT) == call["call_id"], "retired source")
+                raw = self.body.blob_get(pin := call["files"][OBSERVATION], KERNEL)
+                require(sha256(raw) == pin, "source changed")
+                originals.append(dict(id=call["call_id"], independent=independent, item=runtime_profile.original(call, json.loads(raw), token)))
+            require(len(originals) == len(set(receipts)) == len(receipts), "unknown or repeated selection")
+            issue = self.events.append("workspace_consent", dict(receipts=receipts, cut=self.next_call()), "user")
+            self.body.bind(SHARE, dict(id=issue["hash"], originals=originals))
+            self._set_grant(uuid.uuid4().hex)
 
     def disable_autonomous(self):
-        self.body.write_json(AUTHORITY, False, KERNEL)
-        self.grant = False
+        self._set_grant(False)
         self.preempt("veto")
 
     def say(self, text):
@@ -409,6 +429,7 @@ class Kernel:
 
     def _tick(self):
         """Collect changes, then consume one authorized batch from just one project."""
+        if WORKSPACE in self.body.links and not self.body.links.get(SHARE, {}).get("id"): return
         desk = self.body.read_json("desk/state.json", KERNEL, {})
         if desk.get("paused"): return
         now, auto = self.body.clock(), self.evolve and self.grant
@@ -531,17 +552,18 @@ class Kernel:
 
     def _profile(self, view):
         scope, log = view.scope, self.events.verified(KERNEL, error="corrupt history")
-        prior = next((c for e in reversed(log) if (c := self.events.response(KERNEL, e))
-                      and "actions" in c and c["trigger"].get("scope") == scope), {})
+        prior, output = next(((c,e["data"]["text"]) for e in reversed(log) if (c := self.events.response(KERNEL,e))
+                              and "actions" in c and c["trigger"].get("scope") == scope), ({}, None))
         effects = [e["data"] for e in log if e["type"]=="action_result" and e["data"]["call_id"]==prior.get("call_id")]
-        project = "data/" if scope == DEFAULT_PROJECT else f"data/projects/{scope}/"
+        space = self.body.namespace(scope)
+        project = "data/" if space == DEFAULT_PROJECT else f"data/projects/{space}/"
         names = {"data/" + p[len(project):] for p in self.body.glob(project + "**/*")} | TEMPLATES
         sources = sorted(name for name,_ in self.body.visible(names.union(self.body.glob("index/**/*")), scope))
-        last = None if not prior else dict(call_id=prior["call_id"], script=prior["script_sha256"], response=prior["response"])
-        if last and self.body.notes_allowed:
-            last["public"] = next(e["data"]["text"][:240] for e in log if e["type"]=="model_response" and e["data"]["call_id"]==last["call_id"])
+        last = runtime_profile.prior_record(prior, output if self.body.notes_allowed else None)
         info = runtime_profile.overview(now=self.body.clock(), sources=sources, plan=prior.get("actions",[]),
                                         effects=effects, prior=last, sample=view.file, **self._fuse(report=True))
+        if WORKSPACE in self.body.links:
+            info.update(runtime_profile.boundary(self.body.links[WORKSPACE], self.body.links[SHARE]["originals"]))
         view.files[PROFILE] = self.body.blob_put(canonical(info), KERNEL)
 
     def _fuse(self, report=False):
@@ -552,6 +574,9 @@ class Kernel:
         if len(rows) >= budget["max_model_calls"] or tokens >= budget["max_tokens"]:
             return {"model_calls": len(rows), "tokens": tokens, "budget": budget}
 
+    def next_call(self):
+        return f"{len(self.body.glob('calls/*.json')) + 1:06d}"
+
     def wake(self, reasons):
         with self.lock:
             if not self.active: return self._wake(reasons)
@@ -559,7 +584,8 @@ class Kernel:
     def _wake(self, reasons, *, private=None, observation=None, dialogue=None, selection=None):
         reason = next(iter(reasons), {})
         trigger = dict(reasons=reasons, history_from_wakes=True, project_inbox=True, delivered_history=True,
-                       scope=reason.get("project") or DEFAULT_PROJECT, body_tool=self.evolve and not private and not reason.get("oneUse"),
+                       scope=reason.get("project") or DEFAULT_PROJECT, body_tool=self.evolve and not private and not reason.get("oneUse")
+                       and (WORKSPACE not in self.body.links or "claim" in reason),
                        runtime=2, history_chars=512 if self.evolve else 4096)
         basis = dialogue and (dialogue["previous"] or {}).get("callId")
         if basis: trigger["basis"] = basis
@@ -567,7 +593,8 @@ class Kernel:
             trigger.update(commission=True, body_tool=False, author=selection is not None)
         elif private and "subject" not in private:
             trigger["relationshipRevision"] = private["revision"]
-        elif not private and self.evolve and self.body.exists("sys/pain.jsonl"):
+            if WORKSPACE in self.body.links: trigger["separate"] = True
+        elif not private and WORKSPACE not in self.body.links and self.evolve and self.body.exists("sys/pain.jsonl"):
             recent = json.loads(self.body.read("sys/pain.jsonl", KERNEL).splitlines()[-1])
             if recent.get("project") == trigger["scope"]:
                 trigger["feedback"] = dict(recent, detail=recent["detail"][:96])
@@ -615,9 +642,8 @@ class Kernel:
             self.timed_out = not self.auth_failed and type(exc) is getattr(self.model, "inference_timeout", TimeoutError)
             self.events.append("model_error", {"error": type(exc).__name__}, KERNEL)
             return None
-        call_id = f"{len(self.body.glob('calls/*.json')) + 1:06d}"
-        record.update(call_id=call_id, ts=self.body.clock(), model=self.model.name, steps=result["steps"],
-                      tool_calls=result.get("tool_calls") or [], internal_calls=result.get("internal_calls", []), **usage(result))
+        call_id = self.next_call()
+        record.update(call_id=call_id, ts=self.body.clock(), model=self.model.name, **result_details(result))
         # A superseded proposal is a citation, not authority to read or write via its source.
         prior = dict(callId=basis, pending=reason.get("unconfirmed"))
         if mode and (update := relationship.change(result.get("continuity"), observation["user"], prior, call_id,

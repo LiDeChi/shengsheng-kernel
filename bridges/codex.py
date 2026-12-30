@@ -10,7 +10,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from pydantic import TypeAdapter
-from shengsheng.codex import codex_prompt
+from .inference import codex_prompt
 
 ARGUMENTS = TypeAdapter(dict)
 ENV_KEYS = ("HOME PATH USER CODEX_HOME LANG TMPDIR SYSTEMROOT USERPROFILE LOCALAPPDATA APPDATA "

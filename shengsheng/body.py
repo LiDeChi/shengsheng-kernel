@@ -11,10 +11,12 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 import time
+from bridges.runtime_profile import display_window, json_rows
 
 from .contracts import ACTOR_DEFAULT_ORIGIN, ORIGINS, PROTECTED_DIRS, SANDBOX_WRITABLE_PREFIXES
 
 LEDGER, LINKS = "ledger/costs.jsonl", "wake/decision-sources.json"
+WORKSPACE, SHARE = "wake/workspace", "wake/originals"
 DESIGNER, KERNEL = "designer", "kernel"
 IMMUTABLE = ("rules/versions/", "blobs/", "calls/")
 DEFAULT_PROJECT = "proj-default"
@@ -53,22 +55,12 @@ RING_MAPS = frozenset({"decisions", "cooldowns", "away", "unknown", "pins", "ass
 
 def cap_hot_json(obj, limit=HOT_MAX_BYTES, window=HOT_MAX_ITEMS):
     """Enforce bounded ring windows (<=16 pointers) and UTF-8 byte ceiling (<=16KB) without breaking JSON."""
-    def trim(v, k=None):
-        if isinstance(v, list): return [trim(x) for x in (v[:window] if k == "saved" else v[-window:])]
-        if isinstance(v, dict): return {x: trim(v[x], x) for x in (list(v)[-window:] if k in RING_MAPS or all(i.startswith(("p:", ":")) for i in v) else v)}
-        return v[:chars] if isinstance(v, str) else v
     chars = limit
-    while len(canonical(data := trim(obj))) > limit:
+    while len(canonical(data := display_window(obj, window, chars, RING_MAPS))) > limit:
         if window > 1: window -= 1
         elif chars > 1: chars //= 2
         else: raise BodyError("hot index keys exceed budget")
     return data
-
-
-def json_rows(data, upto=None):
-    # Both append-only journals use contiguous, one-based sequence numbers.
-    rows = [json.loads(line) for line in data.split(b"\n", -1 if upto is None else upto)[:upto] if line]
-    return rows if upto is None else [row for row in rows if row["seq"] <= upto]
 
 
 def count_lines(path):
@@ -146,8 +138,15 @@ class Body:
     def bind(self, key, source):
         # Project IDs have no slash. File keys are fully resolved, project-specific addresses.
         # None records a neutral replacement of an existing output. False bars every reader.
-        self.write_json(LINKS, self.links | {key: source}, KERNEL)
-        self.links[key] = source
+        updated = self.links | {key: source}
+        if key == DEFAULT_PROJECT and (grant := updated.get(SHARE)):
+            updated[SHARE] = dict(originals=[o for o in grant["originals"] if o["independent"]])
+        self.write_json(LINKS, updated, KERNEL)
+        self.links = updated
+
+    def namespace(self, project):
+        # Only the host can select this overlay. A public project ID cannot contain !.
+        return "!" + epoch if project == DEFAULT_PROJECT and (epoch := self.links.get(SHARE, {}).get("id")) else project
 
     def available(self, key, source=None, project=None):
         if self.links.get(key) is None: return True
@@ -166,6 +165,7 @@ class Body:
             return rel  # The trusted host still binds world projections and author writes itself.
         require(re.fullmatch(r"[\w.-]{1,120}", project) and project not in (".", "..", "all"), "invalid project")
         require(not rel.endswith(".tmp"), "temporary path")
+        project = self.namespace(project)
         if rel.startswith("index/"):
             require(getattr(self, "notes_allowed", False), "memory disabled")
             require(rel.count("/") == 1 or rel.startswith(f"index/{project}/"), "private record")
@@ -184,6 +184,10 @@ class Body:
         return target
 
     def publish(self, rel, text, actor, project, source):
+        if WORKSPACE in self.links:
+            mode = self.links[WORKSPACE]
+            require(project == DEFAULT_PROJECT and self.links.get(SHARE, {}).get("id") and
+                    (mode == "programs" or mode == "notes" and rel.startswith("index/")), "outside write grant")
         require(not source or rel not in TEMPLATES and rel != "data/on_signal.js" and
                 not rel.startswith("data/assembly/"), "shared program")
         key = self.address(rel, project, writing=True)

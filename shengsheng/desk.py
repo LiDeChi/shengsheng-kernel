@@ -7,7 +7,7 @@ from . import relationship
 from bridges import desk_protocol as wire, listener
 from bridges.loopback import listen, write_link
 from bridges.desk_protocol import RelationshipError as DeskError, require, manifest, valid_reading
-from .body import DEFAULT_PROJECT, DESIGNER, canonical, require as ensure, sha256
+from .body import DEFAULT_PROJECT, DESIGNER, SHARE, WORKSPACE, canonical, require as ensure, sha256
 from .kernel import BODY, CHANNELS, DEFAULT_ASSEMBLY, DEFAULT_PARAMS, OBSERVATION, WAKE_STATE
 
 DESK, STATE, MIND_ID = "desk", "desk/state.json", "meta/mind.json"
@@ -16,7 +16,7 @@ DESK, STATE, MIND_ID = "desk", "desk/state.json", "meta/mind.json"
 class Desk:
     def __init__(self, kernel):
         self.kernel, self.body, self.lock = kernel, kernel.body, kernel.lock
-        kernel.paired, self.schedule = True, kernel.tick
+        kernel.paired, self.schedule = True, kernel.tick if WORKSPACE not in self.body.links else lambda stopped: None
         self.body.write(OBSERVATION, b"{}", DESK)
         self.receipts, self.recent, self.public, self.boundaries = {}, {}, {}, {}
         events = kernel.events.verified(DESK)
@@ -25,6 +25,13 @@ class Desk:
         self.decisions, self.body.chat_pauses, self.history = {}, {}, {}
         latest = {}
         for event in events:
+            if event["type"] == "workspace_consent":
+                self.boundaries[DEFAULT_PROJECT] = event["data"]["cut"]
+                keep = {o["id"] for o in self.body.links.get(SHARE, {}).get("originals", [])}
+                if (prior := self.decisions.pop(DEFAULT_PROJECT, None)) and prior["callId"] in keep:
+                    self.decisions[DEFAULT_PROJECT] = {k:prior[k] for k in ("callId", "session", "quote", "change")}
+                for key, rows in self.history.items():
+                    if key[0] == DEFAULT_PROJECT: self.history[key] = deque((r for r in rows if r[0] in keep), maxlen=32)
             if not (call := kernel.events.response(DESK, event)): continue
             self._index(call)
             if "relationshipRevision" in call["trigger"]:
@@ -101,8 +108,10 @@ class Desk:
         version, params = self._channels(request)
         traces = (self.public if public else self.recent).get(project, [])
         desk = self._desk_state()
-        result = wire.state(self.mind_id, project, self.kernel.model.name, version, params["channels"], desk, traces)
-        if project in self.boundaries: result["recallAfter"] = self.boundaries[project]
+        grant = self.body.links.get(SHARE) if project == DEFAULT_PROJECT else None
+        result = wire.state(self.mind_id, project, self.kernel.model.name, version, params["channels"], desk, traces,
+                            self.boundaries.get(project), WORKSPACE in self.body.links,
+                            [o["item"]["request"] for o in grant.get("originals", [])] if grant is not None else None)
         if choices and (key := self._offer(desk, project, version)):
             if desk["paused"]: result["interruptedWake"] = key
             elif isinstance(choices,dict) and choices.get("wakeChoices"): result["deferredWake"] = key
@@ -159,6 +168,9 @@ class Desk:
             new = self.kernel.rules.set_param("channels", channels, "user")
             if action == "capture":
                 wire.captured(desk, version, new, edit, self.body.clock())
+        if edit and SHARE in self.body.links:
+            self.decisions.pop(DEFAULT_PROJECT, None)
+            self.history = {k:v for k,v in self.history.items() if k[0] != DEFAULT_PROJECT}
         if action=="preempt" or action=="pause" and "claim" in active or edit or action=="share" and not desk["share"]:
             self.kernel.preempt(action)
             if action=="pause" and active.get("kind")=="resumed": desk["wakeClosed"] = False
@@ -213,7 +225,8 @@ class Desk:
             private = dict(entry, subject=subject, question=body["user"])
         else:
             enabled = [n for n in CHANNELS if channels[n]["capture"] == "on" and (not body.get("anchored") or n == "history")]
-            project, request, session, user, revision, observation = wire.parse_turn(body, enabled, {BODY, "body_read"})
+            project, request, session, user, revision, observation = wire.parse_turn(
+                body, enabled, {BODY, "body_read"}, paper_sources={"history"} if WORKSPACE in self.body.links else None)
             private = relationship.private_input(self.body, project, revision, user) if revision else None
         digest = sha256(canonical([body, entry] if meeting else observation))
         boundary = None if private else self.boundaries.get(project)

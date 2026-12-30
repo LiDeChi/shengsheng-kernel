@@ -6,7 +6,7 @@ from pathlib import Path
 from jsonschema import Draft202012Validator, ValidationError, validators
 from bridges.desk_protocol import enabled
 
-from .body import KERNEL, require
+from .body import KERNEL, SHARE, require
 
 HEAD = "rules/HEAD"
 SCHEMA = json.loads(Path(__file__).with_name("assembly.schema.json").read_text())
@@ -63,6 +63,7 @@ class Rules:
         return tuple(self.body.read_json(base + file, actor) for file in ("assembly.json", "params.json"))
 
     def _activate(self, version, params, actor, kind, event):
+        if self.body.links.get(SHARE): self.body.bind(SHARE, {})
         self.body.write(HEAD, version.encode(), KERNEL)
         self._access(params)
         self.events.append(kind, event, actor)

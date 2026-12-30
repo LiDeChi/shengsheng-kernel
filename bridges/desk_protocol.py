@@ -198,7 +198,7 @@ def manifest(call):
                 historyMessages=history, rows=rows, shared=[])
 
 
-def parse_turn(body, enabled, reserved):
+def parse_turn(body, enabled, reserved, *, paper_sources=None):
     """Check envelope shape before the host applies user permissions."""
     project, request = body["projectId"], body.get("requestId")
     user, submitted = body.get("user"), body.get("sources")
@@ -221,6 +221,11 @@ def parse_turn(body, enabled, reserved):
     record.update(project=project, sources=sources)
     require(all(t.get("function", {}).get("name") not in reserved for t in record["surfaceTools"] or []),
             400, "RESERVED_TOOL")
+    if paper_sources is not None:
+        # A blank, read-only workspace does not import the desktop's sample inventory.
+        # Preserve channel presence for privacy controls, even if the list is empty.
+        record.update(surfaceTools=[], free=False, format=None, desk=[],
+                      sources={k: v if k in paper_sources else [] for k, v in sources.items()})
     if "workspace" not in sources:
         record.update(desk=[], free=False)
     if "relationshipRevision" in body:
@@ -593,12 +598,19 @@ def envelope(body):
     return op, project, owner
 
 
-def state(mind, project, model, version, channels, controls, traces):
+def state(mind, project, model, version, channels, controls, traces, boundary=None, readonly=False, originals=None):
     share = controls["share"] and project == "proj-default"
-    return dict(mindId=mind, projectId=project, model=model, version=int(version), rules=channels,
-                pending=None, paused=controls["paused"], log=controls["log"][-20:][::-1], traces=traces,
-                canUndo=bool(controls["undo"]) and isinstance(controls["undo"][-1], dict),
-                share=share, sharedIds=[], lastShared=controls["signals"][-4:] if share else [])
+    result = dict(mindId=mind, projectId=project, model=model, version=int(version), rules=channels,
+                  pending=None, paused=controls["paused"], log=controls["log"][-20:][::-1], traces=traces,
+                  canUndo=bool(controls["undo"]) and isinstance(controls["undo"][-1], dict),
+                  share=share, sharedIds=[], lastShared=controls["signals"][-4:] if share else [])
+    if boundary:
+        result["recallAfter"] = boundary
+    if readonly:
+        result["paperAccess"] = {"readOnly": True}
+        if originals is not None:
+            result["paperAccess"]["originals"] = originals
+    return result
 
 
 def trace(timestamp, request, report):

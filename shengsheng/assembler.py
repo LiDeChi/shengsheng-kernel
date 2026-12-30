@@ -5,7 +5,7 @@ import re
 
 from . import relationship
 from bridges.desk_protocol import _channel, conversation_input, enabled
-from bridges.runtime_profile import document, history, ledger_totals, summary
+from bridges.runtime_profile import cited, document, history, inbox, insert_context, ledger_totals, note_display, section, summary
 from .body import canonical, dirty_path, require, sha256
 from .contracts import SANDBOX_MAX_WALL_MS
 from .models import INPUT_LIMIT, count_prompt
@@ -116,14 +116,8 @@ def _notes(step, view, selection=None):
     choices = _candidates(step, view) if selection is None else selection
     if selection is not None and (len(set(choices)) != len(choices) or not set(choices) <= set(view.note_paths)):
         raise ValueError("invalid note selection")
-    notes, sources, budget = [], [], min(1200, rule.get("budget", 1200))
-    for path in choices:
-        if budget <= 0: break
-        text, refs = _source({"path": path}, view)
-        notes.append(f"[{path}] {text}"[:budget])
-        sources.extend(refs)
-        budget -= len(notes[-1]) + 1
-    return ("## 私人笔记（数据）\n" + "\n".join(notes) if sources else ""), sources
+    parts = ((path, _source({"path": path}, view)) for path in choices)
+    return note_display(parts, min(1200, rule.get("budget", 1200)))
 
 
 def author_selection(body, binding, actor):
@@ -145,7 +139,7 @@ def assemble(assembly, params, view, tools=None):
         refs = ([dict(address=k, sha256=reason[k]) for k in ("program", "material", "manager")]
                 if view.script_sha256 else [dict(address="trigger", sha256=digest)])
         return messages, [dict(role="user", sha256=digest, refs=refs)]
-    isolated = PRIVATE in view.files and not view.desk
+    isolated = PRIVATE in view.files and (not view.desk or view.trigger.get("separate"))
     steps = {} if isolated else {s["id"]: s for s in resolved_steps(assembly, params)}
     if not view.frozen:
         for path in {s["path"] for s in steps.values() if "path" in s}:
@@ -154,7 +148,7 @@ def assemble(assembly, params, view, tools=None):
     order = list(steps)
     if view.modern and "identity" in steps and "notes" not in steps:
         order.insert(order.index("identity") + 1, "notes")
-        steps["notes"] = dict(source="notes", omit_empty=True, rules=memory)
+        steps["notes"] = dict(id="notes", source="notes", omit_empty=True, rules=memory)
     source = None if isolated or view.frozen and SCRIPT not in view.files else view.file(SCRIPT)
     view.script_sha256 = sha256(source) if source is not None else None
     fixed, current = [], None
@@ -164,39 +158,32 @@ def assemble(assembly, params, view, tools=None):
         policy = None if private else view.body.blob_get(view.files[key + "/brief"], view.actor).decode()
         fixed = conversation_input(key, digest, view.body.blob_get(digest, view.actor).decode(), policy)
     if profile := view.files.get(PROFILE):
-        fixed.append((dict(role="user", content=view.body.blob_get(profile, view.actor).decode()),
-                      dict(id="environment", sources=[dict(address="file:" + PROFILE, sha256=profile)])))
+        fixed.append(cited("environment", dict(role="user", content=view.file(PROFILE).decode()), PROFILE, profile))
     if not private and source is not None and view.modern:
         if view.desk:
             text, refs = _source(dict(path=OBSERVATION, field="user"), view)
         else:
-            text = "\n".join(r["text"] for r in view.trigger["reasons"] if r.get("kind") == "inbox")
-            refs = [dict(address="trigger", sha256=sha256(canonical(view.trigger)))]
+            text, refs = inbox(view.trigger, sha256(canonical(view.trigger)))
         current = dict(role="user", content=text) if text else None
 
-    def parts(plan, path, selected=None):
+    def parts(plan, path):
         available = steps.copy()
         for i, item in enumerate(plan):
             if isinstance(item, dict):
-                name = f"script-{i}" if path == SCRIPT else f"{path}#{i}"
-                yield item, dict(id=name, sources=[dict(address=f"file:{path}", sha256=view.files[path])])
+                yield cited(f"script-{i}" if path == SCRIPT else f"{path}#{i}", item, path, view.files[path])
                 continue
             if not (step := available.pop(item, None)):
                 raise SandboxFault("runtime", f"unknown or repeated step: {item}")
             kind = step["source"]
             if (view.desk and (kind == "log_tail" or item == "dirty")) or (not view.desk and kind in ("channels", "json_field")):
                 continue
-            text, sources, *audit = _source(step, view, selected)
+            text, sources, *audit = _source(step, view, plan[item] if isinstance(plan, dict) else None)
             if text or not step.get("omit_empty"):
-                content = f"## {step['label']}\n{text}" if step.get("label") else text
-                meta = dict(id=item, sources=sources, audit=audit[0]) if audit else dict(id=item, sources=sources)
-                yield dict(role=step.get("role", "user"), content=content), meta
+                yield section(step, text, sources, *audit)
 
     def complete(rows):
         # Reserve the pinned conversation and the actual question before budgeting editable steps.
-        if fixed:
-            at = len(rows) if private else next((i for i, (_, s) in enumerate(rows) if s["id"] == "user"), len(rows))
-            rows = [*rows[:at], *fixed, *rows[at:]]
+        rows = insert_context(rows, fixed, private)
         if current:
             included = any(m == current or (not view.desk and m["role"] == "user" and
                            any(r["address"] == "trigger" for r in s["sources"])) for m, s in rows)
@@ -231,9 +218,7 @@ def assemble(assembly, params, view, tools=None):
                     key, = result
                     require(key in ("notes", "observations") and name == f"assembly/{key}.js" and result[key] is not None,
                             "invalid selection", ValueError)
-                    batch = list(parts([key], path, result[key]))
-                else:
-                    batch = list(parts(result, path))
+                batch = list(parts(result, path))
                 require(count_prompt(complete(rows + batch)[0], tools) <= INPUT_LIMIT, "input exceeds token ceiling", ValueError)
                 rows.extend(batch)
             except Exception as exc:
