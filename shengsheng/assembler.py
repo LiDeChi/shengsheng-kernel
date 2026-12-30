@@ -125,7 +125,7 @@ def _candidates(step, view):
     if "relationshipRevision" in view.trigger or "off" in (rule.get("capture"), rule.get("delivery")):
         return []
     if not view.frozen:
-        paths = [p for p in view.body.glob("index/**/*") if view.note_allowed(p) and view.body.available(p, view.trigger.get("basis"))]
+        paths = [p for p in view.body.glob("index/**/*") if view.note_allowed(p) and view.body.available(p, view.trigger.get("basis"), view.scope)]
         view.note_paths = sorted(paths, key=lambda p: view.body.path(p).stat().st_mtime_ns, reverse=True)[:rule.get("window", 16)]
     return view.note_paths
 

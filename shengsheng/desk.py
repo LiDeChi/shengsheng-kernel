@@ -239,10 +239,13 @@ class Desk:
             if recent and not body.get("anchored") and self.body.exists(path := f"desk/history/{recent[-1][0]}.json"):
                 reason["previous"] = path
             if (getattr(self.kernel.model, "supports_continuity", False) and isinstance(user, str)
-                    and not user.startswith("【内部任务回报") and "memory" in sources and wire.enabled(channels["memory"])):
-                quiet = relationship.chat_quiet_until(self.body, project)
-                prior = self.decisions.get(project)
-                dialogue = wire.continuity_input(prior if prior and self.body.available(project, prior["callId"]) else None, session, quiet)
+                    and not user.startswith("【内部任务回报") and not body.get("anchored")):
+                if "memory" in sources and wire.enabled(channels["memory"]):
+                    quiet = relationship.chat_quiet_until(self.body, project)
+                    prior = self.decisions.get(project)
+                    dialogue = wire.continuity_input(prior if prior and self.body.available(project, prior["callId"]) else None, session, quiet)
+                else:
+                    reason["controlsOnly"] = True
             if sources.get("component") and not self._desk_state()["paused"]:
                 listener.quoted_work(self.kernel, user, sources, channels, reason)
                 self._channels(body)

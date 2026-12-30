@@ -149,12 +149,14 @@ class Body:
         self.write_json(LINKS, self.links | {key: source}, KERNEL)
         self.links[key] = source
 
-    def available(self, key, source=None):
-        return self.links.get(key) is None or bool(source and self.notes_allowed and self.links[key] == source)
+    def available(self, key, source=None, project=None):
+        if self.links.get(key) is None: return True
+        owner = project if "/" in key else key
+        return bool(source and self.notes_allowed and self.links[key] == source == self.links.get(owner))
 
     def material(self, rel, project, *, source=None):
         key = self.address(rel, project)
-        require(self.available(key, source), "retired or private material")
+        require(self.available(key, source, project), "retired or private material")
         return key
 
     def address(self, rel, project, *, writing=False):

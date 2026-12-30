@@ -20,8 +20,8 @@ def prepare(model, messages, tools, *, paired, delegate, dialogue, record, read,
     run = getattr(model, "run", None)
     options = {"autonomous": True} if autonomous and getattr(model, "supports_wake_context", False) else {}
     if run and (paired or not getattr(model, "cli", False)) and not delegate:
-        if dialogue:
-            options["dialogue"] = True
+        if dialogue is True or dialogue == "controls" and getattr(model, "supports_controls", False):
+            options["dialogue"] = dialogue
         operation = run(messages, tools, read=read, evolve=evolve, record=record, **options)
         future = asyncio.run_coroutine_threadsafe(operation, _loop())
         return future.result, future.cancel

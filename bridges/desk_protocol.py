@@ -355,6 +355,11 @@ def private_reply(content):
 
 
 def reply(state, call, content, allowed):
+    # A withdrawal can invalidate inputs seen by this very invocation. Keep
+    # the response as evidence, but never forward its proposed paper effects.
+    update = call.get("continuity", {})
+    if update.get("forget") or update.get("decision", {}).get("replaces"):
+        allowed = set()
     calls = [dict(id=c["id"], name=c["name"], args=c["args"], status="done")
              for c in call["tool_calls"] if c["name"] in allowed]
     return dict(ok=True, mode="becoming", model=call["model"], manifest=manifest(call), state=state, content=content,

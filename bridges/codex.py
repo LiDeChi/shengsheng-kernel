@@ -30,8 +30,16 @@ def response_schema(names, dialogue=False):
                            "arguments": {"type": "string", "description": "JSON-encoded object of function arguments"}}}
     properties = {"text": {"type": "string"}}
     if dialogue:
-        fields = {key: {"type": "string"} for key in ("quote", "interpretation", "reason", "next", "clue", "quietQuote")}
-        fields["change"] = {"type": "string", "enum": ["keep", "start", "correct", "forget"]}
+        if dialogue == "controls":
+            fields = {
+                "change": {"type": "string", "enum": ["keep", "forget"],
+                           "description": "记忆已停用。只有本人在本轮明确撤回原约定才选 forget，否则 keep。"},
+                "quote": {"type": "string", "description": "只逐字摘录本人在本轮的撤回要求，否则空串。"},
+                "quietQuote": {"type": "string", "description": "只逐字摘录本人本轮明确要求今天勿主动提醒的原话，否则空串。"}
+            }
+        else:
+            fields = {key: {"type": "string"} for key in ("quote", "interpretation", "reason", "next", "clue", "quietQuote")}
+            fields["change"] = {"type": "string", "enum": ["keep", "start", "correct", "forget"]}
         properties["continuity"] = dict(type="object", properties=fields,
                                         required=list(fields), additionalProperties=False)
     if names:
@@ -46,6 +54,7 @@ MAIN_MODEL = "gpt-6.3-astra"
 class CodexModel:
     cli = True
     supports_continuity = True
+    supports_controls = True
     supports_wake_context = True
 
     def __init__(self, model=None):

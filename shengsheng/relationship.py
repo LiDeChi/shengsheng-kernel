@@ -93,12 +93,13 @@ DIALOGUE = "desk/relationship/dialogue"
 POLICY = "data/dialogue.md"
 
 
-def change(proposal, user, previous, call_id, timestamp):
+def change(proposal, user, previous, call_id, timestamp, *, controls_only=False):
     """Accept only grounded updates. A model interpretation never becomes a user quote."""
     from datetime import datetime, timedelta
     if not isinstance(proposal, dict): return
     user, quote = own_words(user), proposal.get("quote")
     result = continuity(proposal, previous, call_id) if _bounded(quote, 500) and quote in user else {}
+    if controls_only: result.pop("decision", None)
     pause = proposal.get("quietQuote")
     if _bounded(pause, 200) and pause in user:
         tomorrow = datetime.fromtimestamp(timestamp).date() + timedelta(days=1)

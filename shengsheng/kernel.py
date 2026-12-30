@@ -217,7 +217,7 @@ class Kernel:
             self.body.write_json(WAKE_STATE, state, KERNEL)
             self.events.append("wake_cancelled", dict(claim=claim, reason=reason), KERNEL)
 
-    def _infer(self, messages, tools, reason, snapshot, *, model=None):
+    def _infer(self, messages, tools, reason, snapshot, *, model=None, dialogue=False):
         model = model or self.model
         reads, steps, staged, actions = {}, [], {}, []
         permitted = self.evolve and snapshot.get("trigger", {}).get("body_tool") and any(t in (BODY_TOOL,AUTO_TOOL) for t in tools or ())
@@ -254,7 +254,7 @@ class Kernel:
             if digest := snapshot["files"].get(OBSERVATION):
                 self.body.write(OBSERVATION, self.body.blob_get(digest, KERNEL), KERNEL)
             wait, flight[1] = prepare(model, messages, tools, paired=self.paired, delegate=snapshot.get("role") == "delegate",
-                                      autonomous=snapshot.get("autonomous", False), dialogue=relationship.DIALOGUE in snapshot["files"],
+                                      autonomous=snapshot.get("autonomous", False), dialogue=dialogue,
                                       record=partial(guarded,record),
                                       read=partial(guarded,read) if permitted else None, evolve=partial(guarded,stage) if permitted else None)
             self.lock.release()
@@ -599,7 +599,8 @@ class Kernel:
                       script_output=view.script_output, step_runs=view.step_runs, assembly_fault=view.assembly_fault,
                       assembly_timed_out=(view.assembly_fault or "").startswith("timeout:"))
         try:
-            result = self._infer(messages, tools, reason, record)
+            mode = "controls" if reason.get("controlsOnly") else bool(dialogue)
+            result = self._infer(messages, tools, reason, record, dialogue=mode)
             if result is None: return False
         except Exception as exc:
             self.auth_failed = getattr(exc, "status_code", getattr(exc, "code", None)) in (401, 403)
@@ -608,7 +609,8 @@ class Kernel:
         call_id = f"{len(self.body.glob('calls/*.json')) + 1:06d}"
         record.update(call_id=call_id, ts=self.body.clock(), model=self.model.name, steps=result["steps"],
                       tool_calls=result.get("tool_calls") or [], internal_calls=result.get("internal_calls", []), **usage(result))
-        if dialogue and (update := relationship.change(result.get("continuity"), observation["user"], dialogue["previous"], call_id, record["ts"])):
+        if mode and (update := relationship.change(result.get("continuity"), observation["user"], dialogue and dialogue["previous"],
+                                                    call_id, record["ts"], controls_only=not dialogue)):
             record["continuity"] = dict(update, session=observation.get("sessionId") or "")
             if "decision" in update or update.get("forget"):
                 current = call_id if "decision" in update else False
