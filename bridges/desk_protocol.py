@@ -129,16 +129,60 @@ def restore_undo(desk, events, head):
     return True
 
 
-def capture_log(new, change, timestamp):
-    return dict(at=int(timestamp*1000), version=int(new), status="已采用", field="capture",
-                risk="用户操作", cost=0, evidence="来源", reason="用户在上下文面板中切换", **change)
+def plan_control(body, desk, channels, version):
+    """Project panel events onto UI state and return one optional rule edit."""
+    action, value = body.get("action"), body.get("value")
+    if action == "capture":
+        key = body.get("channel")
+        require(key in channels and value in ("on", "off"))
+        before = channels[key]["capture"]
+        if before != value:
+            return dict(channel=key, before=before, after=value)
+    elif action == "undo":
+        entry = desk["undo"].pop() if desk["undo"] else None
+        require(isinstance(entry, dict) and channels[entry["channel"]]["capture"] == entry["after"],
+                409, "DESK_BLOCKED")
+        for item in reversed(desk["log"]):
+            if item["version"] == int(entry["adopted"]):
+                item["status"] = "已撤销"
+                break
+        return dict(channel=entry["channel"], after=entry["before"],
+                    checkout=entry["previous"] if version == entry["adopted"] else None)
+    elif action in ("pause", "resume"):
+        desk["paused"] = action == "pause"
+    elif action == "share":
+        require(body.get("projectId") == "proj-default" and value in ("on", "off"))
+        desk["share"] = value == "on"
+        if not desk["share"]:
+            desk["signals"] = []
+    elif action in ("approve", "reject"):
+        raise RelationshipError(409, "STALE_PROPOSAL")
+    else:
+        require(action in ("veto", "preempt", "dismiss"))
 
 
-def withdrawn(log, adopted):
-    for change in reversed(log):
-        if change["version"] == int(adopted):
-            change["status"] = "已撤销"
-            break
+def captured(desk, previous, adopted, change, timestamp):
+    desk["undo"].append(dict(previous=previous, adopted=adopted, **change))
+    desk["log"].append(dict(at=int(timestamp*1000), version=int(adopted), status="已采用", field="capture",
+                            risk="用户操作", cost=0, evidence="来源", reason="用户在上下文面板中切换", **change))
+
+
+def _bounded(value, limit):
+    return isinstance(value, str) and value.strip() and len(value) <= limit and not re.search(r"[\ud800-\udfff]", value)
+
+
+def continuity(proposal, previous, call_id):
+    """Normalize an already grounded chat proposal. It cannot establish a quote by itself."""
+    kind = proposal.get("change")
+    if kind == "forget":
+        return {"forget": True}
+    fields = {key: proposal.get(key) for key in ("interpretation", "reason", "next")}
+    if kind in ("start", "correct") and all(_bounded(v, 320) for v in fields.values()):
+        if _bounded(proposal.get("clue"), 240):
+            fields["clue"] = proposal["clue"]
+        return dict(decision=dict(fields, change=kind, quote=proposal["quote"], callId=call_id,
+                                  replaces=previous.get("callId") if previous else None))
+    return {}
 
 
 def private_reply(content):
@@ -151,8 +195,10 @@ def private_reply(content):
     return answer["reply"], {k: answer[k][:320] for k in ("hypothesis", "reason") if isinstance(answer.get(k), str)}
 
 
-def reply(state, model, report, content, calls):
-    return dict(ok=True, mode="becoming", model=model, manifest=report, state=state, content=content,
+def reply(state, call, content, allowed):
+    calls = [dict(id=c["id"], name=c["name"], args=c["args"], status="done")
+             for c in call["tool_calls"] if c["name"] in allowed]
+    return dict(ok=True, mode="becoming", model=call["model"], manifest=manifest(call), state=state, content=content,
                 toolCalls=[c for c in calls if c["name"] != "pangye_move_desk"],
                 deskActions=[c for c in calls if c["name"] == "pangye_move_desk"])
 

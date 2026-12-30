@@ -4,7 +4,7 @@ import re
 from bridges.listener import listen, experience_turn
 
 from .body import canonical, sha256
-from bridges.desk_protocol import RelationshipError, require, parse_change, _FIELDS
+from bridges.desk_protocol import RelationshipError, require, parse_change, _FIELDS, _bounded, continuity
 
 _ROOT = "desk/relationship"
 
@@ -110,18 +110,9 @@ def change(proposal, user, previous, call_id, timestamp):
         return None
     result = {}
     pause = proposal.get("quietQuote")
-    if isinstance(pause, str) and pause.strip() and len(pause) <= 200 and pause in user:
+    if _bounded(pause, 200) and pause in user:
         tomorrow = datetime.fromtimestamp(timestamp).date() + timedelta(days=1)
         result.update(quietQuote=pause, quietUntil=int(datetime.combine(tomorrow, datetime.min.time()).timestamp() * 1000))
-    kind, quote = proposal.get("change"), proposal.get("quote")
-    if kind in ("start", "correct", "forget") and isinstance(quote, str) and quote.strip() and len(quote) <= 500 and quote in user:
-        fields = {key: proposal.get(key) for key in ("interpretation", "reason", "next")}
-        if kind == "forget":
-            result["forget"] = True
-        elif all(isinstance(v, str) and v.strip() and len(v) <= 320 for v in fields.values()):
-            result["decision"] = dict(fields, change=kind, quote=quote, callId=call_id,
-                                      replaces=previous.get("callId") if previous else None)
-            clue = proposal.get("clue")
-            if isinstance(clue, str) and clue.strip() and len(clue) <= 240:
-                result["decision"]["clue"] = clue
+    if _bounded(quote := proposal.get("quote"), 500) and quote in user:
+        result.update(continuity(proposal, previous, call_id))
     return result or None

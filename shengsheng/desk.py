@@ -144,46 +144,20 @@ class Desk:
                     self.kernel.preempt()
             return
         channels, desk = params["channels"], self._desk_state()
-        if action == "capture":
-            channel, value = body.get("channel"), body.get("value")
-            require(channel in CHANNELS and value in ("on", "off"))
-            before = channels[channel]["capture"]
-            if before != value:
-                channels[channel]["capture"] = value
-                new = self.kernel.rules.set_param("channels", channels, "user")
-                change = dict(channel=channel, before=before, after=value)
-                desk["undo"].append(dict(previous=version, adopted=new, **change))
-                desk["log"].append(wire.capture_log(new, change, self.body.clock()))
-        elif action == "undo":
-            entry = desk["undo"].pop() if desk["undo"] else None
-            require(isinstance(entry, dict) and channels[entry["channel"]]["capture"] == entry["after"],
-                    409, "DESK_BLOCKED")
-            if version == entry["adopted"]:
-                self.kernel.rules.checkout(entry["previous"], "user", "desk undo")
+        edit = wire.plan_control(body, desk, channels, version)
+        if edit:
+            if edit.get("checkout"):
+                self.kernel.rules.checkout(edit["checkout"], "user", "desk undo")
             else:
-                channels[entry["channel"]]["capture"] = entry["before"]
-                self.kernel.rules.set_param("channels", channels, "user")
-            wire.withdrawn(desk["log"], entry["adopted"])
-        elif action in ("veto", "preempt", "dismiss"):
-            if action != "dismiss":
-                self.kernel.preempt()
-            if action == "veto":
-                triggers = self.body.read_json(TRIGGERS, DESK)
-                for t in triggers:
-                    if t.get("origin") == "self":
-                        t["enabled"] = False
-                self.kernel.set_triggers(triggers, DESK)
-        elif action in ("pause", "resume"):
-            desk["paused"] = action == "pause"
-        elif action == "share":
-            require(body.get("projectId") == "proj-default" and body.get("value") in ("on", "off"))
-            desk["share"] = body["value"] == "on"
-            if not desk["share"]:
-                desk["signals"] = []
-        elif action in ("approve", "reject"):
-            raise DeskError(409, "STALE_PROPOSAL")
-        else:
-            raise DeskError(400, "INVALID_REQUEST")
+                channels[edit["channel"]]["capture"] = edit["after"]
+                new = self.kernel.rules.set_param("channels", channels, "user")
+                if action == "capture":
+                    wire.captured(desk, version, new, edit, self.body.clock())
+        if action in ("veto", "preempt"):
+            self.kernel.preempt()
+        if action == "veto":
+            triggers = self.body.read_json(TRIGGERS, DESK)
+            self.kernel.set_triggers([dict(t, enabled=False) if t.get("origin") == "self" else t for t in triggers], DESK)
         self.body.write_json(STATE, desk, DESK)
         if action in ("undo", "dismiss", "veto"):
             self.kernel.pain("veto" if action == "veto" else "human_friction", body.get("targetId", version), action, "human")
@@ -290,10 +264,8 @@ class Desk:
     def _payload(self, call, project, remember=False):
         content = self._answer(call, project, remember)
         allowed = {t["function"]["name"] for t in call["tools"] or []}
-        calls = [{"id": c["id"], "name": c["name"], "status": "done", "args": c["args"]}
-                 for c in call["tool_calls"] if c["name"] in allowed and c["name"] != BODY]
         state = self.state(project, public="relationshipRevision" not in call["trigger"])
-        return wire.reply(state, call["model"], manifest(call), content, calls)
+        return wire.reply(state, call, content, allowed - {BODY})
 
 
 def make_server(kernel, port=0):
