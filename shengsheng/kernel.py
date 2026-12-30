@@ -647,7 +647,7 @@ class Kernel:
         call_id = self.next_call()
         record.update(call_id=call_id, ts=self.body.clock(), model=self.model.name, **result_details(result))
         # A superseded proposal is a citation, not authority to read or write via its source.
-        prior = dict(callId=basis, pending=reason.get("unconfirmed"))
+        prior = dict(callId=basis, pending=reason.get("unconfirmed"), paper=WORKSPACE in self.body.links)
         if mode and (update := relationship.change(result.get("continuity"), observation["user"], prior, call_id,
                                                     record["ts"], controls_only=not dialogue, acting=bool(tools))):
             record["continuity"] = dict(update, session=observation.get("sessionId") or "")

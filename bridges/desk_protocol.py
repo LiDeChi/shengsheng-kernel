@@ -487,7 +487,12 @@ def continuity(proposal, previous, call_id, words=None, *, acting=False):
             return {"withheld": True, "forget": True}
         return {"withheld": True}
     fields = {key: proposal.get(key) for key in ("interpretation", "reason", "next")}
-    if kind in ("start", "correct") and all(_bounded(v, 320) for v in fields.values()):
+    # The new paper protocol does not require the speaker to propose a next action.
+    # It still requires a verbatim, grounded statement, never a fragment or attachment.
+    literal = (previous or {}).get("paper") and words is not None and not clipped
+    if literal:
+        fields = {k: v if _bounded(v, 320) else "" for k, v in fields.items()}
+    if kind in ("start", "correct") and (literal or all(_bounded(v, 320) for v in fields.values())):
         if _bounded(proposal.get("clue"), 240):
             fields["clue"] = proposal["clue"]
         return dict(decision=dict(fields, change=kind, quote=proposal["quote"], callId=call_id,

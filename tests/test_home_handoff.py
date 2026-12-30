@@ -289,3 +289,19 @@ class Handoff(unittest.TestCase):
         self.assertNotIn("clay-334", self.model.input)
         self.assertNotIn("自行选择要核对的问题", self.model.input)
         self.assertFalse(replay_all(self.k)["failed"])
+
+    def test_a_complete_correction_does_not_require_a_proposed_next_action(self):
+        self.say("old-714","start")
+        self.model.proposal = dict(change="correct", quote="new-218", interpretation="", reason="", next="")
+        self.d.turn(dict(self.stamp(),sessionId="studio", requestId="new", sources={},user="new-218"))
+        self.model.proposal = None
+        corrected=self.receipt()
+        self.reset()
+        self.say("again")
+        self.assertNotIn("old-714",self.model.input)
+        self.assertIn("new-218",self.model.input)
+        self.k.authorize([corrected])
+        self.assertTrue(self.k.tick())
+        self.assertNotIn("old-714",self.model.input)
+        self.assertIn("new-218",self.model.input)
+        self.assertFalse(replay_all(self.k)["failed"])
