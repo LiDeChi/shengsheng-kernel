@@ -425,7 +425,7 @@ def plan_control(body, desk, channels, version):
         expire(entry["channel"],entry["before"])
         return dict(channel=entry["channel"], after=entry["before"],
                     checkout=entry["previous"] if version == entry["adopted"] else None)
-    elif action in ("pause", "resume", "resumeWake"):
+    elif action in ("pause", "resume", "resumeWake", "dismissWake"):
         desk["paused"] = action == "pause"
     elif action == "share":
         require(body.get("projectId") == "proj-default" and value in ("on", "off"))
@@ -582,7 +582,10 @@ def envelope(body):
     require(isinstance(project, str) and project not in ("all",".","..") and re.fullmatch(r"[\w.-]{1,120}", project))
     if op == "encounter":
         validate_encounter(body)
-    if op == "control" and body.get("action") == "resumeWake":
+    if "wakeChoices" in body:
+        require(op == "state" and set(body) == {"op","projectId","owner","wakeChoices"}
+                and project == "proj-default" and body["wakeChoices"] is True)
+    if op == "control" and body.get("action") in ("resumeWake", "dismissWake"):
         require(set(body) == {"op", "projectId", "owner", "mindId", "version", "action", "wakeId"}
                 and isinstance(body["wakeId"], str) and re.fullmatch("[0-9a-f]{32}", body["wakeId"]))
     else:

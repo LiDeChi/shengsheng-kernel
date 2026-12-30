@@ -53,6 +53,11 @@ class Rules:
     def head(self, actor):
         return self.body.read(HEAD, actor).decode().strip()
 
+    def activation(self):
+        """A rollback has a new receipt even if it restores the same files."""
+        log = self.events.verified(KERNEL, error="invalid rule history")
+        return next(e["hash"] for e in reversed(log) if e["type"] in ("rule_change", "rule_rollback"))
+
     def load(self, version, actor):
         base = f"rules/versions/{version}/"
         return tuple(self.body.read_json(base + file, actor) for file in ("assembly.json", "params.json"))

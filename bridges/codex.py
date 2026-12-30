@@ -24,6 +24,10 @@ class LoginRequired(RuntimeError):
     code = 401
 
 
+class InferenceTimeout(TimeoutError):
+    """The signed-in CLI started inference but did not return in time."""
+
+
 def response_schema(names, dialogue=False):
     call = {"type": "object", "required": ["name", "arguments"], "additionalProperties": False,
             "properties": {"name": {"type": "string", "enum": names},
@@ -55,6 +59,7 @@ MAIN_MODEL = "gpt-6.3-astra"
 
 class CodexModel:
     cli = True
+    inference_timeout = InferenceTimeout
     supports_continuity = True
     supports_controls = True
     supports_wake_context = True
@@ -78,7 +83,12 @@ class CodexModel:
 
     def _sync(self, cwd, names=None, prompt=None):
         cmd, options, timeout = self._command(cwd, names)
-        result = subprocess.run(cmd, **options, input=prompt, capture_output=True, encoding="utf-8", timeout=timeout)
+        try:
+            result = subprocess.run(cmd, **options, input=prompt, capture_output=True, encoding="utf-8", timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if names is None:
+                raise TimeoutError("Subscription login check timed out") from None
+            raise InferenceTimeout("Subscription inference timed out") from None
         return _result(result.returncode, result.stdout, result.stderr, names, prompt)
 
     def check_login(self):
@@ -99,10 +109,12 @@ class CodexModel:
         try:
             async with asyncio.timeout(timeout):
                 stdout, stderr = await process.communicate((prompt or "").encode())
-        except (TimeoutError, asyncio.CancelledError):
+        except (TimeoutError, asyncio.CancelledError) as exc:
             with suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
             await process.wait()
+            if names is not None and isinstance(exc, TimeoutError):
+                raise InferenceTimeout("Subscription inference timed out") from None
             raise
         return _result(process.returncode, stdout.decode(), stderr.decode(), names, prompt)
 

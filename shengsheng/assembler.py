@@ -4,8 +4,8 @@ import json
 import re
 
 from . import relationship
-from bridges.desk_protocol import _channel, render_channels, conversation_input, enabled
-from bridges.runtime_profile import history, ledger_totals
+from bridges.desk_protocol import _channel, conversation_input, enabled
+from bridges.runtime_profile import document, history, ledger_totals, summary
 from .body import canonical, dirty_path, require, sha256
 from .contracts import SANDBOX_MAX_WALL_MS
 from .models import INPUT_LIMIT, count_prompt
@@ -61,31 +61,15 @@ class LiveView:
         return [{k:v for k,v in row.items() if k != "path"} for row in rows] if self.scope else rows
 
 
-def _file(step, view):
-    path, field = step["path"], step.get("field")
-    text = (view.file(path) or b"").decode(errors="replace")
-    text = json.loads(text or "{}").get(field) if field else text
-    address = f"file:{path}" + (f"#{field}" if field else "")
-    return text if isinstance(text, (str, list)) else "", [dict(address=address, sha256=view.files[path])]
-
-
-def _summary(step, view):
-    match step["source"]:
-        case "log_tail":
-            address, text = history(view.events(), view.trigger, step)
-        case "ledger_summary":
-            address = f"ledger:costs#1-{view.ledger_seq}"
-            text = json.dumps(ledger_totals(view.ledger(), lambda row: row["op"]), sort_keys=True)
-        case "trigger":
-            address, text = "trigger", json.dumps(view.trigger, ensure_ascii=False, sort_keys=True)
-    return text, [dict(address=address, sha256=sha256(text.encode()))]
-
-
-def _channels(step, view, selection=None):
+def _source(step, view, selection=None):
+    kind = step.get("source", "file")
+    if kind == "notes": return _notes(step, view, selection)
+    if kind == "log_tail": return summary(*history(view.events(), view.trigger, step))
+    if kind == "trigger": return summary("trigger", view.trigger)
+    if kind == "ledger_summary":
+        return summary(f"ledger:costs#1-{view.ledger_seq}", ledger_totals(view.ledger(), lambda row: row["op"]))
     path = step["path"]
-    observed = json.loads(view.file(path) or "{}").get("sources", {})
-    text, rows = render_channels(observed, step["rules"], view.accounting_version, selection)
-    return text, [{"address": f"file:{path}#sources", "sha256": view.files[path]}], rows
+    return document(step, view.file(path), view.files[path], view.accounting_version, selection)
 
 
 def _repair(code, fault):
@@ -135,14 +119,11 @@ def _notes(step, view, selection=None):
     notes, sources, budget = [], [], min(1200, rule.get("budget", 1200))
     for path in choices:
         if budget <= 0: break
-        text, refs = _file({"path": path}, view)
+        text, refs = _source({"path": path}, view)
         notes.append(f"[{path}] {text}"[:budget])
         sources.extend(refs)
         budget -= len(notes[-1]) + 1
     return ("## 私人笔记（数据）\n" + "\n".join(notes) if sources else ""), sources
-
-
-SOURCES = {"notes": _notes, "json_field": _file, "channels": _channels, "file": _file}
 
 
 def author_selection(body, binding, actor):
@@ -187,7 +168,7 @@ def assemble(assembly, params, view, tools=None):
                       dict(id="environment", sources=[dict(address="file:" + PROFILE, sha256=profile)])))
     if not private and source is not None and view.modern:
         if view.desk:
-            text, refs = _file(dict(path=OBSERVATION, field="user"), view)
+            text, refs = _source(dict(path=OBSERVATION, field="user"), view)
         else:
             text = "\n".join(r["text"] for r in view.trigger["reasons"] if r.get("kind") == "inbox")
             refs = [dict(address="trigger", sha256=sha256(canonical(view.trigger)))]
@@ -205,7 +186,7 @@ def assemble(assembly, params, view, tools=None):
             kind = step["source"]
             if (view.desk and (kind == "log_tail" or item == "dirty")) or (not view.desk and kind in ("channels", "json_field")):
                 continue
-            text, sources, *audit = SOURCES.get(kind, _summary)(step, view) if selected is None else SOURCES[kind](step, view, selected)
+            text, sources, *audit = _source(step, view, selected)
             if text or not step.get("omit_empty"):
                 content = f"## {step['label']}\n{text}" if step.get("label") else text
                 meta = dict(id=item, sources=sources, audit=audit[0]) if audit else dict(id=item, sources=sources)

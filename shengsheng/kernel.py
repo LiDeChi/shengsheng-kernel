@@ -204,6 +204,12 @@ class Kernel:
             self.events.append("desk_cancel", dict(digest=digest), actor)
             self.cancelled.add(digest)
 
+    def _hold(self, state, reason):
+        # Called only while settling the original claim, under the writer lock.
+        if reason["kind"] == "initial" and state["started"] == self.grant:
+            state["held"] = {self.rules.activation(): uuid.uuid4().hex}
+            return True
+
     def preempt(self, reason="interrupted"):
         if not self.active: return
         trigger, cancel = self._release()
@@ -213,6 +219,7 @@ class Kernel:
         if claim := trigger.get("claim"):
             state = self.body.read_json(WAKE_STATE, KERNEL)
             require(state.pop("claim", None) == claim, "wrong cancellation")
+            if reason in ("user_turn", "pause"): self._hold(state, trigger)
             self.body.write_json(WAKE_STATE, state, KERNEL)
             self.events.append("wake_cancelled", dict(claim=claim, reason=reason), KERNEL)
 
@@ -417,7 +424,7 @@ class Kernel:
                     (not t.get("basis") or self.body.notes_allowed and self.body.links.get(t["project"]) == t["basis"]) and
                     (auto or t["kind"]=="inbox" or self.grant is None and not t.get("automatic",t.get("origin")=="self") and t["kind"]!="on_signal")}
         pending = [r for r in state.get("pending",[]) if r["trigger"] in triggers and "component" not in r.get("signal",{})]
-        continuation = desk.get("resumeWake") and not state.get("resumed") and desk["resumeWake"] == self.rules.head(KERNEL)
+        continuation = desk.get("resumeWake") and not state.get("resumed") and desk["resumeWake"] in (self.rules.activation(), self.rules.head(KERNEL))
         if auto and (not state.get("started") or continuation) and not relationship.quiet(self.body) and not self._fuse() and now >= state.get("retry_at",0):
             state["resumed" if continuation else "started"] = auto
             ready.append(dict(kind="resumed" if continuation else "initial",trigger=auto,project=DEFAULT_PROJECT))
@@ -477,9 +484,11 @@ class Kernel:
             state["pending"] = remaining + held
         if changed or claiming and not blocked: self.body.write_json(WAKE_STATE,state,KERNEL)
         if blocked: return
+        self.timed_out = False
         call = self._wake(batch)
         if call is False: return False  # The cancelling owner has already settled its claim.
-        if state.pop("claim", None) and call is None: self.disable_autonomous()
+        if state.pop("claim", None) and call is None:
+            if not (self.timed_out and self._hold(state,batch[0])): self.disable_autonomous()
         elif call:
             state["pending"] = remaining + held
             for k in ("retry_at","failures") if remaining else ("retry_at","failures","batch_limit"):
@@ -601,6 +610,7 @@ class Kernel:
             if result is None: return False
         except Exception as exc:
             self.auth_failed = getattr(exc, "status_code", getattr(exc, "code", None)) in (401, 403)
+            self.timed_out = not self.auth_failed and type(exc) is getattr(self.model, "inference_timeout", TimeoutError)
             self.events.append("model_error", {"error": type(exc).__name__}, KERNEL)
             return None
         call_id = f"{len(self.body.glob('calls/*.json')) + 1:06d}"

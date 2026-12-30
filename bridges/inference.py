@@ -1,7 +1,17 @@
 """Normalize synchronous and cancellable model drivers. No body or account access."""
 import asyncio
 from functools import cache
+from importlib import import_module
 from threading import Thread
+
+
+def legacy_exports(module, *allowed):
+    """Keep historical imports lazy. Replay never needs to load a live provider."""
+    def resolve(name):
+        if name.startswith("__") or allowed and name not in allowed:
+            raise AttributeError(name)
+        return getattr(import_module(module), name)
+    return resolve
 
 
 @cache

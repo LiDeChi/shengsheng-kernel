@@ -4,6 +4,7 @@ from copy import deepcopy
 import json
 from hashlib import sha256
 from itertools import islice
+from .desk_protocol import render_channels
 
 
 def tool(base):
@@ -26,6 +27,28 @@ def ledger_totals(rows, key):
         totals.setdefault(key(row), Counter()).update(count=1, bytes=row.get("bytes",0),
                     tokens=row.get("prompt_tokens",0) + row.get("completion_tokens",0))
     return totals
+
+
+def summary(address, value):
+    """Use the exact bytes on screen for the reference of a computed fragment."""
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=address != "trigger", sort_keys=True)
+    return text, [dict(address=address, sha256=sha256(text.encode()).hexdigest())]
+
+
+def document(step, data, digest, accounting, selection):
+    """A file, a field and the channel display all cite the same pinned file."""
+    channels = step.get("source") == "channels"
+    field = "sources" if channels else step.get("field")
+    address = "file:" + step["path"] + (f"#{field}" if field else "")
+    refs = [dict(address=address, sha256=digest)]
+    if channels:
+        observed = json.loads(data or "{}").get(field, {})
+        text, rows = render_channels(observed, step["rules"], accounting, selection)
+        return text, refs, rows
+    text = (data or b"").decode(errors="replace")
+    if field:
+        text = json.loads(text or "{}").get(field)
+    return text if isinstance(text, (str, list)) else "", refs
 
 
 def history(events, trigger, step):

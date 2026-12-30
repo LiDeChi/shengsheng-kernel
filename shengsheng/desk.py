@@ -8,7 +8,7 @@ from bridges import desk_protocol as wire, listener
 from bridges.loopback import listen, write_link
 from bridges.desk_protocol import RelationshipError as DeskError, require, manifest, valid_reading
 from .body import DEFAULT_PROJECT, DESIGNER, canonical, require as ensure, sha256
-from .kernel import BODY, CHANNELS, DEFAULT_ASSEMBLY, DEFAULT_PARAMS, OBSERVATION
+from .kernel import BODY, CHANNELS, DEFAULT_ASSEMBLY, DEFAULT_PARAMS, OBSERVATION, WAKE_STATE
 
 DESK, STATE, MIND_ID = "desk", "desk/state.json", "meta/mind.json"
 
@@ -49,11 +49,11 @@ class Desk:
         with self.lock:
             self.bind_workspace(owner)
             if op == "pulse": return
-            if op == "control": return self.control(body) or self.state(project, choices=True)
+            if op == "control": return self.control(body) or self.state(project, choices=body)
             if op == "state" and "requestId" in body: return self.state(project, public=True, request=body)
             if op in ("turn", "encounter"): return self._turn(body)
             if op == "signal": self.signal(body)
-            return self.state(project, choices=op == "state")
+            return self.state(project, choices=body if op == "state" else None)
 
     def bind_workspace(self, owner):
         identity = self.body.read_json(MIND_ID, DESK)
@@ -103,7 +103,9 @@ class Desk:
         desk = self._desk_state()
         result = wire.state(self.mind_id, project, self.kernel.model.name, version, params["channels"], desk, traces)
         if project in self.boundaries: result["recallAfter"] = self.boundaries[project]
-        if choices and (key := self._offer(desk, project, version)): result["interruptedWake"] = key
+        if choices and (key := self._offer(desk, project, version)):
+            if desk["paused"]: result["interruptedWake"] = key
+            elif isinstance(choices,dict) and choices.get("wakeChoices"): result["deferredWake"] = key
         if not public: result["relationship"] = relationship.state(self.body, project)
         # Reconnection recovers only a retained, current reply. Never execute the action again.
         if request and result["rules"]["history"]["capture"] == "on":
@@ -117,7 +119,12 @@ class Desk:
         return result
 
     def _offer(self, desk, project, version):
-        if desk["paused"] and project == DEFAULT_PROJECT and self.kernel.grant:
+        if project != DEFAULT_PROJECT or not self.kernel.grant or desk.get("wakeClosed"): return
+        state = self.body.read_json(WAKE_STATE,DESK,{})
+        if state.get("held") and state.get("started") == self.kernel.grant:
+            if key := state["held"].get(self.kernel.rules.activation()):
+                return sha256(canonical([key,desk["paused"]]))[:32]
+        elif desk["paused"]:
             return desk.get("interruptedWake", {}).get(version)
 
     def control(self, body):
@@ -137,16 +144,16 @@ class Desk:
                 self.kernel.preempt()
             return
         channels, desk = params["channels"], self._desk_state()
-        if action == "resumeWake":
+        if action in ("resumeWake","dismissWake"):
             offer = self._offer(desk, project, version)
-            require(offer and offer == body.get("wakeId"), 409, "STALE_WAKE")
-        if action == "pause" and self.kernel.grant and "claim" in active and active.get("kind") == "initial":
-            if active.get("project") == project == DEFAULT_PROJECT:
-                desk["interruptedWake"] = {version: uuid.uuid4().hex}
+            require(offer and offer == body.get("wakeId") and (action=="resumeWake" or not desk["paused"]), 409, "STALE_WAKE")
+            desk["wakeClosed"] = True
+        elif action == "resume" and not desk["paused"]: return
+        elif action == "resume" and self._offer(desk, DEFAULT_PROJECT, version): desk["wakeClosed"] = True
         edit = wire.plan_control(body, desk, channels, version)
         if edit or action in ("resume", "resumeWake", "veto"):
             desk.pop("interruptedWake", None)
-            desk["resumeWake"] = version if action == "resumeWake" else None
+            desk["resumeWake"] = self.kernel.rules.activation() if action == "resumeWake" else None
         if edit and edit.get("checkout"):
             self.kernel.rules.checkout(edit["checkout"], "user", "desk undo")
         elif edit:
