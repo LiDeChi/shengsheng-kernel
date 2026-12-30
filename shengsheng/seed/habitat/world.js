@@ -3,9 +3,8 @@ return (() => {
   const {address,signal:{project:p},last_seq:seq}=signal, path=address.slice(5)
   if (/(^|\/)\.|\.(tmp|swp|log|lock|noise)$|~$/i.test(path)) return {wake:false}
   const base='index/'+p+'/', index=base+'world.json', writes={}, json=JSON.stringify
-  const world=JSON.parse(read(index)||'null')||{last_seq:0,facts:[],decisions:{}}
-  if(seq<=world.last_seq) return {wake:false}
-  const text=read(path)?.trim()
+  let world
+  const text=(signal.source ?? read(path))?.trim()
   if(!text) return {wake:false}
   // Avoid merging long project-relative filenames with the same directory prefix.
   function key(name) {
@@ -19,7 +18,11 @@ return (() => {
     value=String(value).slice(0,320)
     const rel=key(entity)+'/'+key(attribute)
     const slot=base+'facts/'+rel+'.json', archive='data/archive/'+p+'/facts/'+rel+'.jsonl'
-    const old=JSON.parse(writes[slot]||read(slot)||'null')
+    // Fetch both independently scoped keys in one round trip on the first change.
+    const [summary,prior]=world?[null,writes[slot]||read(slot)]:read(index,slot)
+    world ||= JSON.parse(summary || 'null') || {last_seq:0,facts:[],decisions:{}}
+    if(seq<=world.last_seq) return
+    const old=JSON.parse(prior||'null')
     if(old?.value===value) return
     const version=(old?.version||0)+1
     const fact={entity,attribute,value,seq,version,source:path}

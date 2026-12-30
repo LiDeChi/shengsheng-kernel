@@ -78,7 +78,7 @@ class Kernel:
         else:
             raise BodyError("unknown habitat script")
 
-        def read(key):
+        def load(key):
             if not (key == source or key.startswith(allowed)):
                 raise BodyError("out of scope")
             raw = self.body.read(key, "sandbox", scoped=True)
@@ -87,11 +87,13 @@ class Kernel:
                 if (Path(key).stem != sha256(raw) or item.get("origin") != "env"
                         or item.get("author_id") != signal["author_id"]):
                     raise BodyError("wrong author receipt")
-            return raw
+            return raw.decode() if raw is not None else None
+
+        def read(key, second=None):
+            return load(key) if second is None else [load(key), load(second)]
 
         self._seed(path)
-        code = self.body.read(path, KERNEL).decode()
-        return run_signal_script(code, signal, None, read, body=self.body)
+        return run_signal_script(self.body.read(path, KERNEL).decode(), signal, None, read, body=self.body)
 
     def observe(self, channel, data, project="proj-default"):
         if not self.evolve or not data.get("kind") or channel not in ("search", "feedback") or not re.fullmatch(r"[\w-]{1,80}", project): raise ValueError("invalid world destination")
@@ -99,7 +101,8 @@ class Kernel:
             raw = canonical(dict(data, origin="env", project=project, observed_at=self.body.clock()))
             path = f"world/{channel}/{(digest := self.body.blob_put(raw, KERNEL))}.json"
             self.body.write(path, raw, KERNEL)
-            mark = dict(address="file:" + path, last_seq=self.body.ledger_seq, signal=dict(project=project))
+            # Deliver the exact bytes just committed. Older programs can still read the source by address.
+            mark = dict(address="file:" + path, last_seq=self.body.ledger_seq, signal=dict(project=project), source=raw.decode())
             action = self._local("data/habitat/world.js", mark)
             if not action.get("wake"):
                 raise BodyError("unprojected observation")

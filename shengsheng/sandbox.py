@@ -27,13 +27,14 @@ def _serve(pipe):
 
     pipe.send_bytes(b"ready")
     while True:
-        code, inputs, names = json.loads(pipe.recv_bytes())
+        # Prepare a new, empty realm while the parent is handling the previous
+        # result. No input or program crosses the pipe until its deadline is set.
         start = process_time()
+        ctx = quickjs.Context()
+        ctx.set_memory_limit(SANDBOX_MAX_MEM_BYTES)
+        ctx.eval("delete globalThis.Date; delete Math.random")
+        code, inputs, names = json.loads(pipe.recv_bytes())
         try:
-            ctx = quickjs.Context()
-            ctx.set_memory_limit(SANDBOX_MAX_MEM_BYTES)
-            ctx.eval("delete globalThis.Date; delete Math.random")
-
             def read(name, *args):
                 pipe.send_bytes(canonical([name, args, None]))
                 return ctx.parse_json(pipe.recv_bytes().decode())
