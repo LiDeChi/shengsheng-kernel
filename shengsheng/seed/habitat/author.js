@@ -84,6 +84,7 @@ if(q.batch){
   check(prior?.author_id===id && prior.env_version===q.head && prior.env_event===q.anchor &&
     list(previous.pinned_artifacts) && profile?.author_id===id,'missing prior work')
   const binding={batch:q.batch,index:q.index,genre:q.genre,anchor:q.anchor,work_id:prior.work_id}
+// @phase plan
   if(phase==='plan'){
     check(!plan,'already planned')
     if(!a) return ask('延续这位作者的真实工作环境和上一件作品，下一件媒介为 '+q.genre+'。自主选择创作问题，依据已有资料卡中的原文和实际约束说明为何值得继续。不得虚构用户批注、数据或新来源。返回 {"basis":"具体依据、取舍与待验证的问题","task":"给独立只读 GPT 同行的一个明确子问题，写全必要上下文和交付要求，仅凭专业知识可回答，不得请求搜索、代写作品、执行操作，不含私密信息，限300字"}。',{profile,previous,prior})
@@ -91,6 +92,7 @@ if(q.batch){
     put(planPath,{...binding,version,basis:a.basis,task:a.task,call})
     return finish('continuation_planned')
   }
+// @phase *
   check(plan?.version===version && Object.keys(binding).every(k=>plan[k]===binding[k]),'wrong continuation')
 }
 // @phase search
@@ -170,6 +172,7 @@ if(['create','evolve','feedback'].includes(phase)){
   check(research && (first?!profile&&!previous:previous&&profile) && (phase==='feedback'?feedback:!feedback),'wrong environment version')
   let decision,interaction,delegate,measurements,sources=[]
   if(feedback && !revision){
+// @phase feedback
     const d=feedback, samples=d.samples, expectation=load('expectations.json')
     const metric=d.metric, minimum=d.min_sample_size
     check(d.kind==='creator_csv' && d.eligible===true && metric===expectation.metric && Number.isInteger(minimum) &&
@@ -183,10 +186,13 @@ if(['create','evolve','feedback'].includes(phase)){
               mean,n:samples.length,source:q.feedback,work_id:d.work_id}
     if(a && signal.assessment) decision.assessment=signal.assessment
     if(d.interaction_path) interaction=world(d.interaction_path,'feedback')
+// @phase create evolve feedback
   }else{
     if(revision){
+// @phase feedback
       decision={kind:'annotation_applied',source:q.feedback,work_id:prior.work_id,input_source:feedback.input_source}
       interaction={text:feedback.text,target:feedback.target}
+// @phase create evolve feedback
     }
     if(q.batch || first && research.task){
       delegate=world(q.delegate,'search')
@@ -203,12 +209,14 @@ if(['create','evolve','feedback'].includes(phase)){
           previous.pinned_artifacts.length===1 && previous.pinned_artifacts[0].kind==='agent_result','missing local source')
       }
     }else if(q.batch){
+// @phase evolve
       decision={kind:'continuation',batch:plan.batch,index:plan.index,anchor:plan.anchor,work_id:plan.work_id,
         genre:plan.genre,plan:plan.call,basis:plan.basis,delegate:q.delegate}
       if(a){
         check(text(a.adoption)&&a.adoption.length<=1000,'missing delegation decision')
         decision.adoption=a.adoption
       }
+// @phase create evolve feedback
     }else{
     check(list(q.sources,first?3:1),'not enough sources')
     const evidence=new Map(q.sources.map(path=>[path,world(path,'search')]))
@@ -237,14 +245,18 @@ if(['create','evolve','feedback'].includes(phase)){
   check(env.zones.some(x=>x.id===env.current_zone)&&list(env.sensory_apertures)&&list(env.causal_wires)&&text(env.patrol),'incomplete environment')
   check(Number.isInteger(env.rules.intro_seconds)&&env.rules.intro_seconds>=0&&Number.isInteger(env.rules.guidance_steps)&&env.rules.guidance_steps>0&&text(env.rules.detail),'rules missing')
   if(first){
+// @phase create
     check(text(a.profile.pen_name)&&['experiences','genres','refusals','questions'].every(k=>list(a.profile[k])&&a.profile[k].every(text))&&a.threshold>0&&a.threshold<1&&Number.isFinite(a.threshold),'invalid profile')
     if(delegate) check(text(a.adoption),'missing delegation decision')
     put('profile.json',{...a.profile,author_id:id,call,delegate:q.delegate,adoption:a.adoption})
     put('expectations.json',{metric:'completion_rate',threshold:a.threshold,min_sample_size:5,status:'observing',reason:'AWAITING_CREATOR_CSV',call})
+// @phase create evolve feedback
   }else{
+// @phase evolve feedback
     check(text(a.reason)&&json(previous.rules)!==json(env.rules),'missing change')
     const changes=Object.keys(env).filter(k=>json(previous[k])!==json(env[k])).map(k=>({key:k,before:previous[k],after:env[k]}))
     put('env/diffs/'+previous.version+'-'+version+'.json',{call,reason:a.reason,changes,sources,decision})
+// @phase create evolve feedback
   }
   put('env/'+version+'.json',{...env,version,author_id:id,call,decision,reason:a.reason,research:rel('research'),pinned_artifacts:[...(previous?.pinned_artifacts||[]),...sources]})
   return finish(decision?.kind||'environment_changed',decision)
