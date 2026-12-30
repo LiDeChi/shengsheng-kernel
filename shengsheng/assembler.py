@@ -5,7 +5,7 @@ import re
 
 from . import relationship
 from bridges.desk_protocol import _channel, render_channels
-from .body import canonical, sha256
+from .body import canonical, dirty_path, sha256
 from .contracts import SANDBOX_MAX_WALL_MS
 from .models import INPUT_LIMIT, count_prompt
 from .rules import resolved_steps
@@ -35,31 +35,40 @@ class LiveView:
         self.modern = trigger.get("runtime") == 2
         self.legacy_hash = snap.get("context_hash") if not self.modern else None
         self.desk = any(r.get("kind") == "desk_turn" for r in trigger.get("reasons", []))
+        self.scope = trigger.get("scope")
 
     def file(self, rel):
-        if not self.frozen:
+        if self.frozen or rel in self.files and not rel.startswith("desk/relationship/"):
+            return self.body.blob_get(d, self.actor) if (d := self.files[rel]) else None
+        if not self.scope or self.desk and rel in (OBSERVATION, self.trigger["reasons"][0].get("previous")):
             key = self.body.script_path(rel)
-            if self.desk and key.startswith("index/") and not self.note_allowed(key):
+        elif not self.desk and rel == "wake/dirty.json":
+            key = self.body.script_path(dirty_path(self.scope))
+        else:
+            key = self.body.material(rel, self.scope)
+            if key.startswith("index/") and not self.note_allowed(key):
                 raise ValueError("note outside this project")
-        if self.frozen or rel in self.files:
-            digest = self.files[rel]
-            return self.body.blob_get(digest, self.actor) if digest else None
-        data = self.body.read(rel, ACTOR) if self.body.exists(rel) else None
+        data = self.body.read(key, ACTOR) if self.body.exists(key) else None
         self.files[rel] = self.body.blob_put(data, ACTOR) if data is not None else None
         return data
 
     def note_allowed(self, path):
-        if not self.desk:
-            return True
-        project = self.trigger["reasons"][0]["project"]
-        return (self.memory and "relationshipRevision" not in self.trigger and
+        project = self.scope or (self.trigger["reasons"][0]["project"] if self.desk else None)
+        return not project or (self.memory and "relationshipRevision" not in self.trigger and
                 (path.startswith(f"index/{project}/") or project == "proj-default" and path.count("/") == 1))
 
     def events(self):
-        return self._events.read(self.actor, upto=self.log_seq)
+        rows = self._events.read(self.actor, upto=self.log_seq)
+        if not self.scope:
+            return rows
+        if self.desk:
+            return rows[-1:]
+        return [e for e in rows if e["type"] in ("wake", "model_response") and e["data"].get("scope") == self.scope
+                and not any(r.get("kind") in ("desk_turn", "commission", "encounter") for r in e["data"].get("reasons", []))]
 
     def ledger(self):
-        return self.body.ledger_rows(upto=self.ledger_seq)
+        rows = self.body.ledger_rows(upto=self.ledger_seq)
+        return [{k:v for k,v in row.items() if k != "path"} for row in rows] if self.scope else rows
 
 
 def _file(step, view):
@@ -207,12 +216,16 @@ def assemble(assembly, params, view, tools=None):
             refs = [dict(address=k, sha256=reason[k]) for k in ("program", "material", "manager")]
         return messages, [dict(role="user", sha256=digest, refs=refs)]
     steps = {s["id"]: s for s in resolved_steps(assembly, params)}
+    if not view.frozen:
+        for step in steps.values():
+            if "path" in step:
+                view.body.script_path(step["path"])
     memory = params.get("channels", {}).get("memory", {})
     view.memory = "off" not in (memory.get("capture"), memory.get("delivery")) and bool(memory.get("budget", 1))
     order = list(steps)
     if view.modern and "identity" in steps and "notes" not in steps:
         order.insert(order.index("identity") + 1, "notes")
-        steps["notes"] = dict(source="notes", omit_empty=True, rules=params.get("channels", {}).get("memory", {}))
+        steps["notes"] = dict(source="notes", omit_empty=True, rules=memory)
     source = view.file(SCRIPT) if not view.frozen or SCRIPT in view.files else None
     view.script_sha256 = sha256(source) if source is not None else None
     current = None

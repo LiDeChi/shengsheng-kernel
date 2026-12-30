@@ -11,9 +11,9 @@ from pathlib import Path
 from bridges.inference import prepare, usage
 from .assembler import LiveView, OBSERVATION, PRIVATE, SCRIPT, assemble, author_selection, context_hash
 from . import relationship
-from .body import DESIGNER, KERNEL, Body, BodyError, canonical, cap_hot_json, count_lines, sha256
+from .body import DEFAULT_PROJECT, DESIGNER, KERNEL, Body, BodyError, canonical, cap_hot_json, count_lines, dirty_path, sha256
 from .sandbox import prewarm, run_signal_script
-from .contracts import PROTECTED_DIRS, SANDBOX_WRITABLE_PREFIXES
+from .contracts import PROTECTED_DIRS
 from .events import EventLog
 from .rules import CHANNELS, Rules
 
@@ -61,7 +61,7 @@ class Kernel:
             if self.body.exists("desk/author.json"):
                 self._finish_author()
 
-    def _local(self, path, signal):
+    def _local(self, path, signal, *, pinned=None):
         if path == "data/habitat/world.js":
             allowed = ("index/" + signal["signal"]["project"] + "/",)
             source = signal["address"][5:]
@@ -85,8 +85,10 @@ class Kernel:
         def read(key, second=None):
             return load(key) if second is None else [load(key), load(second)]
 
-        self._seed(path)
-        return run_signal_script(self.body.read(path, KERNEL).decode(), signal, None, read, body=self.body)
+        code = self.body.blob_get(pinned or self._program(path), KERNEL)
+        if pinned and sha256(code) != pinned:
+            raise BodyError("changed manager")
+        return run_signal_script(code.decode(), signal, None, read, body=self.body)
 
     def observe(self, channel, data, project="proj-default"):
         if not self.evolve or not data.get("kind") or channel not in ("search", "feedback") or not re.fullmatch(r"[\w-]{1,80}", project): raise ValueError("invalid world destination")
@@ -124,7 +126,7 @@ class Kernel:
         return self.events.append(kind, data, actor)
 
     def artifact(self, kind, path, data, actor, *, prior=None, **fields):
-        self._private(path)
+        self.body.material(path, None)
         digest = self.body.blob_put(data, KERNEL) if data is not None else None
         entry = dict(kind=kind, path=path, request=digest, **fields)
         if prior is None:
@@ -132,7 +134,8 @@ class Kernel:
         elif (prior["receipt"] != sha256(canonical(entry)) or
               self.body.read_json(f"calls/requests/{prior['call_id']}.json", KERNEL) != entry):
             raise BodyError("conflicting author receipt")
-        if data is not None: return self.body.write(path, data, actor)
+        if data is not None:
+            return self.body.write(path, data, actor)
         self.body.path(path).unlink(missing_ok=True)
         self.body.meter(actor, "write", path, 0, removed=True)
 
@@ -146,8 +149,11 @@ class Kernel:
         with self.lock:
             if self.body.exists("desk/author.json"): self._finish_author()
             path = "data/habitat/author.js"
-            run = partial(self._local, path)
             history = self.author_history(author_id)
+            prior = next((r for c in self.events.responses(KERNEL) if c["trigger"].get("author")
+                          for r in c["trigger"]["reasons"] if r.get("author_id") == author_id), {})
+            manager = prior.get("manager") or self._program(path)
+            run = partial(self._local, path, pinned=manager)
             if history: inputs.update(head=history[-1][0], anchor=history[-1][1]["hash"], parent=history[-2][0] if len(history)>1 else None,
                                       parent_anchor=history[-2][1]["hash"] if len(history)>1 else None)
             request = dict(phase=phase, author_id=author_id, inputs=inputs)
@@ -155,12 +161,8 @@ class Kernel:
                 raise BodyError("commission unavailable")
             material = dict(run(request), phase=phase, author_id=author_id)
             program = f"data/authors/{author_id}/assembly.js"
-            if not self.body.exists(program):
-                program = "data/habitat/assembly.js"
-                self._seed(program)
-            reason = dict(kind="commission", author_id=author_id, phase=phase,
-                          program=self.body.blob_put(self.body.read(program, KERNEL), KERNEL),
-                          manager=self.body.blob_put(self.body.read(path, KERNEL), KERNEL),
+            selected_program = self._program(program) if self.body.exists(program) else prior.get("program") or self._program("data/habitat/assembly.js")
+            reason = dict(kind="commission", author_id=author_id, phase=phase, program=selected_program, manager=manager,
                           material=self.body.blob_put(canonical(material), KERNEL))
             selected = author_selection(self.body, reason, KERNEL)
             if phase == "feedback" and selected.get("adjust") is False:
@@ -203,25 +205,24 @@ class Kernel:
         return event
 
     def preempt(self):
-        if self.active:
-            _, cancel = self.active
-            self.active = None
-            if cancel:
-                cancel()
+        active, self.active = self.active, None
+        if active and active[1]:
+            active[1]()
 
     def _infer(self, messages, tools, reason, snapshot, *, model=None):
         model = model or self.model
         reads, steps, staged, actions = {}, [], {}, []
         permitted = self.evolve and snapshot.get("trigger", {}).get("body_tool") and BODY_TOOL in (tools or ())
+        project = reason.get("project") or DEFAULT_PROJECT
 
         def read(path):
-            self._private(path)
-            data = staged[path].encode() if path in staged else self.body.read(path, MIND, scoped=True)
+            key = self.body.material(path, project)
+            data = staged[path].encode() if path in staged else self.body.read(key, MIND, scoped=True)
             reads[path] = self.body.blob_put(data, KERNEL) if data is not None else None
             return data.decode(errors="replace") if data is not None else None
 
         def stage(action):
-            actions.append(self._checked(action))
+            actions.append(self._checked(action, project=project))
             staged.update(action.get("writes", {}))
 
         def record(event):
@@ -261,19 +262,17 @@ class Kernel:
                 return None
             self.active = None
             raise
-        current = self.active is flight
-        if current:
-            self.active = None
         if not steps:
             self.body.meter(MIND, "model", model.name, 0, started=started, **usage(result))
-        if not current:
+        if self.active is not flight:
             return None
+        self.active = None
         if permitted:
             actions.extend(call["args"] for call in result.get("tool_calls", []) if call["name"] == BODY)
         return dict(result, steps=steps, actions=actions)
 
     def pain(self, kind, target, detail, origin="self", **refs):
-        if refs and self.body.exists("sys/pain.jsonl") and any(r.get("source") == refs["source"] for r in self.body.since("sys/pain.jsonl", 0)[0]): return
+        if "source" in refs and self.body.exists("sys/pain.jsonl") and any(r.get("source") == refs["source"] for r in self.body.since("sys/pain.jsonl", 0)[0]): return
         self.body.append(path := "sys/pain.jsonl", canonical(dict(seq=count_lines(self.body.path(path)) + 1, ts=self.body.clock(), origin=origin, kind=kind, target=target, detail=str(detail)[:512], **refs)) + b"\n", KERNEL)
 
     def _install(self, name, kind, **fields):
@@ -281,14 +280,11 @@ class Kernel:
         new = dict(id=name, kind=kind, origin="self", enabled=True, **fields)
         self.set_triggers([t for t in triggers if t["id"] != name] + [new], KERNEL)
 
-    def _private(self, path):
-        if (not isinstance(path, str) or not path.startswith(SANDBOX_WRITABLE_PREFIXES)
-                or "\\" in path or str(self.body.path(path).relative_to(self.body.root)) != path):
-            raise ValueError(f"invalid private path: {path}")
-
-    def _checked(self, action, author_id=None):
+    def _checked(self, action, author_id=None, project=None):
+        if not isinstance(action, dict) or not isinstance(action.get("writes", {}), dict):
+            raise ValueError("invalid action")
         for path, text in action.get("writes", {}).items():
-            self._private(path)
+            self.body.material(path, project)
             if author_id is not None and not path.startswith(f"data/authors/{author_id}/"):
                 raise BodyError("wrong author")
             script = path in ("data/on_signal.js", SCRIPT, relationship.POLICY) or path.endswith(".js") and path.startswith(("data/assembly/", "data/authors/"))
@@ -297,41 +293,45 @@ class Kernel:
         return action
 
     def _evolve(self, action, actor=MIND, project=None, written=None):
-        for path, text in self._checked(action).get("writes", {}).items():
-            self.body.write(path, text.encode(), actor)
+        suffix = "" if not project or project == DEFAULT_PROJECT else ":" + project
+        for path, text in self._checked(action, project=project).get("writes", {}).items():
+            target = self.body.material(path, project, writing=True) if project else path
+            self.body.write(target, text.encode(), actor)
             if written is not None:
                 written[path] = sha256(text.encode())
             if path == "data/on_signal.js":
-                self._install("on_signal", "on_signal")
+                self._install("on_signal" + suffix, "on_signal", project=project or DEFAULT_PROJECT)
         seconds = action.get("next_timer_s")
         if type(seconds) is int and 0 <= seconds <= 86400:
-            self._install("self_timer", "once", due=self.body.clock() + seconds, project=project)
+            self._install("self_timer" + suffix, "once", due=self.body.clock() + seconds, project=project)
         receipt = action.get("expectation") if actor == MIND else None
         if isinstance(receipt, dict) and all(isinstance(receipt.get(k), str) for k in ("target", "expected_signal")):
             self.events.append("expectation", dict(target=receipt["target"], expected_signal=receipt["expected_signal"]), MIND)
 
     def on_signal(self, signal, *, queue=True):
         self.signal_intercepted = self.signal_wake = False
-        if not self.evolve or not any(t["kind"] == "on_signal" and t.get("enabled", True)
+        project = signal.get("project") or DEFAULT_PROJECT
+        if not self.evolve or not any(t["kind"] == "on_signal" and t.get("enabled", True) and (t.get("project") or DEFAULT_PROJECT) == project
                                       for t in self.body.read_json(TRIGGERS, KERNEL)):
             return
         self.signal_intercepted = True
-        path = "data/on_signal.js"
+        path = self.body.material("data/on_signal.js", project)
         try:
             code = self.body.read(path, MIND).decode()
-            state = self.body.read_json("wake/signal.json", KERNEL)
-            result = run_signal_script(code, signal, state, lambda p: self.body.read(self.body.script_path(p), MIND), body=self.body)
+            key = "wake/signal.json" if project == DEFAULT_PROJECT else f"wake/signals/{project}.json"
+            state = self.body.read_json(key, KERNEL)
+            result = run_signal_script(code, signal, state, lambda p: self.body.read(self.body.material(p, project), MIND, scoped=True), body=self.body)
             if type(result.get("wake", False)) is not bool or type(result.get("next_timer_s")) not in (int, type(None)):
                 raise ValueError("invalid signal scheduling result")
-            self._evolve(result, "sandbox", signal.get("project"))
+            self._evolve(result, "sandbox", project)
             self.signal_wake = result.get("wake", False)
             if self.signal_wake and queue:
                 self.body.append("wake/signals.jsonl", canonical(signal) + b"\n", KERNEL)
-            self.body.write_json("wake/signal.json", result.get("state", state), KERNEL)
+            self.body.write_json(key, result.get("state", state), KERNEL)
             if "data/emit.txt" in result.get("writes", {}) and not relationship.quiet(self.body, signal.get("project")):
                 return self._deliver(f"signal-{self.body.ledger_seq}", result["writes"]["data/emit.txt"])
         except Exception as exc:
-            self.pain("sandbox_fault", path, exc)
+            self.pain("sandbox_fault", "data/on_signal.js", exc, project=project)
 
     def _deliver(self, key, text):
         path = f"outbox/{key}.txt"
@@ -345,6 +345,10 @@ class Kernel:
                 for file in (package / "assembly").glob("*.js"):
                     self._seed(f"data/assembly/{file.name}", package)
             self.body.write(path, (package / path.removeprefix("data/")).read_bytes(), DESIGNER)
+
+    def _program(self, path):
+        self._seed(path)
+        return self.body.blob_put(self.body.read(path, KERNEL, scoped=True), KERNEL)
 
     def init(self):
         if self.body.exists(GUARD):
@@ -386,7 +390,7 @@ class Kernel:
         state = self.body.read_json(WAKE_STATE, KERNEL, dict(timers={}, files={}, inbox=[]))
         before = canonical(state)
         reasons = [r for r in state.get("pending", []) if r["trigger"] in triggers]
-        dirty, timers = [], state["timers"]
+        dirty, timers = {}, state["timers"]
         for key, t in triggers.items():
             kind = t["kind"]
             if kind == "inbox":
@@ -433,15 +437,16 @@ class Kernel:
                 if self.signal_wake or not self.signal_intercepted and t.get("wake", True):
                     reasons.append(mark)
                 elif not self.signal_intercepted:
-                    dirty.append(mark)
-        if dirty:
-            self.body.write_json(DIRTY, self.body.read_json(DIRTY, KERNEL, default=[]) + dirty, KERNEL)
+                    dirty.setdefault(dirty_path(mark.get("project") or DEFAULT_PROJECT), []).append(mark)
+        for path, marks in dirty.items():
+            self.body.write_json(path, self.body.read_json(path, KERNEL, default=[]) + marks, KERNEL)
         ready, held = [], []
         for reason in reasons:
             if reason["kind"] == "signal" and isinstance(reason.get("signal"), dict) and reason["signal"].get("project"):
                 reason["project"] = reason["signal"]["project"]
             paused = reason["kind"] != "inbox" and relationship.quiet(self.body, reason.get("project"))
-            (held if paused else ready).append(reason)
+            foreign = ready and (reason.get("project") or DEFAULT_PROJECT) != (ready[0].get("project") or DEFAULT_PROJECT)
+            (held if paused or foreign else ready).append(reason)
         state["pending"] = ready + held
         changed = canonical(state) != before
         if changed:
@@ -474,7 +479,6 @@ class Kernel:
         tokens = sum(r["prompt_tokens"] + r["completion_tokens"] for r in rows)
         if len(rows) >= budget["max_model_calls"] or tokens >= budget["max_tokens"]:
             return {"model_calls": len(rows), "tokens": tokens, "budget": budget}
-        return None
 
     def wake(self, reasons):
         with self.lock:
@@ -483,6 +487,7 @@ class Kernel:
 
     def _wake(self, reasons, *, private=None, dialogue=None, selection=None):
         trigger = dict(reasons=reasons, history_from_wakes=True, project_inbox=True, delivered_history=True)
+        trigger["scope"] = (reasons[0].get("project") if reasons else None) or DEFAULT_PROJECT
         trigger.update(body_tool=self.evolve, runtime=2, history_chars=512 if self.evolve else 4096)
         if self.evolve and len(reasons) == 1 and reasons[0].get("kind") == "commission" and "materials" not in reasons[0]:
             trigger.update(commission=True, body_tool=False)
@@ -491,8 +496,9 @@ class Kernel:
         elif private is not None:
             trigger.update(body_tool=False, relationshipRevision=private["revision"])
         elif self.evolve and self.body.exists("sys/pain.jsonl"):
-            trigger["feedback"] = json.loads(self.body.read("sys/pain.jsonl", KERNEL).splitlines()[-1])
-            trigger["feedback"]["detail"] = trigger["feedback"]["detail"][:96]
+            recent = json.loads(self.body.read("sys/pain.jsonl", KERNEL).splitlines()[-1])
+            if recent.get("project") == trigger["scope"]:
+                trigger["feedback"] = dict(recent, detail=recent["detail"][:96])
         self.events.append("wake", trigger, KERNEL)
         tripped = self._fuse()
         if tripped:
@@ -520,7 +526,7 @@ class Kernel:
             self.pain("assembly_fault", version, exc)
             return None
         if view.assembly_fault:
-            self.pain("sandbox_fault", "data/assemble.js", messages[0]["content"])
+            self.pain("sandbox_fault", SCRIPT, view.assembly_fault, project=view.scope if private is None else None)
         record = dict(trigger=trigger, log_seq=view.log_seq, ledger_seq=view.ledger_seq, files=view.files,
                       rules_version=version, segments=segments, context_hash=context_hash(messages), tools=tools,
                       script_sha256=view.script_sha256, accounting_version=view.accounting_version, note_paths=view.note_paths,
@@ -548,6 +554,7 @@ class Kernel:
         record["response"] = self.body.blob_put(result["text"].encode(), KERNEL)
         self.body.write_json(f"calls/{call_id}.json", record, KERNEL)
         self.events.append("model_response", dict(call_id=call_id, text=result["text"] if private is None and not trigger.get("commission") else "", tool_calls=[c["name"] for c in record["tool_calls"]],
+                                                  scope=trigger["scope"] if not (view.desk or trigger.get("commission")) else None,
                                                   **({"quiet": True} if "quietUntil" in record.get("continuity", {}) else {}),
                                                   receipt=sha256(canonical(record))), MIND)
         if private is not None:
@@ -555,14 +562,14 @@ class Kernel:
         self._deliver(call_id, result["text"])
         if trigger.get("commission"):
             return call_id
-        if not view.desk and self.body.exists(DIRTY):
-            self.body.write_json(DIRTY, [], KERNEL)
+        if not view.desk and self.body.exists(path := dirty_path(view.scope)):
+            self.body.write_json(path, [], KERNEL)
         for index, action in enumerate(result["actions"]):
             receipt = dict(call_id=call_id, index=index, written={})
             try:
-                self._evolve(action, project=reasons[0].get("project") if reasons else None, written=receipt["written"])
+                self._evolve(action, project=trigger["scope"], written=receipt["written"])
             except (BodyError, ValueError, OSError) as exc:
                 receipt["error"] = type(exc).__name__
-                self.pain("sandbox_fault", BODY, exc)
+                self.pain("sandbox_fault", BODY, exc, project=view.scope)
             self.events.append("action_result", receipt, KERNEL)
         return call_id

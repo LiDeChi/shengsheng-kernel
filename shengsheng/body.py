@@ -6,19 +6,27 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile
 import time
 
-from .contracts import ACTOR_DEFAULT_ORIGIN, ORIGINS, PROTECTED_DIRS
+from .contracts import ACTOR_DEFAULT_ORIGIN, ORIGINS, PROTECTED_DIRS, SANDBOX_WRITABLE_PREFIXES
 
 LEDGER = "ledger/costs.jsonl"
 DESIGNER = "designer"
 KERNEL = "kernel"
 IMMUTABLE = ("rules/versions/", "blobs/", "calls/")
+DEFAULT_PROJECT = "proj-default"
+TEMPLATES = {"data/assemble.js", "data/identity.md", "data/dialogue.md",
+             *("data/assembly/" + p.name for p in Path(__file__).with_name("assembly").glob("*.js"))}
 
 
 class BodyError(Exception):
     pass
+
+
+def dirty_path(project):
+    return "wake/dirty.json" if project == DEFAULT_PROJECT else f"wake/dirty/{project}.json"
 
 
 def resolve_origin(actor, origin):
@@ -130,9 +138,35 @@ class Body:
     def script_path(self, rel):
         """Audit blobs, driver requests and the user's relationship are host-only."""
         full = f"{self.root}/{rel}"
-        if os.path.realpath(full) != full or rel.casefold().startswith(("desk/relationship/", "calls/", "blobs/")):
+        if not isinstance(rel, str) or "\\" in rel or os.path.realpath(full) != full or rel.casefold().startswith(("desk/relationship/", "calls/", "blobs/")):
             raise BodyError("private record")
         return rel
+
+    def material(self, rel, project, *, writing=False):
+        """Resolve an untrusted logical name without exposing the physical project tree."""
+        if not self.script_path(rel).startswith(SANDBOX_WRITABLE_PREFIXES):
+            raise BodyError("private record")
+        if project is None:
+            return rel  # Trusted host still binds world projections and author writes itself.
+        if not re.fullmatch(r"[\w.-]{1,120}", project) or project in (".", "..", "all") or rel.endswith(".tmp"):
+            raise BodyError("invalid project")
+        if rel.startswith("index/"):
+            if rel.count("/") == 1 and project != DEFAULT_PROJECT:
+                return self.script_path(f"index/{project}/{rel[6:]}")
+            if rel.count("/") == 1 or rel.startswith(f"index/{project}/"):
+                return rel
+        if not rel.startswith("data/") or rel.split("/")[1].casefold() in {"authors", "habitat", "archive", "projects"}:
+            raise BodyError("private record")
+        shared = self.script_path("wake/templates/" + rel) if rel in TEMPLATES else None
+        if project == DEFAULT_PROJECT:
+            # Before the first local edit, preserve the host's original shared seed.
+            if writing and shared and not self.exists(shared):
+                self.write(shared, self.read(rel, KERNEL) if self.exists(rel) else b"", KERNEL)
+            return rel
+        target = self.script_path(f"data/projects/{project}/{rel[5:]}")
+        if not writing and shared and not self.exists(target):
+            return shared if self.exists(shared) else rel
+        return target
 
     def read(self, rel, actor, origin=None, *, scoped=False):
         origin = resolve_origin(actor, origin)
@@ -189,12 +223,13 @@ class Body:
     def blob_put(self, data, actor, origin=None):
         origin = resolve_origin(actor, origin)
         digest = sha256(data)
-        rel = f"blobs/{digest}"
-        if not self.exists(rel):
+        if not self.exists(rel := f"blobs/{digest}"):
             self.write(rel, data, actor, origin)
         return digest
 
     def blob_get(self, digest, actor, origin=None):
+        if not re.fullmatch("[a-f0-9]{64}", digest):
+            raise BodyError("invalid blob reference")
         return self.read(f"blobs/{digest}", actor, origin)
 
     def since(self, path, offset):

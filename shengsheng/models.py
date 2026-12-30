@@ -3,6 +3,7 @@ import json
 from tiktoken import get_encoding
 
 from metrics import SPEC
+from bridges.echo import EchoModel
 
 INPUT_LIMIT = SPEC["metrics"]["runtime.dry_wake_pct"]["turn_token_cap"]
 BODY_TOOL_NAME = "body_write_or_evolve"
@@ -17,9 +18,6 @@ def count_prompt(messages, tools=None):
 
 
 def __getattr__(name):
-    if name == "EchoModel":
-        from bridges.echo import EchoModel
-        return EchoModel
     if name == "OpenAICompatModel":
         from bridges.openai_model import OpenAICompatModel
         return OpenAICompatModel
