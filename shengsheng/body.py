@@ -1,7 +1,7 @@
 """The body: a directory that holds all of the agent's state. Every read and write is metered."""
 
 import fcntl
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 import struct
 import hashlib
 import json
@@ -84,12 +84,10 @@ class Body:
         self.root.mkdir(parents=True, exist_ok=True)
         self._directory = self.root.stat()
         if exclusive or (self.root / ".writer.lock").exists():
-            self.writer = self.path(".writer.lock").open("ab")
-            try:
+            with ExitStack() as pending:
+                self.writer = pending.enter_context(self.path(".writer.lock").open("ab"))
                 fcntl.flock(self.writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                self.writer.close()
-                raise
+                pending.pop_all()
         for tmp in self.root.rglob("*.tmp"):
             if tmp.is_file() or tmp.is_symlink(): tmp.unlink(missing_ok=True)
         self.ledger_seq = count_lines(ledger := self.path(LEDGER))
@@ -166,11 +164,10 @@ class Body:
             return rel  # The trusted host still binds world projections and author writes itself.
         require(re.fullmatch(r"[\w.-]{1,120}", project) and project not in (".", "..", "all"), "invalid project")
         require(not rel.endswith(".tmp"), "temporary path")
-        require(not rel.startswith("index/") or getattr(self,"notes_allowed",False), "memory disabled")
-        if rel.startswith("index/") and rel.count("/") == 1 and project != DEFAULT_PROJECT:
-            return self.script_path(f"index/{project}/{rel[6:]}")
-        if rel.startswith(f"index/{project}/") or rel.startswith("index/") and rel.count("/") == 1:
-            return rel
+        if rel.startswith("index/"):
+            require(getattr(self, "notes_allowed", False), "memory disabled")
+            require(rel.count("/") == 1 or rel.startswith(f"index/{project}/"), "private record")
+            return self.script_path(f"index/{project}/{rel[6:]}") if rel.count("/") == 1 and project != DEFAULT_PROJECT else rel
         require(rel.startswith("data/") and rel.split("/")[1].casefold() not in
                 {"authors", "habitat", "archive", "projects"}, "private record")
         shared = self.script_path("wake/templates/" + rel) if rel in TEMPLATES else None

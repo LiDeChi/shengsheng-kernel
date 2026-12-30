@@ -9,7 +9,7 @@ import sys
 from threading import Lock
 from time import monotonic, process_time
 
-from .body import canonical
+from .body import canonical, require
 from .contracts import SANDBOX_MAX_MEM_BYTES, SANDBOX_MAX_WALL_MS, SANDBOX_WRITABLE_PREFIXES, SignalOutcome
 
 _worker = None
@@ -116,16 +116,13 @@ def _run(code, inputs, readers, body):
         result = json.loads(value)
         canonical(result)
         if isinstance(result, dict) and ("candidates" in inputs or "channels" in inputs):
-            if set(result) not in ({"notes"}, {"observations"}):
-                raise ValueError("invalid selection")
+            require(set(result) in ({"notes"}, {"observations"}), "invalid selection", ValueError)
         elif "trigger" in inputs:
-            if not isinstance(result, list) or not result and "step_path" not in inputs:
-                raise ValueError("expected messages")
+            require(isinstance(result, list) and (result or "step_path" in inputs), "expected messages", ValueError)
             for message in result:
                 if isinstance(message, str) and "step_ids" in inputs: continue
-                if (not isinstance(message, dict) or set(message) != {"role", "content"} or
-                        not isinstance(message["content"], str) or message["role"] not in ("system", "user", "assistant")):
-                    raise ValueError("invalid message")
+                require(isinstance(message, dict) and set(message) == {"role", "content"} and isinstance(message["content"], str)
+                        and message["role"] in ("system", "user", "assistant"), "invalid message", ValueError)
         else:
             for path, text in result.get("writes", {}).items():
                 if (not path.startswith(SANDBOX_WRITABLE_PREFIXES) or not isinstance(text, str)

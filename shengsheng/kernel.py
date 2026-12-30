@@ -440,6 +440,7 @@ class Kernel:
                     pending.append(dict(trigger=key,kind=kind,event=event["seq"],text=text))
                 continue
             if kind == "on_signal" or relationship.quiet(self.body, project): continue
+            marks = ()
             if kind in ("timer","once"):
                 due = t["due"] if kind=="once" else timers.setdefault(key,now) + t["every_s"]
                 if now < due or kind == "once" and timers.get(key) == due: continue
@@ -450,8 +451,6 @@ class Kernel:
                 current = state["files"][key] = self.body.snapshot(t["glob"], project or DEFAULT_PROJECT)
                 marks = [dict(trigger=key,kind=kind,address="file:"+p) for p in sorted(current.keys() | previous.keys())
                          if current.get(p)!=previous.get(p)] if previous is not None else []
-            else:
-                continue
             for mark in marks:
                 if project: mark["project"] = project
                 if auto:

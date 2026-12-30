@@ -210,12 +210,11 @@ class Desk:
                 return meeting
             request, session = body["requestId"], "encounter-" + subject
             private = dict(entry, subject=subject, question=body["user"])
-            digest = sha256(canonical([body, entry]))
         else:
             enabled = [n for n in CHANNELS if channels[n]["capture"] == "on" and (not body.get("anchored") or n == "history")]
             project, request, session, user, revision, observation = wire.parse_turn(body, enabled, {BODY, "body_read"})
             private = relationship.private_input(self.body, project, revision, user) if revision else None
-            digest = sha256(canonical(observation))
+        digest = sha256(canonical([body, entry] if meeting else observation))
         boundary = None if private else self.boundaries.get(project)
         if receipt := self.receipts.get((project, request)):
             previous_digest, call_id, version = receipt
