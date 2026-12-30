@@ -1,6 +1,7 @@
 """The body: a directory that holds all of the agent's state. Every read and write is metered."""
 
 import fcntl
+from contextlib import suppress
 import struct
 import hashlib
 import json
@@ -25,14 +26,18 @@ class BodyError(Exception):
     pass
 
 
+def require(ok, message, error=BodyError):
+    if not ok:
+        raise error(message)
+
+
 def dirty_path(project):
     return "wake/dirty.json" if project == DEFAULT_PROJECT else f"wake/dirty/{project}.json"
 
 
 def resolve_origin(actor, origin):
     origin = ACTOR_DEFAULT_ORIGIN.get(actor, "self") if origin is None else origin
-    if origin not in ORIGINS or (origin == "human" and actor not in ("user", DESIGNER, KERNEL)):
-        raise BodyError(f"invalid origin for {actor}: {origin}")
+    require(origin in ORIGINS and (origin != "human" or actor in ("user", DESIGNER, KERNEL)), f"invalid origin for {actor}: {origin}")
     return origin
 
 
@@ -97,8 +102,7 @@ class Body:
 
     def path(self, rel):
         p = (self.root / rel).resolve()
-        if not p.is_relative_to(self.root):
-            raise BodyError(f"path escapes body: {rel}")
+        require(p.is_relative_to(self.root), f"path escapes body: {rel}")
         return p
 
     @staticmethod
@@ -115,8 +119,7 @@ class Body:
             wall, cpu = self.timer()
             row["wall_ms"] = (wall - started[0]) / 1_000_000
             row["cpu_ms"] = (cpu - started[1]) / 1_000_000
-        if os.path.realpath(self._ledger) != self._ledger:
-            raise BodyError("unexpected ledger link")
+        require(os.path.realpath(self._ledger) == self._ledger, "unexpected ledger link")
         with open(self._ledger, "ab") as stream:
             stream.write(canonical(row) + b"\n")
         self.ledger_seq += 1
@@ -138,25 +141,23 @@ class Body:
     def script_path(self, rel):
         """Audit blobs, driver requests and the user's relationship are host-only."""
         full = f"{self.root}/{rel}"
-        if not isinstance(rel, str) or "\\" in rel or os.path.realpath(full) != full or rel.casefold().startswith(("desk/relationship/", "calls/", "blobs/")):
-            raise BodyError("private record")
+        require(isinstance(rel, str) and "\\" not in rel and os.path.realpath(full) == full and
+                not rel.casefold().startswith(("desk/relationship/", "calls/", "blobs/")), "private record")
         return rel
 
     def material(self, rel, project, *, writing=False):
         """Resolve an untrusted logical name without exposing the physical project tree."""
-        if not self.script_path(rel).startswith(SANDBOX_WRITABLE_PREFIXES):
-            raise BodyError("private record")
+        require(self.script_path(rel).startswith(SANDBOX_WRITABLE_PREFIXES), "private record")
         if project is None:
-            return rel  # Trusted host still binds world projections and author writes itself.
-        if not re.fullmatch(r"[\w.-]{1,120}", project) or project in (".", "..", "all") or rel.endswith(".tmp"):
-            raise BodyError("invalid project")
-        if rel.startswith("index/"):
-            if rel.count("/") == 1 and project != DEFAULT_PROJECT:
-                return self.script_path(f"index/{project}/{rel[6:]}")
-            if rel.count("/") == 1 or rel.startswith(f"index/{project}/"):
-                return rel
-        if not rel.startswith("data/") or rel.split("/")[1].casefold() in {"authors", "habitat", "archive", "projects"}:
-            raise BodyError("private record")
+            return rel  # The trusted host still binds world projections and author writes itself.
+        require(re.fullmatch(r"[\w.-]{1,120}", project) and project not in (".", "..", "all"), "invalid project")
+        require(not rel.endswith(".tmp"), "temporary path")
+        if rel.startswith("index/") and rel.count("/") == 1 and project != DEFAULT_PROJECT:
+            return self.script_path(f"index/{project}/{rel[6:]}")
+        if rel.startswith(f"index/{project}/") or rel.startswith("index/") and rel.count("/") == 1:
+            return rel
+        require(rel.startswith("data/") and rel.split("/")[1].casefold() not in
+                {"authors", "habitat", "archive", "projects"}, "private record")
         shared = self.script_path("wake/templates/" + rel) if rel in TEMPLATES else None
         if project == DEFAULT_PROJECT:
             # Before the first local edit, preserve the host's original shared seed.
@@ -180,16 +181,11 @@ class Body:
 
     def _check_write(self, path, actor, origin, op):
         norm = path.relative_to(self.root).as_posix()
-        if origin == "self" and norm.partition("/")[0] in PROTECTED_DIRS:
-            raise BodyError(f"{norm} is protected from self writes")
-        if norm == "sys/pain.jsonl" and (actor != KERNEL or op != "append"):
-            raise BodyError("only the kernel can append pain records")
-        if norm == LEDGER:
-            raise BodyError("the ledger is written only by metering")
-        if actor != DESIGNER and norm.startswith("meta/"):
-            raise BodyError(f"{norm} is read-only for {actor}")
-        if path.exists() and norm.startswith(IMMUTABLE):
-            raise BodyError(f"{norm} is immutable")
+        require(origin != "self" or norm.partition("/")[0] not in PROTECTED_DIRS, f"{norm} is protected from self writes")
+        require(norm != "sys/pain.jsonl" or actor == KERNEL and op == "append", "only the kernel can append pain records")
+        require(norm != LEDGER, "the ledger is written only by metering")
+        require(actor == DESIGNER or not norm.startswith("meta/"), f"{norm} is read-only for {actor}")
+        require(not norm.startswith(IMMUTABLE) or not path.exists(), f"{norm} is immutable")
 
     def append(self, rel, data, actor, origin=None):
         self.write(rel, data, actor, origin, append=True)
@@ -220,6 +216,17 @@ class Body:
     def glob(self, pattern):
         return sorted(p.relative_to(self.root).as_posix() for p in self.root.glob(pattern) if p.is_file())
 
+    def visible(self, names, project):
+        for name in names:
+            with suppress(BodyError):
+                if self.exists(key := self.material(name, project)):
+                    yield name, key
+
+    def snapshot(self, pattern, project):
+        # A watcher and a direct read must resolve the same logical address.
+        return {name: [stat.st_mtime_ns, stat.st_size] for name, key in self.visible(self.glob(pattern), project)
+                if name == key and (stat := self.path(key).stat())}
+
     def blob_put(self, data, actor, origin=None):
         origin = resolve_origin(actor, origin)
         digest = sha256(data)
@@ -228,8 +235,7 @@ class Body:
         return digest
 
     def blob_get(self, digest, actor, origin=None):
-        if not re.fullmatch("[a-f0-9]{64}", digest):
-            raise BodyError("invalid blob reference")
+        require(re.fullmatch("[a-f0-9]{64}", digest), "invalid blob reference")
         return self.read(f"blobs/{digest}", actor, origin)
 
     def since(self, path, offset):

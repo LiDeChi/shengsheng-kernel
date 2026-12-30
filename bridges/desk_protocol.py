@@ -28,8 +28,9 @@ def conversation_input(path, digest, data, policy=None):
             pair("user", question, "current-user")]
 
 
-def enabled(rule):
-    return "off" not in (rule.get("capture"), rule.get("delivery")) and bool(rule.get("budget", 1))
+def enabled(rule, minimum=1):
+    return (rule.get("capture","on") == "on" and rule.get("delivery","full") == "full"
+            and rule.get("window",1) > 0 and rule.get("budget",1) >= minimum)
 
 
 class RelationshipError(Exception):
@@ -78,6 +79,7 @@ def empty_entry(revision=0):
 def next_entry(change, current, now):
     revision, withdraw = current["revision"] + 1, change["kind"] == "withdraw"
     if "note" in current:
+        require(not withdraw or current["note"], 409, "STALE_ENCOUNTER")
         return empty_entry(revision) if withdraw else dict(revision=revision, at=int(now*1000),
                                                         note=change["note"], presentation=change["presentation"])
     return dict(v=1, revision=revision, withdrawn=withdraw,
@@ -136,6 +138,16 @@ def valid_reading(item):
                     and metrics.keys() <= {"checked", "total", "passed", "failed", "value", "variant", "completed"}
                     and all(isinstance(v, (int, float)) and abs(v) <= 1e9 for v in metrics.values()))
     return False
+
+
+def signal(body):
+    if "layout_feedback" in body:
+        feedback = body["layout_feedback"]
+        require(feedback["action"] in ("undo","skip","keep") and _bounded(feedback["targetId"],256))
+        return dict(project=body["projectId"], layout_feedback={k:feedback[k] for k in ("action","targetId")})
+    readings = body.get("component")
+    require(isinstance(readings,list) and all(valid_reading(item) for item in readings))
+    return dict(project=body["projectId"], component=readings)
 
 
 def manifest(call):

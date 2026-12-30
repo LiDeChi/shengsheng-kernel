@@ -8,7 +8,7 @@ from bridges import desk_protocol as wire, listener
 from bridges.loopback import listen, write_link
 from bridges.desk_protocol import RelationshipError as DeskError, require, manifest, valid_reading
 from .body import DESIGNER, canonical, sha256
-from .kernel import BODY, CHANNELS, DEFAULT_ASSEMBLY, DEFAULT_PARAMS, OBSERVATION, TRIGGERS
+from .kernel import BODY, CHANNELS, DEFAULT_ASSEMBLY, DEFAULT_PARAMS, TRIGGERS
 
 DESK = "desk"
 STATE = "desk/state.json"
@@ -46,7 +46,7 @@ class Desk:
 
     def schedule(self, stopped):
         with self.lock:
-            if not stopped.is_set() and not self.kernel.active and not self._desk_state()["paused"]:
+            if not stopped.is_set() and not self.kernel.active:
                 self.kernel._tick()
 
     def dispatch(self, body):
@@ -127,23 +127,20 @@ class Desk:
     def control(self, body):
         version, params = self._channels(body)
         action = body.get("action")
+        active = self.kernel.active[0] if self.kernel.active else {}
         if action == "cancel":
             scope = wire.cancel_scope(body)
             require((scope[0], scope[2]) not in self.receipts, 409, "TURN_COMMITTED")
             self.cancelled.append(scope)
-            if self.kernel.active and wire.matches_turn(self.kernel.active[0], scope):
+            if wire.matches_turn(active, scope):
                 self.kernel.preempt()
             return wire.cancel_receipt(body)
         if action == "relationship":
             project = body["projectId"]
             updated = relationship.apply(self.body, project, body)
-            if self.kernel.active:
-                active = self.kernel.active[0]
-                obsolete = (active.get("project") == project and "relationshipRevision" in active
-                            and active["relationshipRevision"] != updated["revision"])
-                if obsolete or (active.get("kind") not in ("desk_turn", "encounter", "inbox")
-                                and relationship.quiet(self.body, active.get("project"))):
-                    self.kernel.preempt()
+            obsolete = active.get("project")==project and active.get("relationshipRevision",updated["revision"]) != updated["revision"]
+            if obsolete or active and active.get("kind") not in ("desk_turn","encounter","inbox") and relationship.quiet(self.body,active.get("project")):
+                self.kernel.preempt()
             return
         channels, desk = params["channels"], self._desk_state()
         edit = wire.plan_control(body, desk, channels, version)
@@ -155,9 +152,10 @@ class Desk:
                 new = self.kernel.rules.set_param("channels", channels, "user")
                 if action == "capture":
                     wire.captured(desk, version, new, edit, self.body.clock())
-        if action in ("veto", "preempt") or edit and self.kernel.active and self.kernel.active[0].get("kind") == "encounter":
+        if action=="preempt" or action=="pause" and "claim" in active or edit and active.get("kind")=="encounter":
             self.kernel.preempt()
         if action == "veto":
+            self.kernel.disable_autonomous()
             triggers = self.body.read_json(TRIGGERS, DESK)
             self.kernel.set_triggers([dict(t, enabled=False) if t.get("origin") == "self" else t for t in triggers], DESK)
         self.body.write_json(STATE, desk, DESK)
@@ -168,23 +166,15 @@ class Desk:
     def signal(self, body):
         """Component readings arrive without waking the mind."""
         _, params = self._channels(body)
-        if "layout_feedback" in body:
-            feedback = body["layout_feedback"]
-            require(feedback["action"] in ("undo", "skip", "keep") and isinstance(feedback["targetId"], str))
-            signal = dict(project=body["projectId"], layout_feedback={k: feedback[k] for k in ("action", "targetId")})
-            self.kernel.events.append("desk_signal", signal, "user")
+        desk, signal = self._desk_state(), wire.signal(body)
+        if "component" in signal:
+            require(desk["share"] and signal["project"] == "proj-default"
+                    and params["channels"]["component"]["capture"] == "on", 409, "SHARING_DISABLED")
+            desk["signals"] = (desk["signals"] + signal["component"])[-16:]
+            self.body.write_json(STATE, desk, DESK)
+        self.kernel.events.append("desk_signal", signal, DESK if "component" in signal else "user")
+        if self.kernel.grant and not desk["paused"] and not relationship.quiet(self.body, signal["project"]):
             return self.kernel.on_signal(signal)
-        desk = self._desk_state()
-        require(desk["share"] and body["projectId"] == "proj-default"
-                and params["channels"]["component"]["capture"] == "on", 409, "SHARING_DISABLED")
-        readings = body.get("component")
-        require(isinstance(readings, list) and all(valid_reading(item) for item in readings))
-        signal = {"project": body["projectId"], "component": readings}
-        delivery = self.kernel.on_signal(signal)
-        self.kernel.events.append("desk_signal", signal, DESK)
-        desk["signals"] = (desk["signals"] + readings)[-16:]
-        self.body.write_json(STATE, desk, DESK)
-        return delivery
 
     def turn(self, body, *, with_decision=False):
         """One user turn = one wake. Returns the done payload."""
@@ -197,17 +187,18 @@ class Desk:
 
     def _turn(self, body):
         _, params = self._channels(body)
-        meeting = dialogue = private = None
+        meeting = dialogue = private = observation = None
         channels = params["channels"]
         if body.get("op") == "encounter":
             action, project, subject = body["action"], body["projectId"], body["subject"]
-            allowed = wire.enabled(channels["memory"])
+            current = relationship.state(self.body,project,subject)
+            allowed = wire.enabled(channels["memory"], max(1,len(current["note"]),len(body.get("note",""))))
             require(allowed or action in ("read","withdraw"), 409, "MEMORY_DISABLED")
             active = self.kernel.active[0] if self.kernel.active else {}
             if action in ("save","withdraw"):
                 key = project, body["requestId"]
                 require(key not in self.receipts and key != (active.get("project"), active.get("request")), 409, "REQUEST_CONFLICT")
-            entry = relationship.apply(self.body, project, body, subject)
+            entry = current if action == "read" else relationship.apply(self.body, project, body, subject)
             meeting = wire.meeting(body, entry, allowed)
             if action != "ask":
                 if (active.get("project"), active.get("subject")) == (project,subject) and active["revision"] != entry["revision"]:
@@ -249,12 +240,7 @@ class Desk:
             if sources.get("component") and not self._desk_state()["paused"]:
                 listener.quoted_work(self.kernel, user, sources, params["channels"], reason)
                 self._channels(body)
-            self.body.write_json(OBSERVATION, observation, DESK)
-        try:
-            call_id = self.kernel._wake([reason], private=private, dialogue=dialogue)
-        finally:
-            if not private and not self.kernel.active:
-                self.body.write_json(OBSERVATION, {}, DESK)
+        call_id = self.kernel._wake([reason], private=private, observation=None if private else observation, dialogue=dialogue)
         require(call_id is not False, 499, "PREEMPTED")
         if call_id is None:
             require(self.kernel.events.read(DESK)[-1]["type"] != "fuse_tripped", 409, "BUDGET_EXHAUSTED")

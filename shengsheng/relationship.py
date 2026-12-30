@@ -21,15 +21,13 @@ def _load(body, project, subject=None):
     return body.read_json(_path(project,subject), "desk", dict(state=initial, receipts={}))
 
 
-def state(body, project):
-    return _load(body, project)["state"]
+def state(body, project, subject=None):
+    return _load(body, project, subject)["state"]
 
 
 def apply(body, project, request, subject=None):
     record = _load(body, project, subject)
     current, receipts = record["state"], record["receipts"]
-    if subject and request["action"] == "read":
-        return current
     key, base, change = edit(request) if subject else parse_change(project, request)
     digest = sha256(canonical([base, change]))
     if key in receipts:

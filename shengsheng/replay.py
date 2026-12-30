@@ -2,7 +2,7 @@
 import json
 
 from .assembler import LiveView, SCRIPT, assemble, context_hash
-from .body import canonical, sha256
+from .body import BodyError, canonical, sha256
 from .codex import codex_prompt
 from .kernel import offered_tools
 
@@ -29,7 +29,7 @@ def _verify_request(body, name, receipts, artifacts=None):
             if entry["request"]: artifacts[entry["path"]] = body.blob_get(entry["request"], ACTOR)
             else: artifacts.pop(entry["path"], None)
         return True
-    except (OSError, KeyError, ValueError, TypeError): return False
+    except (BodyError, OSError, KeyError, ValueError, TypeError): return False
 
 
 def replay_call(kernel, call_id, receipts=None, pending=None):
@@ -71,7 +71,7 @@ def replay_all(kernel, artifacts=None):
     for name in calls:
         try:
             if (result := replay_call(kernel, name, receipts, pending))["stored_ok"] and result["derived_ok"]: continue
-        except (OSError, KeyError, ValueError, TypeError): pass
+        except (BodyError, OSError, KeyError, ValueError, TypeError): pass
         failed.append(name)
     failed.extend(n for n in receipts if n in pending and not _verify_request(kernel.body, n, receipts, restored))
     failed.extend(path for path, value in restored.items() if path.startswith(("data/authors/", "world/")) and (not kernel.body.exists(path) or kernel.body.read(path, ACTOR) != value))

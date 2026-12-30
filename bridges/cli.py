@@ -16,9 +16,9 @@ def main(bind, argv):
     parser.add_argument("--evolve", action="store_true")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("pulse").add_argument("--agent", action="store_true")
-    sub.add_parser("init", help="create a new body")
+    sub.add_parser("init", help="create a new body").add_argument("--autonomous", action="store_true", help="permit one initial wake and future self-scheduled actions")
     sub.add_parser("say", help="drop a user message in the inbox").add_argument("text")
-    sub.add_parser("tick", help="run the triggers once")
+    sub.add_parser("tick", help="run the triggers once").add_argument("--disable-autonomous", action="store_true", help="permanently stop autonomous work without running a turn")
     sub.add_parser("run", help="tick forever").add_argument("--interval", type=float, default=1.0)
     sub.add_parser("replay", help="rebuild recorded contexts and compare").add_argument("call_id", nargs="?")
     sub.add_parser("ledger", help="cost totals by actor and operation")
@@ -34,7 +34,8 @@ def main(bind, argv):
         print_pulse(ROOT, args.agent)
         return 0
 
-    if cmd not in ("desk", "run", "tick"):
+    disable = getattr(args, "disable_autonomous", False)
+    if cmd not in ("desk", "run", "tick") or disable:
         model = None
     elif args.model == "echo":
         from .echo import EchoModel
@@ -54,12 +55,17 @@ def main(bind, argv):
     # The parser never receives a kernel, a live body or a file reader.
     actions = bind(args.body, model, args.evolve)
     if cmd == "init":
-        actions["init"]()
+        if args.autonomous and not args.evolve:
+            parser.error("--autonomous requires --evolve")
+        actions["init"](autonomous=args.autonomous)
         print(f"initialised {Path(args.body).resolve()}")
     elif cmd == "say":
         print(actions["say"](args.text))
     elif cmd == "set-param":
         print(actions["set-param"](args.name, args.value))
+    elif disable:
+        actions["disable"]()
+        print("autonomous operation disabled")
     elif cmd in ("tick", "run"):
         ticks(actions["tick"], getattr(args, "interval", None))
     elif cmd == "desk":

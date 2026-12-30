@@ -131,6 +131,22 @@ class EncounterTest(unittest.TestCase):
         self.assertEqual(receipt["entry"],dict(revision=2,note="",presentation="",at=0))
         self.assertFalse(receipt["enabled"])
         self.assertEqual(self.model.calls,0)
+        self.conflict("STALE_ENCOUNTER",action="withdraw",requestId="again",baseRevision=2)
+
+    def test_partial_or_count_only_permission_never_forwards_the_note(self):
+        self.exchange(**self.save)
+        for change in [dict(delivery="count"),dict(delivery="brief"),dict(window=0),dict(budget=1)]:
+            with self.subTest(change=change):
+                _, params = self.k.rules.load("0001","test")
+                params["channels"]["memory"].update(change)
+                self.base["version"] = int(self.k.rules.set_param("channels",params["channels"],"user"))
+                response = self.exchange(action="read")
+                self.assertFalse(response["enabled"])
+                self.assertFalse(response["entry"]["note"])
+                self.conflict("MEMORY_DISABLED",**self.ask)
+        self.assertFalse(self.model.calls)
+        result = self.exchange(action="withdraw",requestId="w",baseRevision=1)
+        self.assertEqual(result["entry"]["revision"],2)
 
     def test_concurrent_correction_and_stop_discard_late_answers(self):
         self.exchange(**self.save)

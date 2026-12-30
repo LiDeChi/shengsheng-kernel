@@ -25,14 +25,14 @@ class SandboxFault(Exception):
 def _serve(pipe):
     import quickjs
 
-    pipe.send_bytes(b"ready")
     while True:
         # Prepare a new, empty realm while the parent is handling the previous
         # result. No input or program crosses the pipe until its deadline is set.
-        start = process_time()
         ctx = quickjs.Context()
         ctx.set_memory_limit(SANDBOX_MAX_MEM_BYTES)
         ctx.eval("delete globalThis.Date; delete Math.random")
+        pipe.send_bytes(b"ready")
+        start = process_time()
         code, inputs, names = json.loads(pipe.recv_bytes())
         try:
             def read(name, *args):
@@ -71,26 +71,24 @@ def _start():
             proc = subprocess.Popen([sys.executable, "-m", "shengsheng.sandbox", str(fd)],
                                     cwd=Path(__file__).resolve().parents[1], env={}, pass_fds=(fd,))
         _worker = proc, pipe
-        try:
-            ready = pipe.poll(5) and pipe.recv_bytes(5) == b"ready"
-        except (EOFError, OSError):
-            ready = False
-        if not ready:
-            _stop()
-            raise SandboxFault("runtime", "sandbox worker failed to start")
     return _worker[1]
 
 
 def prewarm():
     with _lock:
-        _start()
+        if not _start().poll(5):
+            _stop()
+            raise SandboxFault("runtime", "sandbox worker failed to start")
 
 
 def _execute(code, inputs, readers, usage):
     with _lock:
         pipe = _start()
-        deadline = monotonic() + SANDBOX_MAX_WALL_MS / 1000
         try:
+            # No input, source or callback has reached this fresh context yet.
+            if not pipe.poll(5) or pipe.recv_bytes(5) != b"ready":
+                raise SandboxFault("runtime", "sandbox worker failed to start")
+            deadline = monotonic() + SANDBOX_MAX_WALL_MS / 1000
             pipe.send_bytes(canonical([code, inputs, list(readers)]))
             while monotonic() < deadline and pipe.poll(max(0, deadline - monotonic())):
                 name, value, cpu = json.loads(pipe.recv_bytes(SANDBOX_MAX_MEM_BYTES * 2))

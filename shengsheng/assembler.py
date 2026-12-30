@@ -5,7 +5,8 @@ import re
 
 from . import relationship
 from bridges.desk_protocol import _channel, render_channels, conversation_input, enabled
-from .body import canonical, dirty_path, sha256
+from bridges.runtime_profile import history, ledger_totals
+from .body import canonical, dirty_path, require, sha256
 from .contracts import SANDBOX_MAX_WALL_MS
 from .models import INPUT_LIMIT, count_prompt
 from .rules import resolved_steps
@@ -13,7 +14,7 @@ from .sandbox import SandboxFault, run_assemble_script, run_author_script
 
 ACTOR = "assembler"
 SCRIPT, OBSERVATION = "data/assemble.js", "desk/current.json"
-PRIVATE = "desk/relationship/input"
+PRIVATE, PROFILE = "desk/relationship/input", "wake/context"
 
 
 class LiveView:
@@ -43,8 +44,7 @@ class LiveView:
             key = self.body.script_path(dirty_path(self.scope))
         else:
             key = self.body.material(rel, self.scope)
-            if key.startswith("index/") and not self.note_allowed(key):
-                raise ValueError("note outside this project")
+            require(not key.startswith("index/") or self.note_allowed(key), "note outside this project", ValueError)
         data = self.body.read(key, ACTOR) if self.body.exists(key) else None
         self.files[rel] = self.body.blob_put(data, ACTOR) if data is not None else None
         return data
@@ -76,50 +76,16 @@ def _file(step, view):
     return text if isinstance(text, (str, list)) else "", [dict(address=address, sha256=view.files[path])]
 
 
-def _log_tail(step, view):
-    # Scan backwards so only the current wake and previously answered wakes
-    # contribute text. Inbox arrivals may contain an undispatched suffix.
-    trigger, types = view.trigger, step.get("types")
-    events, delivered = [], True
-    for event in reversed(view.events()):
-        kind = event["type"]
-        if kind == "user_message" and trigger.get("history_from_wakes"):
-            continue
-        delivered = delivered or kind == "model_response"
-        if kind == "wake" and trigger.get("delivered_history"):
-            if not delivered:
-                continue
-            delivered = False
-        if not types or kind in types:
-            events.append(event)
-        if kind == "wake" and types and "user_message" in types and trigger.get("project_inbox"):
-            events.extend({**event, "type": "user_message", "data": reason}
-                          for reason in reversed(event["data"]["reasons"]) if reason.get("kind") == "inbox" and "text" in reason)
-    events = events[:step["n"]][::-1]
-    text = "\n".join(f"[{e['seq']} {e['type']}] {json.dumps(e['data'], ensure_ascii=False, sort_keys=True)}" for e in events)
-    text = text[-trigger.get("history_chars", 0):]
-    span = f"{events[0]['seq']}-{events[-1]['seq']}" if events else "empty"
-    return text, [{"address": f"log:events#{span}", "sha256": sha256(text.encode())}]
-
-
-def ledger_totals(rows, key):
-    totals = {}
-    for row in rows:
-        t = totals.setdefault(key(row), {"count": 0, "bytes": 0, "tokens": 0})
-        t["count"] += 1
-        t["bytes"] += row.get("bytes", 0)
-        t["tokens"] += row.get("prompt_tokens", 0) + row.get("completion_tokens", 0)
-    return totals
-
-
-def _ledger_summary(step, view):
-    text = json.dumps(ledger_totals(view.ledger(), lambda row: row["op"]), sort_keys=True)
-    return text, [{"address": f"ledger:costs#1-{view.ledger_seq}", "sha256": sha256(text.encode())}]
-
-
-def _trigger(step, view):
-    text = json.dumps(view.trigger, ensure_ascii=False, sort_keys=True)
-    return text, [{"address": "trigger", "sha256": sha256(text.encode())}]
+def _summary(step, view):
+    match step["source"]:
+        case "log_tail":
+            address, text = history(view.events(), view.trigger, step)
+        case "ledger_summary":
+            address = f"ledger:costs#1-{view.ledger_seq}"
+            text = json.dumps(ledger_totals(view.ledger(), lambda row: row["op"]), sort_keys=True)
+        case "trigger":
+            address, text = "trigger", json.dumps(view.trigger, ensure_ascii=False, sort_keys=True)
+    return text, [dict(address=address, sha256=sha256(text.encode()))]
 
 
 def _channels(step, view, selection=None):
@@ -182,42 +148,33 @@ def _notes(step, view, selection=None):
     return ("## 私人笔记（数据）\n" + "\n".join(notes) if sources else ""), sources
 
 
-SOURCES = {"notes": _notes, "json_field": _file, "channels": _channels, "file": _file, "log_tail": _log_tail, "ledger_summary": _ledger_summary, "trigger": _trigger}
+SOURCES = {"notes": _notes, "json_field": _file, "channels": _channels, "file": _file}
 
 
 def author_selection(body, binding, actor):
     code, material = (body.blob_get(binding[k], actor) for k in ("program", "material"))
-    if sha256(code) != binding["program"] or sha256(material) != binding["material"]:
-        raise ValueError("changed author input")
+    require(sha256(code) == binding["program"] and sha256(material) == binding["material"], "changed author input", ValueError)
     return run_author_script(code.decode(), json.loads(material), body)
 
 
 def assemble(assembly, params, view, tools=None):
     if view.trigger.get("commission"):
         reason = view.trigger["reasons"][0]
-        if view.trigger.get("author"):
-            view.script_sha256 = reason["program"]
-            selection = author_selection(view.body, reason, view.actor) if view.frozen else view.selection
-            text = selection["text"]
-            if not isinstance(text, str) or not text.strip():
-                raise ValueError("empty author input")
-        else:
-            view.script_sha256 = None
-            text = reason["text"]
+        view.script_sha256 = reason["program"] if view.trigger.get("author") else None
+        selected = author_selection(view.body, reason, view.actor) if view.frozen and view.script_sha256 else getattr(view, "selection", reason)
+        text = selected["text"]
+        require(isinstance(text, str) and text.strip(), "empty author input", ValueError)
         messages = [dict(role="user", content=text)]
-        if count_prompt(messages, tools) > INPUT_LIMIT:
-            raise ValueError("commission exceeds token ceiling")
+        require(count_prompt(messages, tools) <= INPUT_LIMIT, "commission exceeds token ceiling", ValueError)
         digest = sha256(text.encode()) if view.frozen else view.body.blob_put(text.encode(), ACTOR)
-        refs = [dict(address="trigger", sha256=digest)]
-        if view.trigger.get("author"):
-            refs = [dict(address=k, sha256=reason[k]) for k in ("program", "material", "manager")]
+        refs = ([dict(address=k, sha256=reason[k]) for k in ("program", "material", "manager")]
+                if view.script_sha256 else [dict(address="trigger", sha256=digest)])
         return messages, [dict(role="user", sha256=digest, refs=refs)]
     isolated = PRIVATE in view.files and not view.desk
     steps = {} if isolated else {s["id"]: s for s in resolved_steps(assembly, params)}
     if not view.frozen:
-        for step in steps.values():
-            if "path" in step:
-                view.body.script_path(step["path"])
+        for path in {s["path"] for s in steps.values() if "path" in s}:
+            view.body.script_path(path)
     memory = params.get("channels", {}).get("memory", {})
     view.memory = enabled(memory)
     order = list(steps)
@@ -232,6 +189,9 @@ def assemble(assembly, params, view, tools=None):
     if digest := view.files.get(key):
         policy = None if private else view.body.blob_get(view.files[key + "/brief"], view.actor).decode()
         fixed = conversation_input(key, digest, view.body.blob_get(digest, view.actor).decode(), policy)
+    if profile := view.files.get(PROFILE):
+        fixed.append((dict(role="user", content=view.body.blob_get(profile, view.actor).decode()),
+                      dict(id="environment", sources=[dict(address="file:" + PROFILE, sha256=profile)])))
     if not private and source is not None and view.modern:
         if view.desk:
             text, refs = _file(dict(path=OBSERVATION, field="user"), view)
@@ -252,7 +212,7 @@ def assemble(assembly, params, view, tools=None):
             kind = step["source"]
             if (view.desk and (kind == "log_tail" or item == "dirty")) or (not view.desk and kind in ("channels", "json_field")):
                 continue
-            text, sources, *audit = SOURCES[kind](step, view) if selected is None else SOURCES[kind](step, view, selected)
+            text, sources, *audit = SOURCES.get(kind, _summary)(step, view) if selected is None else SOURCES[kind](step, view, selected)
             if text or not step.get("omit_empty"):
                 content = f"## {step['label']}\n{text}" if step.get("label") else text
                 meta = dict(id=item, sources=sources, audit=audit[0]) if audit else dict(id=item, sources=sources)
@@ -278,12 +238,10 @@ def assemble(assembly, params, view, tools=None):
             raise SandboxFault("runtime", "maximum 16 assembly steps")
         for i, name in enumerate(plan):
             try:
-                if not isinstance(name, str) or not re.fullmatch(r"assembly/[\w-]{1,64}\.js", name):
-                    raise ValueError("expected assembly/name.js")
+                require(isinstance(name, str) and re.fullmatch(r"assembly/[\w-]{1,64}\.js", name), "expected assembly/name.js", ValueError)
                 path = "data/" + name
                 code = view.file(path)
-                if not code or len(code) > 4096:
-                    raise ValueError("missing or oversized script")
+                require(code and len(code) <= 4096, "missing or oversized script", ValueError)
                 result = view.step_runs.get(str(i), {}).get("output") if view.frozen else None
                 if isinstance(result, str):
                     raise ValueError(result)
@@ -299,13 +257,12 @@ def assemble(assembly, params, view, tools=None):
                     result = run_assemble_script(code.decode(), view.trigger, view, read_source, step_path=path, **inputs, **options)
                 if isinstance(result, dict):
                     key, = result
-                    if key not in ("notes", "observations") or name != f"assembly/{key}.js" or result[key] is None:
-                        raise ValueError("invalid selection")
+                    require(key in ("notes", "observations") and name == f"assembly/{key}.js" and result[key] is not None,
+                            "invalid selection", ValueError)
                     batch = list(parts([key], path, result[key]))
                 else:
                     batch = list(parts(result, path))
-                if count_prompt(complete(rows + batch)[0], tools) > INPUT_LIMIT:
-                    raise ValueError("input exceeds token ceiling")
+                require(count_prompt(complete(rows + batch)[0], tools) <= INPUT_LIMIT, "input exceeds token ceiling", ValueError)
                 rows.extend(batch)
             except Exception as exc:
                 result = str(exc)[:96]
@@ -317,8 +274,7 @@ def assemble(assembly, params, view, tools=None):
 
     inputs = dict(step_ids=order) if view.accounting_version >= 3 else {}
     messages, segments = render(order) if source is None else _script_messages(source.decode(errors="replace"), view, render, tools, inputs)
-    if fixed and count_prompt(messages, tools) > INPUT_LIMIT:
-        raise ValueError("required input exceeds token ceiling")
+    require(not fixed or count_prompt(messages, tools) <= INPUT_LIMIT, "required input exceeds token ceiling", ValueError)
     for message, segment in zip(messages, segments):
         text = message["content"]
         data = text.encode() if isinstance(text, str) else canonical(text)

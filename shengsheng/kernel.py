@@ -8,10 +8,12 @@ import uuid
 from functools import partial
 from pathlib import Path
 
+from bridges import runtime_profile
+from bridges.desk_protocol import enabled
 from bridges.inference import prepare, usage
-from .assembler import LiveView, OBSERVATION, PRIVATE, SCRIPT, assemble, author_selection, context_hash
+from .assembler import LiveView, OBSERVATION, PRIVATE, PROFILE, SCRIPT, assemble, author_selection, context_hash
 from . import relationship
-from .body import DEFAULT_PROJECT, DESIGNER, KERNEL, Body, BodyError, canonical, cap_hot_json, count_lines, dirty_path, sha256
+from .body import DEFAULT_PROJECT, DESIGNER, KERNEL, TEMPLATES, Body, BodyError, canonical, cap_hot_json, count_lines, dirty_path, require, sha256
 from .sandbox import prewarm, run_signal_script
 from .contracts import PROTECTED_DIRS
 from .events import EventLog
@@ -19,18 +21,20 @@ from .rules import CHANNELS, Rules
 
 MIND = "mind"
 TRIGGERS, WAKE_STATE, DIRTY = "wake/triggers.json", "wake/state.json", "wake/dirty.json"
-GUARD = "meta/guard.json"
+GUARD, AUTHORITY = "meta/guard.json", "wake/autonomy.json"
 DEFAULTS = json.loads(Path(__file__).with_name("defaults.json").read_text())
 DEFAULT_ASSEMBLY, DEFAULT_IDENTITY = DEFAULTS["assembly"], DEFAULTS["identity"]
 DEFAULT_PARAMS = dict(recent_events_n=20, channels={name: DEFAULTS["channel"].copy() for name in CHANNELS})
 DEFAULT_PARAMS["channels"]["history"].update(DEFAULTS["history"])
 BODY_TOOL = DEFAULTS["body_tool"]
 BODY = BODY_TOOL["function"]["name"]
+AUTO_TOOL = runtime_profile.tool(BODY_TOOL)
 
 
 def offered_tools(view):
     tools = json.loads(view.file(OBSERVATION)).get("surfaceTools") if view.desk else None
-    return [*(tools or []), BODY_TOOL] if view.trigger.get("body_tool") else tools or None
+    action = AUTO_TOOL if PROFILE in view.files else BODY_TOOL
+    return [*(tools or []), action] if view.trigger.get("body_tool") else tools or None
 
 
 def split_pending(reasons, limit):
@@ -54,6 +58,9 @@ class Kernel:
         self.events = EventLog(self.body)
         self.rules = Rules(self.body, self.events)
         self.model, self.evolve = model, evolve
+        self.grant = self.body.read_json(AUTHORITY, KERNEL)
+        require(self.grant is None or self.grant is False or isinstance(self.grant, str) and
+                re.fullmatch("[0-9a-f]{32}", self.grant), "invalid autonomy record")
         self.lock, self.active = threading.Lock(), None
         self.paired = self.signal_intercepted = self.signal_wake = False
         if evolve:
@@ -72,22 +79,20 @@ class Kernel:
             raise BodyError("unknown habitat script")
 
         def load(key):
-            if not (key == source or key.startswith(allowed)):
-                raise BodyError("out of scope")
+            require(key == source or key.startswith(allowed), "out of scope")
             raw = self.body.read(key, "sandbox", scoped=True)
             if raw and source is None and key.startswith("world/"):
                 item = json.loads(raw)
-                if (Path(key).stem != sha256(raw) or item.get("origin") != "env"
-                        or item.get("author_id") != signal["author_id"]):
-                    raise BodyError("wrong author receipt")
+                require(Path(key).stem == sha256(raw) and item.get("origin") == "env" and
+                        item.get("author_id") == signal["author_id"], "wrong author receipt")
             return raw.decode() if raw is not None else None
 
-        def read(key, second=None):
-            return load(key) if second is None else [load(key), load(second)]
+        def read(key, *more):
+            require(len(more) < 8, "too many reads")
+            return [load(k) for k in (key, *more)] if more else load(key)
 
         code = self.body.blob_get(pinned or self._program(path), KERNEL)
-        if pinned and sha256(code) != pinned:
-            raise BodyError("changed manager")
+        require(not pinned or sha256(code) == pinned, "changed manager")
         return run_signal_script(code.decode(), signal, None, read, body=self.body)
 
     def observe(self, channel, data, project="proj-default"):
@@ -99,8 +104,7 @@ class Kernel:
             # Deliver the exact bytes just committed. Older programs can still read the source by address.
             mark = dict(address="file:" + path, last_seq=self.body.ledger_seq, signal=dict(project=project), source=raw.decode())
             action = self._local("data/habitat/world.js", mark)
-            if not action.get("wake"):
-                raise BodyError("unprojected observation")
+            require(action.get("wake"), "unprojected observation")
             for key, text in self._checked(action)["writes"].items():
                 if key.startswith(f"data/archive/{project}/") and key.endswith(".jsonl"):
                     for line in text.splitlines():
@@ -157,8 +161,7 @@ class Kernel:
             if history: inputs.update(head=history[-1][0], anchor=history[-1][1]["hash"], parent=history[-2][0] if len(history)>1 else None,
                                       parent_anchor=history[-2][1]["hash"] if len(history)>1 else None)
             request = dict(phase=phase, author_id=author_id, inputs=inputs)
-            if self.active:
-                raise BodyError("commission unavailable")
+            require(not self.active, "commission unavailable")
             material = dict(run(request), phase=phase, author_id=author_id)
             program = f"data/authors/{author_id}/assembly.js"
             selected_program = self._program(program) if self.body.exists(program) else prior.get("program") or self._program("data/habitat/assembly.js")
@@ -167,12 +170,10 @@ class Kernel:
             selected = author_selection(self.body, reason, KERNEL)
             if phase == "feedback" and selected.get("adjust") is False:
                 why = selected.get("reason")
-                if not isinstance(why, str) or not why.strip():
-                    raise BodyError("missing author decision")
+                require(isinstance(why, str) and why.strip(), "missing author decision")
                 return self.events.append("feedback_held", dict(reason, decision=dict(source=inputs["feedback"], reason=why)), MIND)
             call = self._wake([reason], selection=selected)
-            if not call:
-                raise BodyError("commission unavailable")
+            require(call, "commission unavailable")
             result = run(dict(request, answer=json.loads(self.body.read(f"outbox/{call}.txt", KERNEL)),
                               call=call, assessment=selected.get("assessment")))
             self._checked(result, author_id)
@@ -188,8 +189,7 @@ class Kernel:
         kind, writes = change.pop("kind"), change.pop("writes")
         data = dict(change, paths=list(writes), decision=change.get("decision"))
         events = self.events.verified(KERNEL)
-        if events is None:
-            raise BodyError("invalid author history")
+        require(events is not None, "invalid author history")
         event = next((e for e in reversed(events) if e["type"] == kind and e["data"] == data), None)
         if not event:
             # A receipt can survive a crash before the corresponding file is replaced.
@@ -212,7 +212,7 @@ class Kernel:
     def _infer(self, messages, tools, reason, snapshot, *, model=None):
         model = model or self.model
         reads, steps, staged, actions = {}, [], {}, []
-        permitted = self.evolve and snapshot.get("trigger", {}).get("body_tool") and BODY_TOOL in (tools or ())
+        permitted = self.evolve and snapshot.get("trigger", {}).get("body_tool") and any(t in (BODY_TOOL,AUTO_TOOL) for t in tools or ())
         project = reason.get("project") or DEFAULT_PROJECT
 
         def read(path):
@@ -227,8 +227,7 @@ class Kernel:
 
         def record(event):
             if event["phase"] == "request":
-                if steps and self._fuse():
-                    raise RuntimeError("budget exhausted during tool run")
+                require(not steps or not self._fuse(), "budget exhausted during tool run", RuntimeError)
                 request = self.body.blob_put(canonical(event["request"]), KERNEL)
                 receipt = self.archive("model_request", dict(snapshot, request=request, tool_reads=dict(reads)))
                 steps.append(dict(id=receipt["data"]["call_id"], started=self.body.timer()))
@@ -236,20 +235,17 @@ class Kernel:
                 steps[-1].update(usage(event))
                 self.body.meter(MIND, "model", model.name, 0, started=steps[-1].pop("started"), **usage(event))
 
-        def guarded(callback):
-            def apply(arg):
-                with self.lock:
-                    if self.active is not flight:
-                        raise RuntimeError("expired model operation")
-                    return callback(arg)
-            return apply
+        def guarded(callback, arg):
+            with self.lock:
+                require(self.active is flight, "expired model operation", RuntimeError)
+                return callback(arg)
 
         self.active = flight = [reason, None]
         started = self.body.timer()
         try:
             wait, flight[1] = prepare(model, messages, tools, paired=self.paired, delegate=snapshot.get("role") == "delegate",
-                                      dialogue=relationship.DIALOGUE in snapshot["files"], record=guarded(record),
-                                      read=guarded(read) if permitted else None, evolve=guarded(stage) if permitted else None)
+                                      dialogue=relationship.DIALOGUE in snapshot["files"], record=partial(guarded,record),
+                                      read=partial(guarded,read) if permitted else None, evolve=partial(guarded,stage) if permitted else None)
             self.lock.release()
             try:
                 result = wait()
@@ -281,37 +277,40 @@ class Kernel:
         self.set_triggers([t for t in triggers if t["id"] != name] + [new], KERNEL)
 
     def _checked(self, action, author_id=None, project=None):
-        if not isinstance(action, dict) or not isinstance(action.get("writes", {}), dict):
-            raise ValueError("invalid action")
+        require(isinstance(action,dict) and isinstance(action.get("writes",{}),dict), "invalid action", ValueError)
+        name, seconds = action.get("timer_id","default"), action.get("next_timer_s")
+        require(isinstance(name,str) and re.fullmatch("[a-zA-Z0-9_-]{1,32}",name), "invalid timer", ValueError)
+        require(seconds is None or type(seconds) is int and 0 <= seconds <= 86400, "invalid delay", ValueError)
         for path, text in action.get("writes", {}).items():
             self.body.material(path, project)
-            if author_id is not None and not path.startswith(f"data/authors/{author_id}/"):
-                raise BodyError("wrong author")
+            require(author_id is None or path.startswith(f"data/authors/{author_id}/"), "wrong author")
             script = path in ("data/on_signal.js", SCRIPT, relationship.POLICY) or path.endswith(".js") and path.startswith(("data/assembly/", "data/authors/"))
-            if not isinstance(text, str) or script and len(text.encode()) > 4096:
-                raise ValueError("invalid body text")
+            require(isinstance(text, str) and (not script or len(text.encode())<=4096), "invalid body text", ValueError)
         return action
 
-    def _evolve(self, action, actor=MIND, project=None, written=None):
+    def _evolve(self, action, actor=MIND, project=None, receipt=None):
         suffix = "" if not project or project == DEFAULT_PROJECT else ":" + project
         for path, text in self._checked(action, project=project).get("writes", {}).items():
             target = self.body.material(path, project, writing=True) if project else path
             self.body.write(target, text.encode(), actor)
-            if written is not None:
-                written[path] = sha256(text.encode())
+            if receipt is not None:
+                receipt["written"][path] = sha256(text.encode())
             if path == "data/on_signal.js":
                 self._install("on_signal" + suffix, "on_signal", project=project or DEFAULT_PROJECT)
-        seconds = action.get("next_timer_s")
-        if type(seconds) is int and 0 <= seconds <= 86400:
-            self._install("self_timer" + suffix, "once", due=self.body.clock() + seconds, project=project)
-        receipt = action.get("expectation") if actor == MIND else None
-        if isinstance(receipt, dict) and all(isinstance(receipt.get(k), str) for k in ("target", "expected_signal")):
-            self.events.append("expectation", dict(target=receipt["target"], expected_signal=receipt["expected_signal"]), MIND)
+        if (seconds := action.get("next_timer_s")) is not None:
+            timer = "self_timer" + suffix + (f'/{action["timer_id"]}' if "timer_id" in action else "")
+            due = self.body.clock() + seconds
+            self._install(timer, "once", due=due, project=project, automatic=True)
+            if receipt is not None:
+                receipt.update(timer=timer, due=due, enabled=bool(self.grant))
+        expected = action.get("expectation") if actor == MIND else None
+        if isinstance(expected, dict) and all(isinstance(expected.get(k), str) for k in ("target", "expected_signal")):
+            self.events.append("expectation", dict(target=expected["target"], expected_signal=expected["expected_signal"]), MIND)
 
     def on_signal(self, signal, *, queue=True):
         self.signal_intercepted = self.signal_wake = False
         project = signal.get("project") or DEFAULT_PROJECT
-        if not self.evolve or not any(t["kind"] == "on_signal" and t.get("enabled", True) and (t.get("project") or DEFAULT_PROJECT) == project
+        if not self.evolve or self.grant is False or not any(t["kind"] == "on_signal" and t.get("enabled", True) and (t.get("project") or DEFAULT_PROJECT) == project
                                       for t in self.body.read_json(TRIGGERS, KERNEL)):
             return
         self.signal_intercepted = True
@@ -321,8 +320,7 @@ class Kernel:
             key = "wake/signal.json" if project == DEFAULT_PROJECT else f"wake/signals/{project}.json"
             state = self.body.read_json(key, KERNEL)
             result = run_signal_script(code, signal, state, lambda p: self.body.read(self.body.material(p, project), MIND, scoped=True), body=self.body)
-            if type(result.get("wake", False)) is not bool or type(result.get("next_timer_s")) not in (int, type(None)):
-                raise ValueError("invalid signal scheduling result")
+            require(type(result.get("wake",False)) is bool, "invalid signal scheduling result")
             self._evolve(result, "sandbox", project)
             self.signal_wake = result.get("wake", False)
             if self.signal_wake and queue:
@@ -350,14 +348,22 @@ class Kernel:
         self._seed(path)
         return self.body.blob_put(self.body.read(path, KERNEL, scoped=True), KERNEL)
 
-    def init(self):
-        if self.body.exists(GUARD):
-            raise BodyError("body already initialised")
+    def init(self, *, autonomous=False):
+        require(not self.body.exists(GUARD), "body already initialised")
+        require(type(autonomous) is bool and (not autonomous or self.evolve), "autonomy requires explicit opt-in and evolution")
         self.body.write_json(GUARD, DEFAULTS["guard"], DESIGNER)
         self.body.write("data/identity.md", DEFAULT_IDENTITY.encode(), DESIGNER)
         self._seed(SCRIPT)
         self.body.write_json(TRIGGERS, DEFAULTS["triggers"], DESIGNER)
         self.rules.commit(DEFAULT_ASSEMBLY, DEFAULT_PARAMS, DESIGNER)
+        if autonomous:
+            self.grant = uuid.uuid4().hex
+            self.body.write_json(AUTHORITY, self.grant, KERNEL)
+
+    def disable_autonomous(self):
+        self.body.write_json(AUTHORITY, False, KERNEL)
+        self.grant = False
+        self.preempt()
 
     def say(self, text):
         """A user message is a file dropped in the inbox. Nothing wakes until the next tick."""
@@ -374,8 +380,7 @@ class Kernel:
                     or pattern.parts[0] in PROTECTED_DIRS or any(c in pattern.parts[0] for c in "*?[")):
                 raise BodyError(f"trigger {t['id']} watches a kernel-written directory")
         if actor == MIND:
-            triggers = [dict(t, origin="self") for t in triggers]
-            actor = KERNEL
+            triggers, actor = [dict(t, origin="self", automatic=True) for t in triggers], KERNEL
         self.body.write_json(TRIGGERS, triggers, actor)
 
     def tick(self):
@@ -384,99 +389,149 @@ class Kernel:
                 return self._tick()
 
     def _tick(self):
-        """Deterministic, model-free pass over the triggers. Wakes the mind at most once."""
-        now = self.body.clock()
-        triggers = {t["id"]: t for t in self.body.read_json(TRIGGERS, KERNEL, []) if t.get("enabled", True)}
-        state = self.body.read_json(WAKE_STATE, KERNEL, dict(timers={}, files={}, inbox=[]))
-        before = canonical(state)
-        reasons = [r for r in state.get("pending", []) if r["trigger"] in triggers]
-        dirty, timers = {}, state["timers"]
-        for key, t in triggers.items():
-            kind = t["kind"]
+        """Collect changes, then consume one authorized batch from just one project."""
+        if self.body.read_json("desk/state.json", KERNEL, {}).get("paused"):
+            return
+        now, auto = self.body.clock(), self.evolve and self.grant
+        state = self.body.read_json(WAKE_STATE, KERNEL, dict(timers={},files={},inbox=[]))
+        if ticket := state.pop("claim", None):
+            if not self._recover(ticket):
+                self.disable_autonomous()
+                self.events.append("recovery_blocked", dict(claim=ticket), KERNEL)
+            return self.body.write_json(WAKE_STATE, state, KERNEL)
+        before, timers = canonical(state), state["timers"]
+        ready, held, dirty = [], [], {}
+        triggers = {t["id"]:t for t in self.body.read_json(TRIGGERS,KERNEL,[]) if t.get("enabled",True) and
+                    (auto or t["kind"]=="inbox" or self.grant is None and not t.get("automatic") and t["kind"]!="on_signal")}
+        pending = [r for r in state.get("pending",[]) if r["trigger"] in triggers]
+        if auto and not state.get("started") and not relationship.quiet(self.body) and not self._fuse() and now >= state.get("retry_at",0):
+            state["started"] = auto
+            ready.append(dict(kind="initial",trigger=auto,project=DEFAULT_PROJECT))
+        if auto and self.body.exists("wake/signals.jsonl"):
+            rows = self.body.read("wake/signals.jsonl", KERNEL).splitlines()
+            handlers = {t.get("project", DEFAULT_PROJECT):k for k,t in triggers.items() if t["kind"]=="on_signal"}
+            for signal in map(json.loads,rows[state.get("signal_seq",0):]):
+                project = signal.get("project") or DEFAULT_PROJECT
+                if project in handlers:
+                    pending.append(dict(trigger=handlers[project],kind="signal",signal=signal,project=project))
+            state["signal_seq"] = len(rows)
+        for key,t in triggers.items():
+            kind, project = t["kind"], t.get("project")
             if kind == "inbox":
                 for rel in sorted(set(self.body.glob("inbox/*.txt")) - set(state["inbox"])):
-                    text = self.body.read(rel, KERNEL).decode(errors="replace")
-                    event = self.events.append("user_message", dict(address=f"file:{rel}", text=text), KERNEL)
+                    text = self.body.read(rel,KERNEL).decode(errors="replace")
+                    event = self.events.append("user_message",dict(address=f"file:{rel}",text=text),KERNEL)
                     state["inbox"].append(rel)
-                    reasons.append(dict(trigger=key, kind=kind, event=event["seq"], text=text))
+                    pending.append(dict(trigger=key,kind=kind,event=event["seq"],text=text))
                 continue
-            if kind == "on_signal" and self.body.exists("wake/signals.jsonl"):
-                rows = self.body.read("wake/signals.jsonl", KERNEL).splitlines()
-                reasons.extend(dict(trigger=key, kind="signal", signal=json.loads(row))
-                               for row in rows[state.get("signal_seq", 0):])
-                state["signal_seq"] = len(rows)
+            if kind == "on_signal" or relationship.quiet(self.body,project):
                 continue
-            if relationship.quiet(self.body, t.get("project")):
-                continue
-            if kind in ("timer", "once"):
-                due = t["due"] if kind == "once" else timers.setdefault(key, now) + t["every_s"]
-                if now < due or kind == "once" and timers.get(key) == due:
+            if kind in ("timer","once"):
+                due = t["due"] if kind=="once" else timers.setdefault(key,now) + t["every_s"]
+                if now < due or kind == "once" and timers.get(key)==due:
                     continue
-                timers[key] = due if kind == "once" else now
-                marks = [dict(trigger=key, kind="timer")]
-            elif kind == "file_changed":
+                timers[key] = due if kind=="once" else now
+                marks = [dict(trigger=key,kind="timer")]
+            elif kind=="file_changed":
                 previous = state["files"].get(key)
-                current = state["files"][key] = {}
-                for rel in self.body.glob(t["glob"]):
-                    if key == "world" and re.fullmatch(r"world/(search|feedback)/[a-f0-9]{64}\.json", rel) and self.body.exists("blobs/" + Path(rel).stem):
-                        continue
-                    path = self.body.path(rel)
-                    if path.relative_to(self.body.root).parts[0] not in PROTECTED_DIRS:
-                        stat = path.stat()
-                        current[rel] = [stat.st_mtime_ns, stat.st_size]
-                if previous is None:
-                    continue
-                marks = [dict(trigger=key, kind=kind, address=f"file:{p}")
-                         for p in sorted(current.keys() | previous.keys()) if current.get(p) != previous.get(p)]
+                current = state["files"][key] = self.body.snapshot(t["glob"], project or DEFAULT_PROJECT)
+                marks = [dict(trigger=key,kind=kind,address="file:"+p) for p in sorted(current.keys() | previous.keys())
+                         if current.get(p)!=previous.get(p)] if previous is not None else []
             else:
                 continue
             for mark in marks:
-                if t.get("project"):
-                    mark["project"] = t["project"]
-                self.on_signal(mark, queue=False)
-                if self.signal_wake or not self.signal_intercepted and t.get("wake", True):
-                    reasons.append(mark)
-                elif not self.signal_intercepted:
-                    dirty.setdefault(dirty_path(mark.get("project") or DEFAULT_PROJECT), []).append(mark)
-        for path, marks in dirty.items():
-            self.body.write_json(path, self.body.read_json(path, KERNEL, default=[]) + marks, KERNEL)
-        ready, held = [], []
-        for reason in reasons:
-            if reason["kind"] == "signal" and isinstance(reason.get("signal"), dict) and reason["signal"].get("project"):
-                reason["project"] = reason["signal"]["project"]
-            paused = reason["kind"] != "inbox" and relationship.quiet(self.body, reason.get("project"))
-            foreign = ready and (reason.get("project") or DEFAULT_PROJECT) != (ready[0].get("project") or DEFAULT_PROJECT)
-            (held if paused or foreign else ready).append(reason)
+                if project:
+                    mark["project"] = project
+                if auto:
+                    self.on_signal(mark,queue=False)
+                handled = auto and self.signal_intercepted
+                if self.signal_wake if handled else t.get("wake",True):
+                    pending.append(mark)
+                elif not handled:
+                    dirty.setdefault(dirty_path(project or DEFAULT_PROJECT),[]).append(mark)
+        for path,marks in dirty.items():
+            self.body.write_json(path,self.body.read_json(path,KERNEL,[]) + marks,KERNEL)
+        def group(r):
+            return (r.get("project") or DEFAULT_PROJECT, r["kind"] if auto else None)
+        for r in pending:
+            quiet = r["kind"]!="inbox" and relationship.quiet(self.body,r.get("project"))
+            (held if quiet or ready and group(r)!=group(ready[0]) else ready).append(r)
         state["pending"] = ready + held
-        changed = canonical(state) != before
-        if changed:
-            self.body.write_json(WAKE_STATE, state, KERNEL)
-        if not ready or now < state.get("retry_at", 0) or (not changed and self._fuse()):
-            return
-        batch, remaining = split_pending(ready, state.get("batch_limit", 8192))
-        call_id = self._wake(batch)
-        if call_id is False:
-            return None
-        if call_id:
+        changed = canonical(state)!=before
+        batch, remaining = split_pending(ready,state.get("batch_limit",8192))
+        claiming = auto and batch and batch[0]["kind"]!="inbox"
+        blocked = not ready or now < state.get("retry_at",0) or (claiming or not changed) and self._fuse()
+        if claiming and not blocked:
+            state["claim"] = batch[0]["claim"] = uuid.uuid4().hex
             state["pending"] = remaining + held
-            state.pop("retry_at", None)
-            state.pop("failures", None)
-            if not remaining:
-                state.pop("batch_limit", None)
-        elif self.events.read(KERNEL)[-1]["type"] == "model_error":
-            state["failures"] = failures = state.get("failures", 0) + 1
-            if self.auth_failed:
-                state["retry_at"] = self.body.clock() + 900
-            else:
-                state["retry_at"] = self.body.clock() + min(3600, 30 * 2 ** min(failures - 1, 7))
-                state["batch_limit"] = max(512, state.get("batch_limit", 8192) // 2)
-        self.body.write_json(WAKE_STATE, state, KERNEL)
-        return call_id
+        if changed or claiming and not blocked:
+            self.body.write_json(WAKE_STATE,state,KERNEL)
+        if blocked:
+            return
+        call = self._wake(batch)
+        if state.pop("claim",None):
+            if call is None:
+                self.disable_autonomous()
+        elif call:
+            state["pending"] = remaining + held
+            for k in ("retry_at","failures") if remaining else ("retry_at","failures","batch_limit"):
+                state.pop(k,None)
+        elif call is None and self.events.read(KERNEL)[-1]["type"]=="model_error":
+            state["failures"] = failures = state.get("failures",0)+1
+            state["retry_at"] = self.body.clock() + (900 if self.auth_failed else min(3600,30*2**min(failures-1,7)))
+            if not self.auth_failed:
+                state["batch_limit"] = max(512,state.get("batch_limit",8192)//2)
+        self.body.write_json(WAKE_STATE,state,KERNEL)
+        return call
 
-    def _fuse(self):
+    def _recover(self, ticket):
+        """Confirm a completed side effect, never perform it on the recovery path."""
+        call = next((c for c in self.events.responses(KERNEL) if c["trigger"]["reasons"]
+                     and c["trigger"]["reasons"][0].get("claim") == ticket), None)
+        if not call:
+            return False
+        project, key = call["trigger"]["scope"], call["call_id"]
+        seen = {e["data"]["index"] for e in self.events.read(KERNEL) if e["type"]=="action_result" and e["data"]["call_id"]==key}
+        receipt = self.body.read_json("wake/last-effect.json", KERNEL, {})
+        for i, action in enumerate(call["actions"]):
+            if i in seen:
+                continue
+            if (receipt.get("call_id"), receipt.get("index")) != (key, i) or "error" in receipt:
+                return False
+            try:
+                wanted = {p:sha256(s.encode()) for p,s in self._checked(action, project=project).get("writes",{}).items()}
+                if wanted != receipt["written"] or any(sha256(self.body.read(self.body.material(p,project), KERNEL)) != d for p,d in wanted.items()):
+                    return False
+                if "timer" in receipt and not any(t["id"] == receipt["timer"] and t.get("due") == receipt["due"] for t in self.body.read_json(TRIGGERS,KERNEL)):
+                    return False
+            except (BodyError, ValueError, KeyError, OSError):
+                return False
+            self.events.append("action_result",dict(receipt, recovered=True),KERNEL)
+        return True
+
+    def _profile(self, view):
+        scope, log = view.scope, self.events.verified(KERNEL)
+        require(log is not None, "corrupt history")
+        prior = next((c for c in reversed(list(self.events.responses(KERNEL))) if "actions" in c and c["trigger"].get("scope")==scope), {})
+        effects = [e["data"] for e in log if e["type"]=="action_result" and e["data"]["call_id"]==prior.get("call_id")]
+        project = "data/" if scope == DEFAULT_PROJECT else f"data/projects/{scope}/"
+        names = {"data/" + p[len(project):] for p in self.body.glob(project + "**/*")} | TEMPLATES
+        names.update(p for p in self.body.glob("index/**/*") if view.note_allowed(p))
+        sources = sorted(name for name,_ in self.body.visible(names, scope))
+        def sample(path):
+            text = view.file(path).decode(errors="replace")
+            return view.files[path], text
+        last = None if not prior else dict(call_id=prior["call_id"], script=prior["script_sha256"], response=prior["response"])
+        info = runtime_profile.overview(now=self.body.clock(), sources=sources, plan=prior.get("actions",[]),
+                                        effects=effects, prior=last, sample=sample, **self._fuse(report=True))
+        view.files[PROFILE] = self.body.blob_put(canonical(info), KERNEL)
+
+    def _fuse(self, report=False):
         budget = self.body.read_json(GUARD, KERNEL)["budget"]
         rows = self.body.window(budget["window_s"], "model")
         tokens = sum(r["prompt_tokens"] + r["completion_tokens"] for r in rows)
+        if report:
+            return dict(budget=budget, usage=dict(calls=len(rows),tokens=tokens))
         if len(rows) >= budget["max_model_calls"] or tokens >= budget["max_tokens"]:
             return {"model_calls": len(rows), "tokens": tokens, "budget": budget}
 
@@ -485,46 +540,45 @@ class Kernel:
             if not self.active:
                 return self._wake(reasons)
 
-    def _wake(self, reasons, *, private=None, dialogue=None, selection=None):
-        trigger = dict(reasons=reasons, history_from_wakes=True, project_inbox=True, delivered_history=True)
-        trigger["scope"] = (reasons[0].get("project") if reasons else None) or DEFAULT_PROJECT
-        trigger.update(body_tool=self.evolve, runtime=2, history_chars=512 if self.evolve else 4096)
-        if self.evolve and len(reasons) == 1 and reasons[0].get("kind") == "commission" and "materials" not in reasons[0]:
-            trigger.update(commission=True, body_tool=False)
-            if selection is not None:
-                trigger["author"] = True
-        elif private is not None:
-            trigger["body_tool"] = False
-            if "subject" not in private:
-                trigger["relationshipRevision"] = private["revision"]
-        elif self.evolve and self.body.exists("sys/pain.jsonl"):
+    def _wake(self, reasons, *, private=None, observation=None, dialogue=None, selection=None):
+        reason = next(iter(reasons), {})
+        trigger = dict(reasons=reasons, history_from_wakes=True, project_inbox=True, delivered_history=True,
+                       scope=reason.get("project") or DEFAULT_PROJECT, body_tool=self.evolve and not private,
+                       runtime=2, history_chars=512 if self.evolve else 4096)
+        if self.evolve and len(reasons)==1 and reason.get("kind")=="commission" and "materials" not in reason:
+            trigger.update(commission=True, body_tool=False, author=selection is not None)
+        elif private and "subject" not in private:
+            trigger["relationshipRevision"] = private["revision"]
+        elif not private and self.evolve and self.body.exists("sys/pain.jsonl"):
             recent = json.loads(self.body.read("sys/pain.jsonl", KERNEL).splitlines()[-1])
             if recent.get("project") == trigger["scope"]:
                 trigger["feedback"] = dict(recent, detail=recent["detail"][:96])
         self.events.append("wake", trigger, KERNEL)
-        tripped = self._fuse()
-        if tripped:
+        if tripped := self._fuse():
             self.events.append("fuse_tripped", tripped, KERNEL)
             return None
         version = self.rules.head(KERNEL)
         view = LiveView(self.body, self.events, trigger)
         if selection is not None:
             view.selection = selection
-            view.files.update({"desk/author/" + k: reasons[0][k] for k in ("program", "material", "manager")})
-        if dialogue is not None:
-            view.files[relationship.DIALOGUE] = self.body.blob_put(canonical(dialogue), KERNEL)
+            view.files.update({"desk/author/" + k: reason[k] for k in ("program","material","manager")})
+        # Bind inputs to this invocation; no transient shared desk file, even during an interrupted call.
+        if view.desk:
+            view.files[OBSERVATION] = self.body.blob_put(canonical(observation or {}), KERNEL)
+        if private or dialogue:
+            view.files[PRIVATE if private else relationship.DIALOGUE] = self.body.blob_put(canonical(private or dialogue), KERNEL)
+        if dialogue:
             self._seed(relationship.POLICY)
             view.file(relationship.POLICY)
             view.files[relationship.DIALOGUE + "/brief"] = view.files[relationship.POLICY]
-        if private is not None:
-            # Pin this turn directly. Never leave the raw material in desk/current.json.
-            view.files[PRIVATE] = self.body.blob_put(canonical(private), KERNEL)
-            if view.desk:
-                view.files[OBSERVATION] = self.body.blob_put(b"{}", KERNEL)
         try:
             self._seed(SCRIPT)
+            rules = self.rules.load(version, KERNEL)
+            if "claim" in reason:
+                view.memory = enabled(rules[1].get("channels",{}).get("memory",{}))
+                self._profile(view)
             tools = offered_tools(view)
-            messages, segments = assemble(*self.rules.load(version, KERNEL), view, tools)
+            messages, segments = assemble(*rules, view, tools)
         except Exception as exc:
             self.pain("assembly_fault", version, exc)
             return None
@@ -536,7 +590,7 @@ class Kernel:
                       script_output=view.script_output, step_runs=view.step_runs, assembly_fault=view.assembly_fault,
                       assembly_timed_out=(view.assembly_fault or "").startswith("timeout:"))
         try:
-            result = self._infer(messages, tools, reasons[0] if reasons else {}, record)
+            result = self._infer(messages, tools, reason, record)
             if result is None:
                 return False
         except Exception as exc:
@@ -546,14 +600,12 @@ class Kernel:
         call_id = f"{len(self.body.glob('calls/*.json')) + 1:06d}"
         record.update(call_id=call_id, ts=self.body.clock(), model=self.model.name, steps=result["steps"],
                       tool_calls=result.get("tool_calls") or [], internal_calls=result.get("internal_calls", []), **usage(result))
-        if dialogue is not None:
-            received = json.loads(view.file(OBSERVATION))
-            update = relationship.change(result.get("continuity"), received["user"], dialogue["previous"],
-                                         call_id, record["ts"])
-            if update:
-                record["continuity"] = dict(update, session=received.get("sessionId") or "")
+        if dialogue and (update := relationship.change(result.get("continuity"), observation["user"], dialogue["previous"], call_id, record["ts"])):
+            record["continuity"] = dict(update, session=observation.get("sessionId") or "")
         if "driver_input" in result:
             record["driver_input"] = self.body.blob_put(result["driver_input"].encode(), KERNEL)
+        if "claim" in reason:
+            record["actions"] = result["actions"]
         record["response"] = self.body.blob_put(result["text"].encode(), KERNEL)
         self.body.write_json(f"calls/{call_id}.json", record, KERNEL)
         self.events.append("model_response", dict(call_id=call_id, text=result["text"] if private is None and not trigger.get("commission") else "", tool_calls=[c["name"] for c in record["tool_calls"]],
@@ -569,9 +621,11 @@ class Kernel:
         for index, action in enumerate(result["actions"]):
             receipt = dict(call_id=call_id, index=index, written={})
             try:
-                self._evolve(action, project=trigger["scope"], written=receipt["written"])
+                self._evolve(action, project=trigger["scope"], receipt=receipt)
             except (BodyError, ValueError, OSError) as exc:
                 receipt["error"] = type(exc).__name__
                 self.pain("sandbox_fault", BODY, exc, project=view.scope)
+            if "claim" in reason:
+                self.body.write_json("wake/last-effect.json", receipt, KERNEL)
             self.events.append("action_result", receipt, KERNEL)
         return call_id

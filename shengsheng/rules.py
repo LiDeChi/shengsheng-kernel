@@ -5,7 +5,7 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator, ValidationError, validators
 
-from .body import KERNEL, BodyError
+from .body import KERNEL, require
 
 HEAD = "rules/HEAD"
 SCHEMA = json.loads(Path(__file__).with_name("assembly.schema.json").read_text())
@@ -23,8 +23,7 @@ def resolve(value, params):
     if isinstance(value, list):
         return [resolve(v, params) for v in value]
     if isinstance(value, str) and value.startswith("$"):
-        if value[1:] not in params:
-            raise RuleError(f"unknown param {value}")
+        require(value[1:] in params, f"unknown param {value}", RuleError)
         return params[value[1:]]
     return value
 
@@ -35,12 +34,10 @@ def resolved_steps(assembly, params):
 
 def validate(assembly, params):
     try:
-        if not isinstance(params, dict) or not isinstance(assembly["steps"], list):
-            raise RuleError("expected params and steps")
+        require(isinstance(params, dict) and isinstance(assembly["steps"], list), "expected params and steps", RuleError)
         steps = resolved_steps(assembly, params)
         validator.validate(dict(params, steps=steps))
-        if len({step["id"] for step in steps}) != len(steps):
-            raise RuleError("duplicate step")
+        require(len({step["id"] for step in steps}) == len(steps), "duplicate step", RuleError)
     except (AttributeError, KeyError, TypeError, ValidationError) as exc:
         raise RuleError(str(exc)) from exc
 
@@ -73,8 +70,7 @@ class Rules:
 
     def checkout(self, version, actor, reason):
         """Point HEAD back at an existing version. Versions are never deleted."""
-        if not self.body.exists(f"rules/versions/{version}/assembly.json"):
-            raise BodyError(f"no rule version {version}")
+        require(self.body.exists(f"rules/versions/{version}/assembly.json"), f"no rule version {version}")
         current = self.head(actor)
         self.body.write(HEAD, version.encode(), KERNEL)
         self.events.append("rule_rollback", {"from": current, "to": version, "reason": reason}, actor)
