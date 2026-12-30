@@ -1,6 +1,7 @@
 """Freestyle wire contract. No body, file access, model, transport or mutable account state."""
 import json
 import re
+from hashlib import sha256
 
 
 _FIELDS = {"material": 2000, "correction": 800, "edits": 1200}
@@ -191,6 +192,50 @@ def parse_turn(body, enabled, reserved):
     return project, request, session, user, revision, record
 
 
+def after_change(record, confirmed):
+    """Project legacy and new desk packets onto post-change material only.
+
+    The host supplies pins from this session, after the latest correction.
+    Original blocks remain editable on paper. Never reattach a missing block,
+    broaden a prefix quote or trust a call number supplied by the browser.
+    """
+    sources = record["sources"]
+    if incoming := sources.get("history"):
+        approved = []
+        for expected, data, reply in confirmed:
+            if sha256(data).hexdigest() != expected:
+                continue
+            user = json.loads(data)["user"]
+            if isinstance(user, str):
+                approved.append(("user", sha256(user.encode()).hexdigest()))
+            approved.append(("assistant", reply))
+        history, start = [], 0
+        for entry in incoming:
+            if not isinstance(entry, dict) or not isinstance(entry.get("content"), str):
+                continue
+            role, text = entry.get("role"), entry["content"]
+            candidate = (role, sha256(text.encode()).hexdigest())
+            if candidate in approved[start:]:
+                start = approved.index(candidate, start) + 1
+                history.append(dict(role=role, content=text))
+        sources["history"] = history
+    # Unversioned summaries contain article titles derived from older messages.
+    # Rebuild the live inventory as identifiers without titles or arbitrary text.
+    desk = []
+    for item in (record["desk"] or [])[-32:]:
+        if isinstance(item, dict):
+            row = {k:v for k,v in item.items() if k in ("id","kind","instanceId","hash")
+                   and isinstance(v,str) and re.fullmatch(r"[\w.:-]{1,180}", v)}
+            if "id" in row and "kind" in row:
+                desk.append(row)
+    record["desk"] = desk
+    if "workspace" in sources:
+        sources["workspace"] = desk.copy()
+    for key in ("memory", "environment"):
+        if key in sources:
+            sources[key] = []
+
+
 def restore_undo(desk, events, head):
     # A legacy undo could leave a stale adopted label after a parameter edit.
     changes = {row["version"]: row for row in desk["log"]}
@@ -267,6 +312,15 @@ def captured(desk, previous, adopted, change, timestamp):
 
 def _bounded(value, limit):
     return isinstance(value, str) and value.strip() and len(value) <= limit and not re.search(r"[\ud800-\udfff]", value)
+
+
+def own_words(text):
+    """Only a question between the desk's quote header and its attachment can ground a change."""
+    prefix = re.split(r"\n\n\[用户(?:上传文件：|附带了)", text, maxsplit=1)[0]
+    _, marker, question = prefix.rpartition("【用户提问】")
+    if not marker and prefix.startswith(("【上下文引用】", "【作品引用 ")):
+        return ""
+    return question
 
 
 def continuity(proposal, previous, call_id):

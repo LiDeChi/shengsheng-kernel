@@ -278,5 +278,4 @@ def assemble(assembly, params, view, tools=None):
     return messages, segments
 
 
-def context_hash(messages):
-    return sha256(canonical(messages))
+def context_hash(messages): return sha256(canonical(messages))

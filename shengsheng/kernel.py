@@ -64,8 +64,7 @@ class Kernel:
         self.paired = self.signal_intercepted = self.signal_wake = False
         if evolve:
             prewarm()
-            if self.body.exists("desk/author.json"):
-                self._finish_author()
+            if self.body.exists("desk/author.json"): self._finish_author()
 
     def _local(self, path, signal, *, pinned=None):
         if path == "data/habitat/world.js":
@@ -114,8 +113,7 @@ class Kernel:
             forward = data["kind"] == "creator_csv" and data.get("eligible") is True and action.get("forward", True) is True
             info = dict(kind=data["kind"], project=project, forward=forward, path=path, program=program)
             event = self.archive("world_signal", dict(kind="world_signal", path=path, request=digest), info=info)
-        if forward:
-            self.commission("feedback", data["author_id"], feedback=path)
+        if forward: self.commission("feedback", data["author_id"], feedback=path)
         return event
 
     def archive(self, kind, entry, actor=KERNEL, *, info=None):
@@ -396,8 +394,7 @@ class Kernel:
 
     def tick(self, stopped=None):
         with self.lock:
-            if not self.active and not (stopped and stopped.is_set()):
-                return self._tick()
+            if not self.active and not (stopped and stopped.is_set()): return self._tick()
 
     def _tick(self):
         """Collect changes, then consume one authorized batch from just one project."""
@@ -475,8 +472,7 @@ class Kernel:
         if claiming and not blocked:
             state["claim"] = batch[0]["claim"] = uuid.uuid4().hex
             state["pending"] = remaining + held
-        if changed or claiming and not blocked:
-            self.body.write_json(WAKE_STATE,state,KERNEL)
+        if changed or claiming and not blocked: self.body.write_json(WAKE_STATE,state,KERNEL)
         if blocked: return
         call = self._wake(batch)
         if call is False: return False  # The cancelling owner has already settled its claim.

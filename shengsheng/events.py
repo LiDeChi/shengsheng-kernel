@@ -37,8 +37,7 @@ class EventLog:
             event["hash"] = prev = digest
         return rows
 
-    def verify(self, actor):
-        return self.verified(actor) is not None
+    def verify(self, actor): return self.verified(actor) is not None
 
     def responses(self, actor, *, quiet_only=False, newest=False):
         events = self.verified(actor) or ()
@@ -47,5 +46,4 @@ class EventLog:
             if event["type"] != "model_response" or quiet_only and not data.get("quiet"):
                 continue
             call = self.body.read_json(f"calls/{data['call_id']}.json", actor)
-            if call and sha256(canonical(call)) == data.get("receipt"):
-                yield call
+            if call and sha256(canonical(call)) == data.get("receipt"): yield call

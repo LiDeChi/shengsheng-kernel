@@ -91,8 +91,7 @@ class Body:
                 self.writer.close()
                 raise
         for tmp in self.root.rglob("*.tmp"):
-            if tmp.is_file() or tmp.is_symlink():
-                tmp.unlink(missing_ok=True)
+            if tmp.is_file() or tmp.is_symlink(): tmp.unlink(missing_ok=True)
         self.ledger_seq = count_lines(ledger := self.path(LEDGER))
         ledger.parent.mkdir(parents=True, exist_ok=True)
         self.links = self.read_json(LINKS, KERNEL, {})
@@ -121,8 +120,7 @@ class Body:
             wall, cpu = self.timer()
             row["wall_ms"] = (wall - started[0]) / 1_000_000
             row["cpu_ms"] = (cpu - started[1]) / 1_000_000
-        with self.path(LEDGER).open("ab") as stream:
-            stream.write(canonical(row) + b"\n")
+        with self.path(LEDGER).open("ab") as stream: stream.write(canonical(row) + b"\n")
         self.ledger_seq += 1
         return row
 
@@ -223,8 +221,7 @@ class Body:
         self._check_write(rel, actor, origin, op)
         p.parent.mkdir(parents=True, exist_ok=True)
         if append:
-            with p.open("ab") as stream:
-                stream.write(data)
+            with p.open("ab") as stream: stream.write(data)
         else:
             with NamedTemporaryFile(dir=p.parent, suffix=".tmp", delete=False) as tmp:
                 tmp.write(data)
@@ -255,8 +252,7 @@ class Body:
     def blob_put(self, data, actor, origin=None):
         origin = resolve_origin(actor, origin)
         digest = sha256(data)
-        if not self.exists(rel := f"blobs/{digest}"):
-            self.write(rel, data, actor, origin)
+        if not self.exists(rel := f"blobs/{digest}"): self.write(rel, data, actor, origin)
         return digest
 
     def blob_get(self, digest, actor, origin=None):

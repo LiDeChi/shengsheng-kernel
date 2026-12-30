@@ -4,7 +4,7 @@ import re
 from bridges.listener import listen, experience_turn
 
 from .body import canonical, sha256
-from bridges.desk_protocol import RelationshipError, require, parse_change, edit, empty_entry, next_entry, _bounded, continuity
+from bridges.desk_protocol import RelationshipError, require, parse_change, edit, empty_entry, next_entry, _bounded, continuity, own_words
 
 _ROOT = "desk/relationship"
 
@@ -97,7 +97,7 @@ def change(proposal, user, previous, call_id, timestamp):
     """Accept only grounded updates. A model interpretation never becomes a user quote."""
     from datetime import datetime, timedelta
     if not isinstance(proposal, dict): return
-    quote = proposal.get("quote")
+    user, quote = own_words(user), proposal.get("quote")
     result = continuity(proposal, previous, call_id) if _bounded(quote, 500) and quote in user else {}
     pause = proposal.get("quietQuote")
     if _bounded(pause, 200) and pause in user:
