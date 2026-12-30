@@ -195,13 +195,15 @@ class Body:
         self.write(key, text.encode(), actor)
         if linked: self.bind(key, source)
 
-    def read(self, rel, actor, origin=None, *, scoped=False):
+    def read(self, rel, actor, origin=None, *, scoped=False, offset=None, size=-1):
         origin = resolve_origin(actor, origin)
         started = self.timer()
         path = self.script_path(rel, reading=True) if scoped else self.path(rel)
         if path is None: return None
-        data = path.read_bytes()
-        self.meter(actor, "read", rel, len(data), origin, started)
+        with path.open("rb") as stream:
+            if offset is not None: stream.seek(offset)
+            data = stream.read(size)
+        if rel != LEDGER or actor != KERNEL or offset is None: self.meter(actor, "read", rel, len(data), origin, started)
         return data
 
     def append(self, rel, data, actor, origin=None):
@@ -260,10 +262,7 @@ class Body:
         return self.read(f"blobs/{digest}", actor, origin)
 
     def since(self, path, offset):
-        with self.path(path).open("rb") as f:
-            f.seek(offset)
-            data = f.read()
-        if path != LEDGER: self.meter(KERNEL, "read", path, len(data))
+        data = self.read(path, KERNEL, offset=offset)
         return json_rows(data), offset + len(data)
 
     def archive_append(self, rel, line, version, actor):
@@ -276,10 +275,7 @@ class Body:
     def archive_count(self, rel): return p.stat().st_size // 16 if (p := self.path(rel[:-6] + ".idx")).exists() else 0
 
     def archive_get(self, rel, version):
-        p_idx, p_log = self.path(rel[:-6] + ".idx"), self.path(rel)
-        if version < 1 or not p_idx.exists() or p_idx.stat().st_size < version * 16: return None
-        with p_idx.open("rb") as fi, p_log.open("rb") as fl:
-            fi.seek((version - 1) * 16)
-            offset, length, _ = struct.unpack("<QII", fi.read(16))
-            fl.seek(offset)
-            return json.loads(fl.read(length))
+        if not 1 <= version <= self.archive_count(rel): return None
+        index = self.read(rel[:-6] + ".idx", KERNEL, offset=(version - 1) * 16, size=16)
+        offset, length, _ = struct.unpack("<QII", index)
+        return json.loads(self.read(rel, KERNEL, offset=offset, size=length))

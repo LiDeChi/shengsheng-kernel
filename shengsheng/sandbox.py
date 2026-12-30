@@ -31,18 +31,25 @@ def _serve(pipe):
         ctx = quickjs.Context()
         ctx.set_memory_limit(SANDBOX_MAX_MEM_BYTES)
         ctx.eval("delete globalThis.Date; delete Math.random")
+        # The Python binding truncates primitive JS strings at NUL. Pass JSON
+        # across the boundary, so neither source bytes nor paths are shortened.
+        wrap = ctx.eval("((parse, stringify) => f => (...args) => parse(f(stringify(args))))(JSON.parse,JSON.stringify)")
+        assign = ctx.eval("(name, value) => { globalThis[name] = JSON.parse(value); }")
         pipe.send_bytes(b"ready")
         start = process_time()
-        code, inputs, names = json.loads(pipe.recv_bytes())
+        header, _, data = pipe.recv_bytes().decode().partition("\n")
+        names, keys = json.loads(header)
+        *values, code = data.split("\n", len(keys))
         try:
-            def read(name, *args):
-                pipe.send_bytes(canonical([name, args, None]))
-                return ctx.parse_json(pipe.recv_bytes().decode())
+            def read(name, args):
+                pipe.send_bytes(canonical([name, json.loads(args), None]))
+                return pipe.recv_bytes().decode()
 
             for name in names:
-                ctx.add_callable(name, lambda *args, key=name: read(key, *args))
-            for name, value in inputs.items():
-                ctx.set(name, ctx.parse_json(canonical(value).decode()))
+                ctx.add_callable(name, lambda args, key=name: read(key, args))
+                ctx.set(name, wrap(ctx.get(name)))
+            for name, value in zip(keys, values, strict=True):
+                assign(name, value)
             reply = ["result", ctx.eval(f"JSON.stringify((function(){{\n{code}\n}})())")]
         except Exception as exc:
             reply = ["memory" if "out of memory" in str(exc) else "runtime", str(exc)]
@@ -93,7 +100,10 @@ def _execute(code, inputs, readers, usage):
             if code.startswith("// @phase *\n") and isinstance(signal := inputs.get("signal"), dict):
                 sections = (s.partition("\n") for s in ("\n"+code).split("\n// @phase ")[1:])
                 code = "\n".join(src for tags,_,src in sections if tags == "*" or signal.get("phase") in tags.split())
-            pipe.send_bytes(canonical([code, inputs, list(readers)]))
+            # Reuse the host's JSON bytes in QuickJS. JSON escapes literal newlines;
+            # only the final field is code. Keep serialization inside the deadline.
+            keys = sorted(inputs)
+            pipe.send_bytes(b"\n".join([canonical([list(readers), keys]), *(canonical(inputs[k]) for k in keys), code.encode()]))
             while monotonic() < deadline and pipe.poll(max(0, deadline - monotonic())):
                 name, value, cpu = json.loads(pipe.recv_bytes(SANDBOX_MAX_MEM_BYTES * 2))
                 if monotonic() >= deadline: break
