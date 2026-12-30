@@ -259,3 +259,145 @@ class StartupTest(unittest.TestCase):
         self.assertIn("cdef",str(self.model.last))
         self.k.body.write("data/check",b"replaced",DESIGNER)
         self.assertFalse(replay_all(self.k)["failed"])
+
+
+class Driver(Planner):
+    paths = ()
+
+    async def run(self, messages, tools=None, *, read, **options):
+        self.inputs = []
+        for path in self.paths:
+            try:
+                self.inputs.append(read(path))
+            except BodyError:
+                self.inputs.append(None)
+        return self.complete(messages, tools)
+
+
+class AuthorityTest(unittest.TestCase):
+    def setUp(self):
+        self.root = self.enterContext(TemporaryDirectory())
+        self.model = Driver()
+        self.now = 1_800_000_000
+        self.restart(first=True)
+        self.project = "proj-default"
+
+    def restart(self, first=False):
+        self.k = Kernel(self.root, self.model, clock=lambda:self.now, evolve=True)
+        if first:
+            self.k.init(autonomous=True)
+        self.desk = Desk(self.k)
+
+    def events(self, kind):
+        return [e["data"] for e in self.k.events.read("test") if e["type"] == kind]
+
+    def send(self, op, **fields):
+        return self.desk.dispatch(dict(op=op, mindId=self.desk.mind_id, projectId=self.project,
+                                       owner="owner", version=int(self.k.rules.head("test")), **fields))
+
+    def install(self, program, **action):
+        self.model.action = dict(writes={"data/on_signal.js":program}, **action)
+        self.assertTrue(self.k.tick())
+        self.model.action = None
+
+    def test_old_component_cannot_wake_or_reappear_after_revocation(self):
+        self.install('return {wake:true,state:signal,writes:{"index/derived":JSON.stringify(signal)}}')
+        self.send("control",action="share",value="on")
+        self.send("signal",component=[dict(softwareId="paper",revision=1,metrics=dict(value=22333))])
+        self.send("control",action="share",value="off")
+        self.send("control",action="share",value="on")
+        self.restart()
+        self.assertFalse(self.k.tick())
+        self.assertEqual(self.model.calls,1)
+        self.assertFalse(self.k.body.exists("index/derived"))
+        self.assertFalse(self.desk.state(self.project)["lastShared"])
+        self.assertNotIn("22333",str(self.k.body.read_json("wake/signal.json","test")))
+
+    def test_component_stop_capture_invalidates_cached_readings(self):
+        self.send("control",action="share",value="on")
+        self.send("signal",component=[dict(softwareId="paper",revision=1,metrics=dict(value=22333))])
+        self.send("control",action="capture",channel="component",value="off")
+        self.restart()
+        self.assertFalse(self.desk.state(self.project)["lastShared"])
+
+    def test_disabled_memory_blocks_direct_tools_and_timed_program(self):
+        self.install('return {wake:true,writes:{"data/emit.txt":read("index/secret")}}',next_timer_s=30)
+        self.k.body.write("index/secret",b"synthetic-secret","designer")
+        self.send("control",action="capture",channel="memory",value="off")
+        self.model.paths = ["index/secret"]
+        self.model.action = dict(writes={"index/alias":"secret-copy"})
+        self.now += 31
+        self.restart()
+        self.assertTrue(self.k.tick())
+        self.assertFalse(self.k.body.glob("outbox/signal*"))
+        self.assertFalse(self.k.body.exists("index/alias"))
+        self.assertEqual(self.model.inputs,[None])
+        self.assertNotIn("synthetic-secret",str(self.model.last))
+
+    def test_owner_projections_cannot_be_forged_by_a_handler_or_tool(self):
+        for project in (self.project, "beta"):
+            for suffix in ("world.json", "facts/x/y.json"):
+                with self.subTest(project=project, suffix=suffix):
+                    with self.assertRaises(BodyError):
+                        self.k._evolve(dict(writes={"data/part":"draft", f"index/{project}/{suffix}":"{}"}), project=project)
+                    self.assertFalse(self.k.body.exists("data/part"))
+        with self.assertRaises(BodyError):
+            self.k._evolve(dict(writes={"index/world.json":"{}"}), project="beta")
+        self.k.observe("feedback",dict(kind="annotation",work_id="paper"),project="beta")
+        self.assertTrue(self.k.body.read_json("index/beta/world.json","test")["facts"])
+
+    def test_paused_first_call_records_explicit_cancellation_without_retry(self):
+        self.model.ready, self.model.wait = Event(), Event()
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self.k.tick)
+            self.assertTrue(self.model.ready.wait(3))
+            try:
+                self.send("control",action="pause")
+            finally:
+                self.model.wait.set()
+            self.assertFalse(future.result(4))
+        cancellation, = self.events("wake_cancelled")
+        self.assertEqual(cancellation["claim"],self.events("wake")[0]["reasons"][0]["claim"])
+        self.assertEqual(cancellation["reason"],"pause")
+        self.send("control",action="resume")
+        self.restart()
+        self.assertFalse(self.k.tick())
+        self.assertEqual(self.model.calls,1)
+
+    def test_failed_signal_cannot_swallow_only_due_timer(self):
+        self.install('throw Error("test")',next_timer_s=30)
+        self.now += 31
+        self.assertTrue(self.k.tick())
+        self.assertIn("sandbox_fault",str(self.model.last))
+        self.restart()
+        self.assertFalse(self.k.tick())
+        self.assertEqual(self.model.calls,2)
+
+    def test_after_delivery_before_final_checkpoint_never_runs_program_twice(self):
+        self.install('return {state:1,writes:{"data/emit.txt":"sent"}}',next_timer_s=30)
+        self.now += 31
+        deliver = self.k._deliver
+        def loss(key,text):
+            deliver(key,text)
+            raise Halt()
+        self.k._deliver = loss
+        with self.assertRaises(Halt):
+            self.k.tick()
+        self.restart()
+        self.assertFalse(self.k.tick())
+        self.assertEqual(len(self.k.body.glob("outbox/signal-*")),1)
+        self.assertEqual(self.model.calls,1)
+        self.assertTrue(self.events("recovery_blocked"))
+
+    def test_missing_local_outbox_recovers_from_committed_response(self):
+        def loss(key,text):
+            raise Halt()
+        self.k._deliver = loss
+        with self.assertRaises(Halt):
+            self.k.tick()
+        self.restart()
+        self.assertFalse(self.k.tick())
+        call = self.k.body.read_json("calls/000001.json","test")
+        self.assertEqual(self.k.body.read("outbox/000001.txt","test"), self.k.body.blob_get(call["response"],"test"))
+        self.assertEqual(self.model.calls,1)
+        self.assertFalse(replay_all(self.k)["failed"])

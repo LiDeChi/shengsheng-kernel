@@ -44,7 +44,14 @@ if(q.head && (q.batch || q.feedback || ['produce','next'].includes(phase)))
 if(q.feedback && /^world\/feedback\/[a-f0-9]{64}\.json$/.test(q.feedback)) opening.push(q.feedback)
 if(phase==='create' && q.local_author===true && /^world\/search\/[a-f0-9]{64}\.json$/.test(q.delegate))
   opening.push(q.delegate)
-fetchInputs(...opening)
+// Check the same author-owned destination in the same snapshot as its sources.
+// Every search receipt is still checked by both the host and searchReceipt().
+if(phase==='select'||phase==='supplement'){
+  if(!q.feedback) opening.push(root+'selection.json')
+  if(Array.isArray(q.searches)) for(const path of q.searches)
+    if(typeof path==='string' && /^world\/search\/[a-f0-9]{64}\.json$/.test(path)) opening.push(path)
+}
+fetchInputs(...new Set(opening))
 const profile=load('profile.json'), inquiry=load('research.json')
 const previous=q.head && load('env/'+q.head+'.json')
 check(!q.head || previous?.version===q.head && previous.author_id===id,'wrong environment')
@@ -88,12 +95,50 @@ if(phase==='search'){
   return finish('research_planned')
 }
 if(revision&&!local) check(research?.feedback===q.feedback,'another revision in progress')
-if(phase==='select'){
+function selectionState(){
+  const base=load(rel('selection'))
+  check(/^[0-9]{6,}$/.test(base?.call) && list(base.pages),'missing selection')
+  const pages=[...base.pages], prefix='supplements/'+base.call+'/'
+  let previous=base.call, version=1
+  if(phase==='supplement' && Number.isInteger(q.version) && q.version>0 && q.version<=8)
+    fetchInputs(...Array.from({length:q.version},(_,i)=>root+prefix+(i+1)+'.json'))
+  while(get(root+prefix+version+'.json')!=null){
+    const item=load(prefix+version+'.json')
+    check(item?.author_id===id && item.project==='proj-default' && item.inquiry===research.call &&
+      item.selection===base.call && item.previous===previous && item.version===version &&
+      /^[0-9]{6,}$/.test(item.call) && list(item.pages) && item.pages.every(p=>p.selected_by===item.call),
+      'unbound supplementary selection')
+    pages.push(...item.pages)
+    previous=item.call
+    version++
+  }
+  return {pages,selection:base.call,previous,version,path:prefix+version+'.json'}
+}
+function searchReceipt(path){
+  const s=world(path,'search')
+  check(s.kind==='web_search' && s.project==='proj-default' && s.inquiry===research.call &&
+    research.queries.includes(s.query),'unbound search')
+  return s
+}
+if(phase==='select'||phase==='supplement'){
+  check(!local && (!q.feedback || revision && feedback.project==='proj-default'),'wrong selection scope')
+  const extra=phase==='supplement' && selectionState()
+  if(extra) check(q.selection===extra.selection && q.previous===extra.previous && q.version===extra.version,'selection changed')
   const hits=new Map()
   for(const path of q.searches){
-    const s=world(path,'search')
-    check(s.kind==='web_search'&&s.inquiry===research.call&&research.queries.includes(s.query),'unbound search')
+    const s=searchReceipt(path)
     for(const hit of s.hits) hits.set(hit.title,{...hit,source:path})
+  }
+  if(extra){
+    for(const page of extra.pages) hits.delete(page.title)
+    check(hits.size,'no unused search hits')
+    if(!call) return ask('部分已选页面不可用。只从尚未使用的真实命中中补选相关标题，按优先级返回 JSON {"titles":["..."]}，可选多个。',
+      {question:research.question,hits:[...hits.keys()]})
+    check(list(a?.titles) && a.titles.every(t=>text(t) && hits.has(t)),'invalid supplementary selection')
+    const pages=[...new Set(a.titles)].map(t=>({...hits.get(t),selected_by:call}))
+    put(extra.path,{author_id:id,project:'proj-default',inquiry:research.call,selection:extra.selection,
+      previous:extra.previous,version:extra.version,pages,call})
+    return finish('sources_supplemented')
   }
   if(!a) return ask('选择与问题直接相关的真实命中词条，按优先级排序。尽量选 8 到 10 个，不足则只用实际命中。原样复制标题，返回 {"titles":["..."]}。',{research,hits:[...hits.keys()]})
   const pages=[...new Set(a.titles)].filter(t=>hits.has(t)).map(t=>hits.get(t))
@@ -148,11 +193,16 @@ if(['create','evolve','feedback'].includes(phase)){
       }
     }else{
     check(list(q.sources,first?3:1),'not enough sources')
-    const pages=load(rel('selection')).pages
+    const {pages,selection}=selectionState()
     sources=q.sources.map(path=>{
       const d=world(path,'search')
-      check(d.kind==='web_page' && d.status===200 && text(d.quote) && research.queries.includes(d.query) && /^https:\/\//.test(d.url) &&
-        pages.some(p=>p.title===d.title && world(p.source,'search').sha256===d.query_sha256),'insufficient evidence')
+      const page=pages.find(p=>p.title===d.title)
+      check(d.kind==='web_page' && d.project==='proj-default' && d.selection===selection && page &&
+        (d.selected_by??selection)===(page.selected_by??selection) && d.status===200 && text(d.quote) &&
+        /^https:\/\//.test(d.url),'insufficient evidence')
+      const search=searchReceipt(page.source)
+      check(search.query===d.query && search.sha256===d.query_sha256 &&
+        search.hits.some(hit=>hit.title===d.title),'unbound selected page')
       return {title:d.title,url:d.url,quote:d.quote,sha256:d.sha256,source:path}
     })
     check(new Set(sources.map(s=>s.url)).size===sources.length,'duplicate sources')

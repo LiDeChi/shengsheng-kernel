@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from jsonschema import Draft202012Validator, ValidationError, validators
+from bridges.desk_protocol import enabled
 
 from .body import KERNEL, require
 
@@ -45,6 +46,12 @@ def validate(assembly, params):
 class Rules:
     def __init__(self, body, events):
         self.body, self.events = body, events
+        if body.exists(HEAD):
+            self._access(self.load(self.head(KERNEL), KERNEL)[1])
+
+    def _access(self, params):
+        # The single writer changes the active revision under the same lock as signal dispatch.
+        self.body.notes_allowed = enabled(params.get("channels", {}).get("memory", {}))
 
     def head(self, actor):
         return self.body.read(HEAD, actor).decode().strip()
@@ -61,6 +68,7 @@ class Rules:
         for name, value in (("assembly", assembly), ("params", params)):
             self.body.write_json(f"rules/versions/{version}/{name}.json", value, KERNEL)
         self.body.write(HEAD, version.encode(), KERNEL)
+        self._access(params)
         self.events.append("rule_change", {"version": version, "prev": prev}, actor)
         return version
 
@@ -72,6 +80,8 @@ class Rules:
         """Point HEAD back at an existing version. Versions are never deleted."""
         require(self.body.exists(f"rules/versions/{version}/assembly.json"), f"no rule version {version}")
         current = self.head(actor)
+        params = self.load(version, KERNEL)[1]
         self.body.write(HEAD, version.encode(), KERNEL)
+        self._access(params)
         self.events.append("rule_rollback", {"from": current, "to": version, "reason": reason}, actor)
         return version

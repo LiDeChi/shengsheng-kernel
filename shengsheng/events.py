@@ -41,8 +41,9 @@ class EventLog:
     def verify(self, actor):
         return self.verified(actor) is not None
 
-    def responses(self, actor, *, quiet_only=False):
-        for event in self.verified(actor) or ():
+    def responses(self, actor, *, quiet_only=False, newest=False):
+        events = self.verified(actor) or ()
+        for event in reversed(events) if newest else events:
             data = event["data"]
             if event["type"] != "model_response" or quiet_only and not data.get("quiet"):
                 continue

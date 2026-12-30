@@ -224,11 +224,17 @@ def restore_undo(desk, events, head):
 def plan_control(body, desk, channels, version):
     """Project panel events onto UI state and return one optional rule edit."""
     action, value = body.get("action"), body.get("value")
+    def expire(channel, after):
+        if after == "off" and channel in ("share","component","memory"):
+            desk.pop("reading", None)
+            if channel != "memory":
+                desk["signals"] = []
     if action == "capture":
         key = body.get("channel")
         require(key in channels and value in ("on", "off"))
         before = channels[key]["capture"]
         if before != value:
+            expire(key,value)
             return dict(channel=key, before=before, after=value)
     elif action == "undo":
         entry = desk["undo"].pop() if desk["undo"] else None
@@ -238,6 +244,7 @@ def plan_control(body, desk, channels, version):
             if item["version"] == int(entry["adopted"]):
                 item["status"] = "已撤销"
                 break
+        expire(entry["channel"],entry["before"])
         return dict(channel=entry["channel"], after=entry["before"],
                     checkout=entry["previous"] if version == entry["adopted"] else None)
     elif action in ("pause", "resume"):
@@ -245,8 +252,7 @@ def plan_control(body, desk, channels, version):
     elif action == "share":
         require(body.get("projectId") == "proj-default" and value in ("on", "off"))
         desk["share"] = value == "on"
-        if not desk["share"]:
-            desk["signals"] = []
+        expire("share",value)
     elif action in ("approve", "reject"):
         raise RelationshipError(409, "STALE_PROPOSAL")
     else:

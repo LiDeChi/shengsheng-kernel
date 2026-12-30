@@ -11,9 +11,8 @@ _ROOT = "desk/relationship"
 
 def _path(project, subject=None):
     require(isinstance(project, str) and project not in ("all", ".", "..") and re.fullmatch(r"[\w.-]{1,120}", project))
-    if subject is not None:
-        return f"{_ROOT}/notes/{sha256(canonical([project,subject]))}.json"
-    return f"{_ROOT}/{sha256(project.encode())}.json"
+    key = "notes/" + sha256(canonical([project,subject])) if subject is not None else sha256(project.encode())
+    return f"{_ROOT}/{key}.json"
 
 
 def _load(body, project, subject=None):
@@ -81,14 +80,10 @@ def decision(body, project, revision):
 
 def remember(body, project, revision, call_id, decision):
     record = _load(body, project)
-    if not active(record["state"], revision):
+    if not active(record["state"], revision) or call_id in record.get("calls", ()):
         return False
     require(isinstance(decision, dict) and isinstance(call_id, str) and call_id)
-    # Calls may be retried out of order. Keep only their IDs and the latest judgment.
-    calls = record.setdefault("calls", [])
-    if call_id in calls:
-        return False
-    calls.append(call_id)
+    record.setdefault("calls", []).append(call_id)
     record["decision"] = decision
     body.write_json(_path(project), record, "desk")
     return True

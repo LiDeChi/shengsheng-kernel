@@ -2,6 +2,7 @@
 from collections import Counter
 from copy import deepcopy
 import json
+from hashlib import sha256
 from itertools import islice
 
 
@@ -65,7 +66,8 @@ def overview(*, now, budget, usage, sources, plan, effects, prior, sample):
         page = dict(files=sources[start:start+20], total=len(sources))
     elif isinstance(name,str) and name in sources:
         item = sample(name)
-        page = dict(source=name, sha256=item[0], chars=len(item[1]), text=item[1][start:start+1800])
+        text = item.decode(errors="replace")
+        page = dict(source=name, sha256=sha256(item).hexdigest(), chars=len(text), text=text[start:start+1800])
     else:
         page = dict(unavailable=True)
     summary = []

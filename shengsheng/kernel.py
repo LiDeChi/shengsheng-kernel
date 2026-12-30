@@ -5,11 +5,11 @@ import os
 import re
 import threading
 import uuid
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 
 from bridges import runtime_profile
-from bridges.desk_protocol import enabled
 from bridges.inference import prepare, usage
 from .assembler import LiveView, OBSERVATION, PRIVATE, PROFILE, SCRIPT, assemble, author_selection, context_hash
 from . import relationship
@@ -204,10 +204,12 @@ class Kernel:
         self.body.path(path).unlink()
         return event
 
-    def preempt(self):
+    def preempt(self, reason="interrupted"):
         active, self.active = self.active, None
         if active and active[1]:
             active[1]()
+        if active and "claim" in active[0]:
+            self.events.append("wake_cancelled", dict(claim=active[0]["claim"], reason=reason), KERNEL)
 
     def _infer(self, messages, tools, reason, snapshot, *, model=None):
         model = model or self.model
@@ -273,7 +275,7 @@ class Kernel:
 
     def _install(self, name, kind, **fields):
         triggers = self.body.read_json(TRIGGERS, KERNEL)
-        new = dict(id=name, kind=kind, origin="self", enabled=True, **fields)
+        new = dict(id=name, kind=kind, origin="self", enabled=True, automatic=False) | fields
         self.set_triggers([t for t in triggers if t["id"] != name] + [new], KERNEL)
 
     def _checked(self, action, author_id=None, project=None):
@@ -282,7 +284,8 @@ class Kernel:
         require(isinstance(name,str) and re.fullmatch("[a-zA-Z0-9_-]{1,32}",name), "invalid timer", ValueError)
         require(seconds is None or type(seconds) is int and 0 <= seconds <= 86400, "invalid delay", ValueError)
         for path, text in action.get("writes", {}).items():
-            self.body.material(path, project)
+            key = self.body.material(path, project)
+            require(not project or not re.match(r"index/[^/]+/(world\.json|facts)(/|$)", key), "world projection")
             require(author_id is None or path.startswith(f"data/authors/{author_id}/"), "wrong author")
             script = path in ("data/on_signal.js", SCRIPT, relationship.POLICY) or path.endswith(".js") and path.startswith(("data/assembly/", "data/authors/"))
             require(isinstance(text, str) and (not script or len(text.encode())<=4096), "invalid body text", ValueError)
@@ -290,24 +293,23 @@ class Kernel:
 
     def _evolve(self, action, actor=MIND, project=None, receipt=None):
         suffix = "" if not project or project == DEFAULT_PROJECT else ":" + project
+        effects = receipt if receipt is not None else {"written":{}}
         for path, text in self._checked(action, project=project).get("writes", {}).items():
             target = self.body.material(path, project, writing=True) if project else path
             self.body.write(target, text.encode(), actor)
-            if receipt is not None:
-                receipt["written"][path] = sha256(text.encode())
+            effects["written"][path] = sha256(text.encode())
             if path == "data/on_signal.js":
                 self._install("on_signal" + suffix, "on_signal", project=project or DEFAULT_PROJECT)
         if (seconds := action.get("next_timer_s")) is not None:
             timer = "self_timer" + suffix + (f'/{action["timer_id"]}' if "timer_id" in action else "")
-            due = self.body.clock() + seconds
+            due = self.body.clock() + max(1, seconds)
             self._install(timer, "once", due=due, project=project, automatic=True)
-            if receipt is not None:
-                receipt.update(timer=timer, due=due, enabled=bool(self.grant))
+            effects.update(timer=timer, due=due, enabled=bool(self.grant))
         expected = action.get("expectation") if actor == MIND else None
         if isinstance(expected, dict) and all(isinstance(expected.get(k), str) for k in ("target", "expected_signal")):
             self.events.append("expectation", dict(target=expected["target"], expected_signal=expected["expected_signal"]), MIND)
 
-    def on_signal(self, signal, *, queue=True):
+    def on_signal(self, signal, *, queue=True, stream=None):
         self.signal_intercepted = self.signal_wake = False
         project = signal.get("project") or DEFAULT_PROJECT
         if not self.evolve or self.grant is False or not any(t["kind"] == "on_signal" and t.get("enabled", True) and (t.get("project") or DEFAULT_PROJECT) == project
@@ -318,18 +320,24 @@ class Kernel:
         try:
             code = self.body.read(path, MIND).decode()
             key = "wake/signal.json" if project == DEFAULT_PROJECT else f"wake/signals/{project}.json"
-            state = self.body.read_json(key, KERNEL)
+            state = self.body.read_json(key, KERNEL) if stream is None else stream.get("reading")
             result = run_signal_script(code, signal, state, lambda p: self.body.read(self.body.material(p, project), MIND, scoped=True), body=self.body)
             require(type(result.get("wake",False)) is bool, "invalid signal scheduling result")
-            self._evolve(result, "sandbox", project)
-            self.signal_wake = result.get("wake", False)
-            if self.signal_wake and queue:
-                self.body.append("wake/signals.jsonl", canonical(signal) + b"\n", KERNEL)
-            self.body.write_json(key, result.get("state", state), KERNEL)
-            if "data/emit.txt" in result.get("writes", {}) and not relationship.quiet(self.body, signal.get("project")):
-                return self._deliver(f"signal-{self.body.ledger_seq}", result["writes"]["data/emit.txt"])
+            # Anonymous cross-shell readings are shared for live display only.
+            # They do not authorize a durable rule, note, timer or model request.
+            if stream is not None:
+                stream["reading"] = result.get("state", state)
+            else:
+                self._evolve(result, "sandbox", project)
+                self.body.write_json(key, result.get("state", state), KERNEL)
+                self.signal_wake = result.get("wake", False)
+                if self.signal_wake and queue:
+                    self.body.append("wake/signals.jsonl", canonical(signal) + b"\n", KERNEL)
+            if (text := result.get("writes", {}).get("data/emit.txt")) is not None and not relationship.quiet(self.body, project):
+                return self._deliver(f"signal-{self.body.ledger_seq}", text)
         except Exception as exc:
-            self.pain("sandbox_fault", "data/on_signal.js", exc, project=project)
+            self.signal_intercepted = False
+            self.pain("sandbox_fault", "data/on_signal.js", exc if stream is None else type(exc).__name__, project=project)
 
     def _deliver(self, key, text):
         path = f"outbox/{key}.txt"
@@ -363,7 +371,7 @@ class Kernel:
     def disable_autonomous(self):
         self.body.write_json(AUTHORITY, False, KERNEL)
         self.grant = False
-        self.preempt()
+        self.preempt("veto")
 
     def say(self, text):
         """A user message is a file dropped in the inbox. Nothing wakes until the next tick."""
@@ -383,9 +391,9 @@ class Kernel:
             triggers, actor = [dict(t, origin="self", automatic=True) for t in triggers], KERNEL
         self.body.write_json(TRIGGERS, triggers, actor)
 
-    def tick(self):
+    def tick(self, stopped=None):
         with self.lock:
-            if not self.active:
+            if not self.active and not (stopped and stopped.is_set()):
                 return self._tick()
 
     def _tick(self):
@@ -395,15 +403,15 @@ class Kernel:
         now, auto = self.body.clock(), self.evolve and self.grant
         state = self.body.read_json(WAKE_STATE, KERNEL, dict(timers={},files={},inbox=[]))
         if ticket := state.pop("claim", None):
-            if not self._recover(ticket):
+            if not auto or not self._recover(ticket):
                 self.disable_autonomous()
                 self.events.append("recovery_blocked", dict(claim=ticket), KERNEL)
             return self.body.write_json(WAKE_STATE, state, KERNEL)
         before, timers = canonical(state), state["timers"]
         ready, held, dirty = [], [], {}
         triggers = {t["id"]:t for t in self.body.read_json(TRIGGERS,KERNEL,[]) if t.get("enabled",True) and
-                    (auto or t["kind"]=="inbox" or self.grant is None and not t.get("automatic") and t["kind"]!="on_signal")}
-        pending = [r for r in state.get("pending",[]) if r["trigger"] in triggers]
+                    (auto or t["kind"]=="inbox" or self.grant is None and not t.get("automatic",t.get("origin")=="self") and t["kind"]!="on_signal")}
+        pending = [r for r in state.get("pending",[]) if r["trigger"] in triggers and "component" not in r.get("signal",{})]
         if auto and not state.get("started") and not relationship.quiet(self.body) and not self._fuse() and now >= state.get("retry_at",0):
             state["started"] = auto
             ready.append(dict(kind="initial",trigger=auto,project=DEFAULT_PROJECT))
@@ -412,7 +420,7 @@ class Kernel:
             handlers = {t.get("project", DEFAULT_PROJECT):k for k,t in triggers.items() if t["kind"]=="on_signal"}
             for signal in map(json.loads,rows[state.get("signal_seq",0):]):
                 project = signal.get("project") or DEFAULT_PROJECT
-                if project in handlers:
+                if project in handlers and "component" not in signal:
                     pending.append(dict(trigger=handlers[project],kind="signal",signal=signal,project=project))
             state["signal_seq"] = len(rows)
         for key,t in triggers.items():
@@ -443,6 +451,7 @@ class Kernel:
                 if project:
                     mark["project"] = project
                 if auto:
+                    self.body.write_json(WAKE_STATE, dict(state, claim=uuid.uuid4().hex, pending=ready+pending), KERNEL)
                     self.on_signal(mark,queue=False)
                 handled = auto and self.signal_intercepted
                 if self.signal_wake if handled else t.get("wake",True):
@@ -469,9 +478,8 @@ class Kernel:
         if blocked:
             return
         call = self._wake(batch)
-        if state.pop("claim",None):
-            if call is None:
-                self.disable_autonomous()
+        if state.pop("claim",None) and call is None:
+            self.disable_autonomous()
         elif call:
             state["pending"] = remaining + held
             for k in ("retry_at","failures") if remaining else ("retry_at","failures","batch_limit"):
@@ -485,45 +493,44 @@ class Kernel:
         return call
 
     def _recover(self, ticket):
-        """Confirm a completed side effect, never perform it on the recovery path."""
-        call = next((c for c in self.events.responses(KERNEL) if c["trigger"]["reasons"]
-                     and c["trigger"]["reasons"][0].get("claim") == ticket), None)
-        if not call:
-            return False
-        project, key = call["trigger"]["scope"], call["call_id"]
-        seen = {e["data"]["index"] for e in self.events.read(KERNEL) if e["type"]=="action_result" and e["data"]["call_id"]==key}
-        receipt = self.body.read_json("wake/last-effect.json", KERNEL, {})
-        for i, action in enumerate(call["actions"]):
-            if i in seen:
-                continue
-            if (receipt.get("call_id"), receipt.get("index")) != (key, i) or "error" in receipt:
-                return False
-            try:
-                wanted = {p:sha256(s.encode()) for p,s in self._checked(action, project=project).get("writes",{}).items()}
-                if wanted != receipt["written"] or any(sha256(self.body.read(self.body.material(p,project), KERNEL)) != d for p,d in wanted.items()):
-                    return False
-                if "timer" in receipt and not any(t["id"] == receipt["timer"] and t.get("due") == receipt["due"] for t in self.body.read_json(TRIGGERS,KERNEL)):
-                    return False
-            except (BodyError, ValueError, KeyError, OSError):
-                return False
-            self.events.append("action_result",dict(receipt, recovered=True),KERNEL)
-        return True
+        """Only restore an authenticated local answer and the single missing receipt."""
+        with suppress(BodyError, ValueError, KeyError, TypeError, OSError, StopIteration):
+            call = next(c for c in self.events.responses(KERNEL) if "actions" in c and c["trigger"]["reasons"][0].get("claim") == ticket)
+            project, key = call["trigger"]["scope"], call["call_id"]
+            target = f"outbox/{key}.txt"
+            response = self.body.read(target, KERNEL) if self.body.exists(target) else self.body.blob_get(call["response"], KERNEL)
+            require(sha256(response) == call["response"], "response changed")
+            if not self.body.exists(target):
+                self.body.write(target, response, KERNEL)
+            seen = {e["data"]["index"] for e in self.events.read(KERNEL) if e["type"]=="action_result" and e["data"]["call_id"]==key}
+            if missing := set(range(len(call["actions"]))) - seen:
+                index, = missing
+                receipt = self.body.read_json("wake/last-effect.json", KERNEL)
+                require((receipt["call_id"],receipt["index"]) == (key,index) and "error" not in receipt, "uncertain effect")
+                action = self._checked(call["actions"][index], project=project)
+                require({p:sha256(s.encode()) for p,s in action.get("writes",{}).items()} == receipt["written"], "different effect")
+                for name,digest in receipt["written"].items():
+                    require(sha256(self.body.read(self.body.material(name, project), KERNEL)) == digest, "target changed")
+                if "timer" in receipt:
+                    timers = {t["id"]:t.get("due") for t in self.body.read_json(TRIGGERS,KERNEL) if t.get("enabled",True)}
+                    require(timers[receipt["timer"]] == receipt["due"], "timer changed")
+                self.events.append("action_result",dict(receipt, recovered=True),KERNEL)
+            return True
 
     def _profile(self, view):
         scope, log = view.scope, self.events.verified(KERNEL)
         require(log is not None, "corrupt history")
-        prior = next((c for c in reversed(list(self.events.responses(KERNEL))) if "actions" in c and c["trigger"].get("scope")==scope), {})
+        prior = next((c for c in self.events.responses(KERNEL, newest=True) if "actions" in c and c["trigger"].get("scope")==scope), {})
         effects = [e["data"] for e in log if e["type"]=="action_result" and e["data"]["call_id"]==prior.get("call_id")]
         project = "data/" if scope == DEFAULT_PROJECT else f"data/projects/{scope}/"
         names = {"data/" + p[len(project):] for p in self.body.glob(project + "**/*")} | TEMPLATES
         names.update(p for p in self.body.glob("index/**/*") if view.note_allowed(p))
         sources = sorted(name for name,_ in self.body.visible(names, scope))
-        def sample(path):
-            text = view.file(path).decode(errors="replace")
-            return view.files[path], text
         last = None if not prior else dict(call_id=prior["call_id"], script=prior["script_sha256"], response=prior["response"])
+        if last and view.memory:
+            last["public"] = next(e["data"]["text"][:240] for e in log if e["type"]=="model_response" and e["data"]["call_id"]==last["call_id"])
         info = runtime_profile.overview(now=self.body.clock(), sources=sources, plan=prior.get("actions",[]),
-                                        effects=effects, prior=last, sample=sample, **self._fuse(report=True))
+                                        effects=effects, prior=last, sample=view.file, **self._fuse(report=True))
         view.files[PROFILE] = self.body.blob_put(canonical(info), KERNEL)
 
     def _fuse(self, report=False):
@@ -575,7 +582,7 @@ class Kernel:
             self._seed(SCRIPT)
             rules = self.rules.load(version, KERNEL)
             if "claim" in reason:
-                view.memory = enabled(rules[1].get("channels",{}).get("memory",{}))
+                view.memory = self.body.notes_allowed
                 self._profile(view)
             tools = offered_tools(view)
             messages, segments = assemble(*rules, view, tools)

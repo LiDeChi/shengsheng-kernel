@@ -74,10 +74,9 @@ def json_rows(data, upto=None):
 
 
 def count_lines(path):
-    if not path.exists():
-        return 0
-    with path.open("rb") as stream:
+    with suppress(FileNotFoundError), path.open("rb") as stream:
         return sum(1 for _ in stream)
+    return 0
 
 
 class Body:
@@ -152,6 +151,7 @@ class Body:
             return rel  # The trusted host still binds world projections and author writes itself.
         require(re.fullmatch(r"[\w.-]{1,120}", project) and project not in (".", "..", "all"), "invalid project")
         require(not rel.endswith(".tmp"), "temporary path")
+        require(not rel.startswith("index/") or getattr(self,"notes_allowed",False), "memory disabled")
         if rel.startswith("index/") and rel.count("/") == 1 and project != DEFAULT_PROJECT:
             return self.script_path(f"index/{project}/{rel[6:]}")
         if rel.startswith(f"index/{project}/") or rel.startswith("index/") and rel.count("/") == 1:
