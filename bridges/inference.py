@@ -15,11 +15,13 @@ def usage(row):
     return {key: row[key] for key in ("prompt_tokens", "completion_tokens")}
 
 
-def prepare(model, messages, tools, *, paired, delegate, dialogue, record, read, evolve):
+def prepare(model, messages, tools, *, paired, delegate, dialogue, record, read, evolve, autonomous=False):
     """Give the host a blocking result function and an optional cancellation handle."""
     run = getattr(model, "run", None)
+    options = {"autonomous": True} if autonomous and getattr(model, "supports_wake_context", False) else {}
     if run and (paired or not getattr(model, "cli", False)) and not delegate:
-        options = {"dialogue": True} if dialogue else {}
+        if dialogue:
+            options["dialogue"] = True
         operation = run(messages, tools, read=read, evolve=evolve, record=record, **options)
         future = asyncio.run_coroutine_threadsafe(operation, _loop())
         return future.result, future.cancel
@@ -27,7 +29,7 @@ def prepare(model, messages, tools, *, paired, delegate, dialogue, record, read,
     def complete():
         if delegate:
             record(dict(phase="request", request=dict(messages=messages, tools=tools)))
-        result = model.complete(messages, tools) if tools else model.complete(messages)
+        result = model.complete(messages, tools, **options) if tools else model.complete(messages, **options)
         if delegate:
             record(dict(phase="response", **usage(result)))
         return result

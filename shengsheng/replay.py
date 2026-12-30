@@ -54,7 +54,8 @@ def replay_call(kernel, call_id, receipts=None, pending=None):
         segments == manifest["segments"] and context_hash(derived) == manifest["context_hash"]
         and (manifest.get("script_sha256", view.files.get(SCRIPT)) == view.script_sha256)
         and manifest.get("assembly_timed_out", timeout) == timeout and tools == manifest.get("tools")
-        and (not driver or body.blob_get(driver, ACTOR).decode() == codex_prompt(derived, tools))
+        and (not driver or body.blob_get(driver, ACTOR).decode() ==
+             codex_prompt(derived, tools, autonomous=manifest.get("autonomous", False)))
         and all(_verify_request(body, name, receipts) for name in steps))
     return dict(call_id=call_id, rules_version=manifest["rules_version"], messages=derived,
                 stored_ok=context_hash(stored) == manifest["context_hash"], derived_ok=bool(valid))

@@ -46,6 +46,7 @@ MAIN_MODEL = "gpt-6.3-astra"
 class CodexModel:
     cli = True
     supports_continuity = True
+    supports_wake_context = True
 
     def __init__(self, model=None):
         self.name = model or os.environ.get("SHENGSHENG_CODEX_MODEL") or MAIN_MODEL
@@ -73,8 +74,8 @@ class CodexModel:
         with TemporaryDirectory() as cwd:
             self._sync(cwd)
 
-    def complete(self, messages, tools=None):
-        prompt = codex_prompt(messages, tools)
+    def complete(self, messages, tools=None, *, autonomous=False):
+        prompt = codex_prompt(messages, tools, autonomous=autonomous)
         self.check_login()
         with TemporaryDirectory() as cwd:
             return self._sync(cwd, [tool["function"]["name"] for tool in tools or []], prompt)
@@ -95,7 +96,7 @@ class CodexModel:
         return _result(process.returncode, stdout.decode(), stderr.decode(), names, prompt)
 
     async def run(self, messages, tools=None, **kwargs):
-        prompt = codex_prompt(messages, tools)
+        prompt = codex_prompt(messages, tools, autonomous=kwargs.get("autonomous", False))
         with TemporaryDirectory() as cwd:
             await self._async_run(cwd)
             return await self._async_run(cwd, [tool["function"]["name"] for tool in tools or []], prompt,

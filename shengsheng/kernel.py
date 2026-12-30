@@ -251,7 +251,8 @@ class Kernel:
             if digest := snapshot["files"].get(OBSERVATION):
                 self.body.write(OBSERVATION, self.body.blob_get(digest, KERNEL), KERNEL)
             wait, flight[1] = prepare(model, messages, tools, paired=self.paired, delegate=snapshot.get("role") == "delegate",
-                                      dialogue=relationship.DIALOGUE in snapshot["files"], record=partial(guarded,record),
+                                      autonomous=snapshot.get("autonomous", False), dialogue=relationship.DIALOGUE in snapshot["files"],
+                                      record=partial(guarded,record),
                                       read=partial(guarded,read) if permitted else None, evolve=partial(guarded,stage) if permitted else None)
             self.lock.release()
             try:
@@ -591,7 +592,7 @@ class Kernel:
             return None
         if view.assembly_fault:
             self.pain("sandbox_fault", SCRIPT, view.assembly_fault, project=view.scope if private is None else None)
-        record = dict(trigger=trigger, log_seq=view.log_seq, ledger_seq=view.ledger_seq, files=view.files,
+        record = dict(trigger=trigger, log_seq=view.log_seq, ledger_seq=view.ledger_seq, files=view.files, autonomous=PROFILE in view.files,
                       rules_version=version, segments=segments, context_hash=context_hash(messages), tools=tools,
                       script_sha256=view.script_sha256, accounting_version=view.accounting_version, note_paths=view.note_paths,
                       script_output=view.script_output, step_runs=view.step_runs, assembly_fault=view.assembly_fault,
