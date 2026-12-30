@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>两指 · 隔一针</title>
+<script src="/pangye-design.js"></script>
+<script>document.head.insertAdjacentHTML('afterbegin',LightnessDesign.getIframeStylesheet())</script>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f7f5ee url(/assets/paper/cotton-tile-512.png) repeat 0 0/256px;background-blend-mode:multiply;color:#35372f;font:15px/1.7 "Songti SC",serif}
+main{width:min(1200px,94%);margin:auto}header,form,nav{display:flex;align-items:center;gap:18px}header{justify-content:space-between;padding:15px 0}
+h1{font-size:19px;letter-spacing:.18em;margin:0}button,input{border:none;background:none;color:inherit;font:inherit}button,summary{cursor:pointer}button:hover,summary:hover{color:#944631}
+iframe{display:block;border:0;width:100%;height:clamp(610px,76vh,840px);border-radius:3px}
+#back{display:none}body.focus main{width:100%}body.focus iframe{height:100dvh}
+body.focus #authorPaper,body.focus header,body.focus footer{display:none}body.focus #back{display:block;position:fixed;left:10px;top:8px;background:#fff9;z-index:2;border-radius:30px}
+footer{width:min(710px,100%);margin:23px auto 44px}form{border-bottom:1px solid #7775;padding-bottom:6px}input[type=text]{min-width:0;flex:1}#answer{white-space:pre-line}
+small,label{color:#646760;font:13px/2 system-ui}nav button{font-size:14px}#note{padding-top:8px}
+@media(max-width:600px){header{gap:6px}nav{gap:6px}nav button{font-size:13px}h1{font-size:15px}main{width:96%}footer{padding:0 10px}iframe{height:78dvh}}
+#authorPaper {padding:8px 10px 14px}
+@media(min-width:901px){
+  body:not(.focus) main{display:grid;grid-template-columns:minmax(240px, 1fr) minmax(600px,2.6fr);gap:0 24px}
+  header {grid-column:1/-1}
+  #authorPaper{margin-top:5vh}
+  #authorPaper .needle-study .trials{grid-template-columns:1fr;gap:22px;margin:26px 0}
+  #authorPaper summary{font-size:17px;color:#354840}
+  #authorPaper p{font-size:15px;color:#645e55;line-height:1.85}
+  footer{grid-column:2}
+}
+</style></head>
+<body><main>
+<header><h1>两指 · 隔一针</h1><nav><button id="enter">专注体验 ↗</button></nav></header>
+<div id="authorPaper"></div>
+
+<button id="back">← 返回</button>
+<iframe id="piece" title="两指的木帘试验" sandbox="allow-scripts" src="/fragment.html"></iframe>
+<footer>
+<form id="askform"><span>生生</span><input type="text" id="words" required maxlength="1200" autocomplete="off" placeholder="刚才那一拍，你想问什么？"><button>发送</button></form>
+<div id="note"><label><input type="checkbox" id="share"> 带上最近的试验动作</label>　<small>发送将使用 Codex 订阅。只收文字，可手动附图。</small>
+<input id="picture" type="file" accept="image/jpeg,image/png" hidden><button id="pick">附图</button></div>
+<div id="answer" role="status"></div>
+</footer>
+</main><script src="/author-paper.js"></script><script src="/experience/bridge.js"></script></body></html>

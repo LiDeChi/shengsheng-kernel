@@ -1,5 +1,7 @@
 """The body: a directory that holds all of the agent's state. Every read and write is metered."""
 
+import fcntl
+import struct
 import hashlib
 import json
 import os
@@ -12,7 +14,6 @@ from .contracts import ACTOR_DEFAULT_ORIGIN, ORIGINS, PROTECTED_DIRS
 LEDGER = "ledger/costs.jsonl"
 DESIGNER = "designer"
 KERNEL = "kernel"
-READ_ONLY = ("meta/",)
 IMMUTABLE = ("rules/versions/", "blobs/", "calls/")
 
 
@@ -21,9 +22,8 @@ class BodyError(Exception):
 
 
 def resolve_origin(actor, origin):
-    if origin is None:
-        return ACTOR_DEFAULT_ORIGIN.get(actor, "self")
-    if origin not in ORIGINS or (actor in ("mind", "sandbox") and origin == "human"):
+    origin = ACTOR_DEFAULT_ORIGIN.get(actor, "self") if origin is None else origin
+    if origin not in ORIGINS or (origin == "human" and actor not in ("user", DESIGNER, KERNEL)):
         raise BodyError(f"invalid origin for {actor}: {origin}")
     return origin
 
@@ -36,26 +36,57 @@ def canonical(obj):
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+HOT_MAX_BYTES, HOT_MAX_ITEMS = 16384, 16
+RING_MAPS = frozenset({"decisions", "cooldowns", "away", "unknown", "pins", "assets", "granularityByStage"})
+
+
+def cap_hot_json(obj, limit=HOT_MAX_BYTES, window=HOT_MAX_ITEMS):
+    """Enforce bounded ring windows (<=16 pointers) and UTF-8 byte ceiling (<=16KB) without breaking JSON."""
+    def trim(v, k=None):
+        if isinstance(v, list): return [trim(x) for x in (v[:window] if k == "saved" else v[-window:])]
+        if isinstance(v, dict): return {x: trim(v[x], x) for x in (list(v)[-window:] if k in RING_MAPS or all(i.startswith(("p:", ":")) for i in v) else v)}
+        return v[:chars] if isinstance(v, str) else v
+    chars = limit
+    while len(canonical(data := trim(obj))) > limit:
+        if window > 1: window -= 1
+        elif chars > 1: chars //= 2
+        else: raise BodyError("hot index keys exceed budget")
+    return data
+
+
+def json_rows(data, upto=None):
+    # Both append-only journals use contiguous, one-based sequence numbers.
+    rows = [json.loads(line) for line in data.split(b"\n", -1 if upto is None else upto)[:upto] if line]
+    return rows if upto is None else [row for row in rows if row["seq"] <= upto]
+
+
 def count_lines(path):
     if not path.exists():
         return 0
-    with path.open("rb") as f:
-        return sum(1 for _ in f)
+    with path.open("rb") as stream:
+        return sum(1 for _ in stream)
 
 
 class Body:
-    def __init__(self, root, clock=time.time):
+    def __init__(self, root, clock=None, exclusive=False):
         self.root = Path(root).resolve()
-        self.clock = clock
+        self.clock = clock or time.time
         self.root.mkdir(parents=True, exist_ok=True)
+        if exclusive or (self.root / ".writer.lock").exists():
+            self.writer = self.path(".writer.lock").open("ab")
+            try:
+                fcntl.flock(self.writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                self.writer.close()
+                raise
         for tmp in self.root.rglob("*.tmp"):
             if tmp.is_file() or tmp.is_symlink():
                 tmp.unlink(missing_ok=True)
-        self._ledger_seq = count_lines(self.root / LEDGER)
+        self.ledger_seq = count_lines(self.root / LEDGER)
 
     def path(self, rel):
         p = (self.root / rel).resolve()
-        if p != self.root and self.root not in p.parents:
+        if not p.is_relative_to(self.root):
             raise BodyError(f"path escapes body: {rel}")
         return p
 
@@ -66,18 +97,15 @@ class Body:
     def meter(self, actor, op, rel, nbytes, origin=None, started=None, **extra):
         """Append one cost row. The ledger itself is not metered, so metering cannot loop."""
         origin = resolve_origin(actor, origin)
-        row = {"seq": self._ledger_seq + 1, "ts": self.clock(), "actor": actor, "origin": origin,
+        row = {"seq": self.ledger_seq + 1, "ts": self.clock(), "actor": actor, "origin": origin,
                "op": op, "path": rel, "bytes": nbytes, "prompt_tokens": 0, "completion_tokens": 0}
         row.update(extra)
         if started is not None:
             wall, cpu = self.timer()
             row["wall_ms"] = (wall - started[0]) / 1_000_000
             row["cpu_ms"] = (cpu - started[1]) / 1_000_000
-        p = self.path(LEDGER)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with p.open("ab") as f:
-            f.write(canonical(row) + b"\n")
-        self._ledger_seq += 1
+        self._append(self.path(LEDGER), canonical(row) + b"\n")
+        self.ledger_seq += 1
         return row
 
     def window(self, window_s, op=None):
@@ -86,19 +114,19 @@ class Body:
         return [r for r in self.ledger_rows() if now - window_s < r["ts"] <= now
                 and (op is None or r["op"] == op)]
 
-    @property
-    def ledger_seq(self):
-        return self._ledger_seq
-
     def ledger_rows(self, upto=None):
         p = self.path(LEDGER)
-        if not p.exists():
-            return []
-        rows = [json.loads(line) for line in p.read_bytes().splitlines() if line]
-        return rows if upto is None else [r for r in rows if r["seq"] <= upto]
+        return json_rows(p.read_bytes(), upto) if p.exists() else []
 
     def exists(self, rel):
         return self.path(rel).is_file()
+
+    def script_path(self, rel):
+        """Audit blobs, driver requests and the user's relationship are host-only."""
+        name = self.path(rel).relative_to(self.root).as_posix()
+        if name.casefold().startswith(("desk/relationship/", "calls/", "blobs/")):
+            raise BodyError("private record")
+        return name
 
     def read(self, rel, actor, origin=None):
         origin = resolve_origin(actor, origin)
@@ -106,6 +134,12 @@ class Body:
         data = self.path(rel).read_bytes()
         self.meter(actor, "read", rel, len(data), origin, started)
         return data
+
+    @staticmethod
+    def _append(path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("ab") as stream:
+            stream.write(data)
 
     def _check_write(self, path, actor, origin, op):
         norm = path.relative_to(self.root).as_posix()
@@ -115,37 +149,32 @@ class Body:
             raise BodyError("only the kernel can append pain records")
         if norm == LEDGER:
             raise BodyError("the ledger is written only by metering")
-        if actor != DESIGNER and norm.startswith(READ_ONLY):
+        if actor != DESIGNER and norm.startswith("meta/"):
             raise BodyError(f"{norm} is read-only for {actor}")
         if path.exists() and norm.startswith(IMMUTABLE):
             raise BodyError(f"{norm} is immutable")
 
-    def write(self, rel, data, actor, origin=None):
-        origin = resolve_origin(actor, origin)
-        started = self.timer()
-        p = self.path(rel)
-        self._check_write(p, actor, origin, "write")
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(dir=p.parent, suffix=".tmp", delete=False) as tmp:
-            tmp.write(data)
-        os.replace(tmp.name, p)
-        self.meter(actor, "write", rel, len(data), origin, started)
-
     def append(self, rel, data, actor, origin=None):
+        self.write(rel, data, actor, origin, append=True)
+
+    def write(self, rel, data, actor, origin=None, *, append=False):
+        op = "append" if append else "write"
         origin = resolve_origin(actor, origin)
         started = self.timer()
         p = self.path(rel)
-        self._check_write(p, actor, origin, "append")
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with p.open("ab") as f:
-            f.write(data)
-        self.meter(actor, "append", rel, len(data), origin, started)
+        self._check_write(p, actor, origin, op)
+        if append:
+            self._append(p, data)
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=p.parent, suffix=".tmp", delete=False) as tmp:
+                tmp.write(data)
+            os.replace(tmp.name, p)
+        self.meter(actor, op, rel, len(data), origin, started)
 
     def read_json(self, rel, actor, default=None, origin=None):
         origin = resolve_origin(actor, origin)
-        if not self.exists(rel):
-            return default
-        return json.loads(self.read(rel, actor, origin))
+        return json.loads(self.read(rel, actor, origin)) if self.exists(rel) else default
 
     def write_json(self, rel, obj, actor, origin=None):
         self.write(rel, json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8"), actor, origin)
@@ -163,3 +192,28 @@ class Body:
 
     def blob_get(self, digest, actor, origin=None):
         return self.read(f"blobs/{digest}", actor, origin)
+
+    def since(self, path, offset):
+        with self.path(path).open("rb") as f:
+            f.seek(offset)
+            data = f.read()
+        if path != LEDGER: self.meter(KERNEL, "read", path, len(data))
+        return json_rows(data), offset + len(data)
+
+    def archive_append(self, rel, line, version, actor):
+        p_log, p_idx = self.path(rel), self.path(idx := rel[:-6] + ".idx")
+        if p_idx.exists() and p_idx.stat().st_size >= version * 16: return
+        offset, raw = (p_log.stat().st_size if p_log.exists() else 0), (line.encode() if isinstance(line, str) else line).rstrip(b"\n") + b"\n"
+        self.append(rel, raw, actor)
+        self.append(idx, struct.pack("<QII", offset, len(raw), version), actor)
+
+    def archive_count(self, rel): return p.stat().st_size // 16 if (p := self.path(rel[:-6] + ".idx")).exists() else 0
+
+    def archive_get(self, rel, version):
+        p_idx, p_log = self.path(rel[:-6] + ".idx"), self.path(rel)
+        if version < 1 or not p_idx.exists() or p_idx.stat().st_size < version * 16: return None
+        with p_idx.open("rb") as fi, p_log.open("rb") as fl:
+            fi.seek((version - 1) * 16)
+            offset, length, _ = struct.unpack("<QII", fi.read(16))
+            fl.seek(offset)
+            return json.loads(fl.read(length))

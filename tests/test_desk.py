@@ -156,6 +156,10 @@ class DeskTest(unittest.TestCase):
         self.assertEqual(self.post({"op": "signal", "component": [reading], **ids}), (409, {"error": "SHARING_DISABLED"}))
         self.assertTrue(self.post({"op": "control", "action": "share", "value": "on", **ids})[1]["share"])
         self.assertEqual(self.post({"op": "signal", "component": [reading], **ids})[1]["lastShared"], [reading])
+        batch = [dict(reading, revision=i) for i in (2, 3)]
+        self.assertEqual(self.post({"op":"signal", "component":batch, **ids})[1]["lastShared"], [reading,*batch])
+        self.assertFalse(self.post({"op":"control","action":"share","value":"off",**ids})[1]["lastShared"])
+        self.assertEqual(self.post({"op":"signal","component":batch, **ids})[0],409)
         self.assertEqual(self.model.calls, 0)
 
     def test_a_later_inbox_wake_does_not_see_the_desk_turn_as_current(self):

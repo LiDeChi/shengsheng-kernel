@@ -1,0 +1,240 @@
+"""Freestyle wire contract. No body, file access, model, transport or mutable account state."""
+import json
+import re
+
+
+_FIELDS = {"material": 2000, "correction": 800, "edits": 1200}
+
+
+class RelationshipError(Exception):
+    def __init__(self, status, code):
+        super().__init__(code)
+        self.status, self.code = status, code
+
+
+def require(valid, status=400, code="INVALID_REQUEST"):
+    if not valid:
+        raise RelationshipError(status, code)
+
+
+def _integer(value):
+    return type(value) is int and 0 <= value < 2**53
+
+
+def parse_change(project, request):
+    require(isinstance(request, dict) and request.get("projectId", project) == project
+             and request.get("action", "relationship") == "relationship" and request.get("op", "control") == "control")
+    key, base, change = request.get("requestId"), request.get("baseRevision"), request.get("change")
+    require(isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,96}", key))
+    require(_integer(base) and isinstance(change, dict))
+    withdraw = change == {"kind": "withdraw"}
+    if not withdraw:
+        require(change.keys() == {"kind", "quietUntil", *_FIELDS} and change["kind"] == "save")
+        require(_integer(change["quietUntil"]))
+        for field, limit in _FIELDS.items():
+            text = change[field]
+            require(isinstance(text, str) and len(text) <= limit and not re.search(r"[\ud800-\udfff]", text))
+        require(change["material"].strip())
+
+    return key, base, change, withdraw
+
+
+TURN_FIELDS = ("format", "user", "sources", "desk", "free", "anchored", "surfaceTools", "sessionId", "requestId")
+
+
+def valid_reading(item):
+    match item:
+        case {"kind": "checklist", "name": "component", "type": "progress", "at": at, "sessionId": session,
+              "blockId": block, "completed": completed, "total": total} if len(item) == 8:
+            return (all(type(n) is int for n in (at, completed, total))
+                    and all(re.fullmatch(r"[\w.-]{1,96}", key) for key in (session, block)))
+        case {"softwareId": software, "revision": revision, "metrics": dict() as metrics} if len(item) == 3:
+            return (re.fullmatch(r"[\w.-]{1,120}", software) and type(revision) is int
+                    and metrics.keys() <= {"checked", "total", "passed", "failed", "value", "variant", "completed"}
+                    and all(isinstance(v, (int, float)) and abs(v) <= 1e9 for v in metrics.values()))
+    return False
+
+
+def manifest(call):
+    """What Freestyle's context panel shows for a turn, derived from the replayable call record."""
+    rows = next((s["audit"] for s in call["segments"] if "audit" in s), [])
+    rows = [{**row, "evidence": f"{call['call_id']}:{row['channel']}"} for row in rows]
+    history = next((r["delivered"] for r in rows if r["channel"] == "history"), 0)
+    return dict(version=int(call["rules_version"]), callId=call["call_id"], contextHash=call["context_hash"],
+                **({"relationshipRevision": r} if (r := call["trigger"].get("relationshipRevision")) else {}),
+                script_sha256=call.get("script_sha256"), optionalChars=sum(r["chars"] for r in rows),
+                historyMessages=history, rows=rows, shared=[])
+
+
+def parse_turn(body):
+    """Check envelope shape before the host applies user permissions."""
+    project, request = body["projectId"], body.get("requestId")
+    user, submitted = body.get("user"), body.get("sources")
+    require(user and request and isinstance(request, str) and isinstance(submitted, dict))
+    revision = body.get("relationshipRevision")
+    if "relationshipRevision" in body or body.get("sessionId") == "relationship":
+        require(type(revision) is int and revision > 0 and body.get("sessionId") == "relationship"
+                and isinstance(user, str) and user.strip() and len(user) <= 2000
+                and re.fullmatch(r"[A-Za-z0-9_-]{1,96}", request)
+                and body.get("desk") == [] and body.get("surfaceTools") == [] and not submitted
+                and body.get("free") is False and body.get("anchored") is False
+                and "format" not in body and "linkedSoftware" not in body)
+    require(isinstance(user, str) or isinstance(user, list) and all(
+        isinstance(part, dict) and part.get("type") in ("text", "image_url") for part in user))
+    session = body.get("sessionId") or ""
+    require(isinstance(session, str) and len(session) <= 256)
+    require(all(isinstance(items, list) for items in submitted.values()))
+    return project, request, session, user, revision
+
+
+def observation(body, enabled):
+    supplied = body["sources"]
+    sources = {name: supplied.get(name, []) for name in enabled}
+    record = {key: body.get(key) for key in TURN_FIELDS}
+    record.update(project=body["projectId"], sources=sources)
+    if "workspace" not in sources:
+        record.update(desk=[], free=False)
+    if "relationshipRevision" in body:
+        record["relationshipRevision"] = body["relationshipRevision"]
+    return record
+
+
+def restore_undo(desk, events, head):
+    # A legacy undo could leave a stale adopted label after a parameter edit.
+    changes = {row["version"]: row for row in desk["log"]}
+    pending, last_undo = [], None
+    for event in events:
+        kind, data = event["type"], event["data"]
+        if kind == "rule_change":
+            last_undo = None
+            if row := changes.get(int(data["version"])):
+                pending.append(dict(previous=data["prev"], adopted=data["version"],
+                                    **{key: row[key] for key in ("channel", "before", "after")}))
+        elif kind == "rule_rollback" and data["reason"] == "desk undo" and data["from"] != data["to"]:
+            if not pending or pending[-1]["previous"] != data["to"]:
+                return
+            last_undo = pending.pop()
+    saved = desk["undo"]
+    # An interrupted undo can leave the checked-out version ahead of desk state.
+    if (last_undo and len(saved) == len(pending) + 1
+            and saved[-1] == last_undo["previous"] == head):
+        saved = saved[:-1]
+    expected = [change["previous"] if isinstance(entry, str) else change for entry, change in zip(saved, pending)]
+    if len(saved) != len(pending) or saved != expected:
+        return
+    active = {int(change["adopted"]) for change in pending}
+    for version, row in changes.items():
+        row["status"] = "已采用" if version in active else "已撤销"
+    desk["undo"] = pending
+    return True
+
+
+def capture_log(new, change, timestamp):
+    return dict(at=int(timestamp*1000), version=int(new), status="已采用", field="capture",
+                risk="用户操作", cost=0, evidence="来源", reason="用户在上下文面板中切换", **change)
+
+
+def withdrawn(log, adopted):
+    for change in reversed(log):
+        if change["version"] == int(adopted):
+            change["status"] = "已撤销"
+            break
+
+
+def private_reply(content):
+    try:
+        answer = json.loads(content)
+    except ValueError:
+        return content, {}
+    if not isinstance(answer, dict) or not isinstance(answer.get("reply"), str) or not answer["reply"].strip():
+        return content, {}
+    return answer["reply"], {k: answer[k][:320] for k in ("hypothesis", "reason") if isinstance(answer.get(k), str)}
+
+
+def reply(state, model, report, content, calls):
+    return dict(ok=True, mode="becoming", model=model, manifest=report, state=state, content=content,
+                toolCalls=[c for c in calls if c["name"] != "pangye_move_desk"],
+                deskActions=[c for c in calls if c["name"] == "pangye_move_desk"])
+
+
+def _item_text(item):
+    if isinstance(item, dict) and set(item) == {"role", "content"}:
+        return f"{item['role']}: {item['content']}"
+    return item if isinstance(item, str) else json.dumps(item, ensure_ascii=False, sort_keys=True)
+
+
+def _channel(name, rule, items, accounting_version=2, picks=None):
+    """Applies one channel's rule to its observations. Returns (text, audit row); the row explains every decision."""
+    row = {"channel": name, "candidates": len(items), "delivered": 0, "chars": 0, "truncated": False, "items": []}
+    if rule["capture"] == "off" or rule["delivery"] == "off":
+        row["reason"] = "停采" if rule["capture"] == "off" else "不投递"
+        return "", row
+    start = max(0, len(items) - rule["window"])
+    if start:
+        row["excluded"] = [1, start, "窗口外"]
+    indices, lines = range(start + 1, len(items) + 1), []
+    limit = {"brief": 80, "count": 0}.get(rule["delivery"])
+    # Legacy calls asked the host for the default ranking. New steps choose indexes.
+    if picks is None:
+        order = reversed(indices) if rule["order"] == "newest" else indices
+        picks = [(i, round(100 * (i - start) / len(indices)), None) for i in order]
+    seen = set()
+    for index, score, length in picks:
+        if (type(index) is not int or index not in indices or index in seen or type(score) is not int
+                or not 0 <= score <= 100 or length is not None and (type(length) is not int or length < 0)):
+            raise ValueError("invalid channel selection")
+        seen.add(index)
+        if score < rule["minimum"]:
+            row["items"].append([index, "低于门槛", 0, score])
+            continue
+        text = _item_text(items[index-1])[:limit][:length]
+        charge = len(text) + int(bool(lines) and accounting_version != 1)
+        if limit == 0 and accounting_version != 1:
+            charge = len(f"{len(lines) + 1} 条") - row["chars"]
+        if row["chars"] + charge > rule["budget"]:
+            row["truncated"] = True
+            row["items"].append([index, "超出预算", 0, score])
+            continue
+        row["chars"] += charge
+        row["delivered"] += 1
+        row["items"].append([index, "入选", len(text), score])
+        lines.append(text)
+    return (f"{len(lines)} 条" if limit == 0 and lines else "\n".join(lines)), row
+
+
+def render_channels(observed, rules, accounting_version, selection):
+    order = sorted(rules, key=lambda n: (rules[n]["placement"] == "last", -rules[n]["weight"], n))
+    results = [_channel(n, rules[n], observed.get(n) or [], accounting_version,
+                        None if selection is None else selection.get(n, [])) for n in order]
+    parts = [f"### {row['channel']}\n{text}" for text, row in results if text]
+    rows = [row for _, row in results]
+    return "\n\n".join(parts), rows
+
+
+def envelope(body):
+    op, project, owner = (body[key] for key in ("op", "projectId", "owner"))
+    require(op in ("state", "turn", "control", "signal", "pulse") and isinstance(owner, str) and owner)
+    require(project != "all" and re.fullmatch(r"[\w.-]{1,120}", project))
+    return op, project, owner
+
+
+def state(mind, project, model, version, channels, controls, traces):
+    share = controls["share"] and project == "proj-default"
+    return dict(mindId=mind, projectId=project, model=model, version=int(version), rules=channels,
+                pending=None, paused=controls["paused"], log=controls["log"][-20:][::-1], traces=traces,
+                canUndo=bool(controls["undo"]) and isinstance(controls["undo"][-1], dict),
+                share=share, sharedIds=[], lastShared=controls["signals"][-4:] if share else [])
+
+
+def trace(timestamp, request, report):
+    return dict(at=int(timestamp * 1000), phase="回合", requestId=request,
+                actions=[f"调用 {report['callId']} 可重放"], manifest=report)
+
+
+def cancel_scope(body):
+    require(all(isinstance(body.get(k), str) and 0 < len(body[k]) <= 256 for k in ("requestId","sessionId")))
+    return body["projectId"], body["sessionId"], body["requestId"]
+
+
+def matches_turn(reason, scope):
+    return reason.get("kind") == "desk_turn" and (reason["project"], reason["sessionId"], reason["request"]) == scope
