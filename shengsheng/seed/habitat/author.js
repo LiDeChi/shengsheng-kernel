@@ -41,8 +41,14 @@ function finish(kind,decision){
   return {kind,writes,decision}
 }
 const opening=[root+'profile.json',root+'research.json']
+const version='v'+String(Number(q.head?.slice(1)||0)+1).padStart(4,'0')
+if(q.head) opening.push(root+'env/'+q.head+'.json')
 if(q.head && (q.batch || q.feedback || ['produce','next'].includes(phase)))
-  opening.push(root+'env/'+q.head+'.json',root+'specs/'+q.head+'.json')
+  opening.push(root+'specs/'+q.head+'.json')
+// The environment and both prospective destinations depend only on the pinned head.
+// finish() still rejects existing files and runs on the same one-invocation snapshot.
+if(q.head && a && (phase==='evolve'||phase==='feedback'))
+  opening.push(root+'env/diffs/'+q.head+'-'+version+'.json',root+'env/'+version+'.json')
 if(q.feedback && /^world\/feedback\/[a-f0-9]{64}\.json$/.test(q.feedback)) opening.push(q.feedback)
 const isSearch=path=>typeof path==='string' && /^world\/search\/[a-f0-9]{64}\.json$/.test(path)
 if(phase==='create' && isSearch(q.delegate)) opening.push(q.delegate)
@@ -59,7 +65,6 @@ fetchInputs(...new Set(opening))
 const profile=load('profile.json'), inquiry=load('research.json')
 const previous=q.head && load('env/'+q.head+'.json')
 check(!q.head || previous?.version===q.head && previous.author_id===id,'wrong environment')
-const version='v'+String(Number(q.head?.slice(1)||0)+1).padStart(4,'0')
 const feedback=q.feedback && world(q.feedback,'feedback')
 const prior=(feedback||q.batch) && load('specs/'+q.head+'.json')?.find(w=>w.work_id===(feedback?.work_id||q.work_id))
 const revision=feedback?.kind==='annotation'

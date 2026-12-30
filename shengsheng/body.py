@@ -96,7 +96,7 @@ class Body:
         ledger.parent.mkdir(parents=True, exist_ok=True)
         self.links = self.read_json(LINKS, KERNEL, {})
 
-    def path(self, rel):
+    def path(self, rel, *, regular=False):
         root = str(self.root)
         require(os.path.samestat(self._directory, os.lstat(root)), "body replaced")
         require(isinstance(rel, str) and "\\" not in rel and "\0" not in rel and not {"", ".", ".."}.intersection(parts := rel.split("/")), "private record")
@@ -105,7 +105,9 @@ class Body:
             for depth, part in enumerate(parts, 1):
                 node = os.lstat(root := root + "/" + part)
                 require(S_ISDIR(node.st_mode) or depth == len(parts) and S_ISREG(node.st_mode) and node.st_nlink == 1, "unexpected link")
-        return self.root / rel
+            # Reuse the final lstat for a regular file lookup, even for an empty file.
+            if regular and S_ISREG(node.st_mode): return self.root / rel
+        return None if regular else self.root / rel
 
     @staticmethod
     def timer():
@@ -135,13 +137,13 @@ class Body:
         return json_rows(p.read_bytes(), upto) if p.exists() else []
 
     def exists(self, rel):
-        return self.path(rel).is_file()
+        return self.path(rel, regular=True) is not None
 
-    def script_path(self, rel):
+    def script_path(self, rel, *, reading=False):
         """Audit blobs, driver requests and the user's relationship are host-only."""
         require(isinstance(rel, str) and not rel.casefold().startswith(("desk/relationship/", "calls/", "blobs/")), "private record")
-        self.path(rel)
-        return rel
+        path = self.path(rel, regular=reading)
+        return path if reading else rel
 
     def bind(self, key, source):
         # Project IDs have no slash. File keys are fully resolved, project-specific addresses.
@@ -197,18 +199,11 @@ class Body:
     def read(self, rel, actor, origin=None, *, scoped=False):
         origin = resolve_origin(actor, origin)
         started = self.timer()
-        path = self.root / self.script_path(rel) if scoped else self.path(rel)
-        if scoped and not path.is_file(): return None
+        path = self.script_path(rel, reading=True) if scoped else self.path(rel)
+        if path is None: return None
         data = path.read_bytes()
         self.meter(actor, "read", rel, len(data), origin, started)
         return data
-
-    def _check_write(self, norm, actor, origin, op):
-        require(origin != "self" or norm.partition("/")[0] not in PROTECTED_DIRS, f"{norm} is protected from self writes")
-        require(norm != "sys/pain.jsonl" or actor == KERNEL and op == "append", "only the kernel can append pain records")
-        require(norm != LEDGER, "the ledger is written only by metering")
-        require(actor == DESIGNER or not norm.startswith("meta/"), f"{norm} is read-only for {actor}")
-        require(not norm.startswith(IMMUTABLE) or not (self.root / norm).exists(), f"{norm} is immutable")
 
     def append(self, rel, data, actor, origin=None):
         self.write(rel, data, actor, origin, append=True)
@@ -218,7 +213,11 @@ class Body:
         origin = resolve_origin(actor, origin)
         started = self.timer()
         p = self.path(rel)
-        self._check_write(rel, actor, origin, op)
+        require(origin != "self" or rel.partition("/")[0] not in PROTECTED_DIRS, f"{rel} is protected from self writes")
+        require(rel != "sys/pain.jsonl" or actor == KERNEL and op == "append", "only the kernel can append pain records")
+        require(rel != LEDGER, "the ledger is written only by metering")
+        require(actor == DESIGNER or not rel.startswith("meta/"), f"{rel} is read-only for {actor}")
+        require(not rel.startswith(IMMUTABLE) or not p.exists(), f"{rel} is immutable")
         p.parent.mkdir(parents=True, exist_ok=True)
         if append:
             with p.open("ab") as stream: stream.write(data)
