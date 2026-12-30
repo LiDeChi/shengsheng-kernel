@@ -114,7 +114,7 @@ class Kernel:
                 else:
                     raise BodyError("wrong project")
             forward = data["kind"] == "creator_csv" and data.get("eligible") is True and action.get("forward", True) is True
-            info = dict(kind=data["kind"], project=project, forward=forward,
+            info = dict(kind=data["kind"], project=project, forward=forward, path=path,
                         program=self.body.blob_put(self.body.read("data/habitat/world.js", KERNEL), KERNEL))
             event = self.archive("world_signal", dict(kind="world_signal", path=path, request=digest), info=info)
         if forward:
@@ -125,8 +125,6 @@ class Kernel:
         name = uuid.uuid4().hex
         self.body.write_json(f"calls/requests/{name}.json", entry, KERNEL)
         data = dict(info or {}, call_id=name, receipt=sha256(canonical(entry)))
-        if "path" in entry:
-            data["path"] = entry["path"]
         return self.events.append(kind, data, actor)
 
     def artifact(self, kind, path, data, actor, *, prior=None, **fields):
@@ -134,7 +132,7 @@ class Kernel:
         digest = self.body.blob_put(data, KERNEL) if data is not None else None
         entry = dict(kind=kind, path=path, request=digest, **fields)
         if prior is None:
-            self.archive(kind, entry, actor)
+            self.archive(kind, entry, actor, info=dict(path=path))
         elif (prior["receipt"] != sha256(canonical(entry)) or
               self.body.read_json(f"calls/requests/{prior['call_id']}.json", KERNEL) != entry):
             raise BodyError("conflicting author receipt")
@@ -204,8 +202,14 @@ class Kernel:
         self.body.path(path).unlink()
         return event
 
-    def preempt(self, reason="interrupted"):
+    def _release(self):
         active, self.active = self.active, None
+        if active and active[0].get("kind") == "desk_turn":
+            self.body.write(OBSERVATION, b"{}", KERNEL)
+        return active
+
+    def preempt(self, reason="interrupted"):
+        active = self._release()
         if active and active[1]:
             active[1]()
         if active and "claim" in active[0]:
@@ -245,6 +249,8 @@ class Kernel:
         self.active = flight = [reason, None]
         started = self.body.timer()
         try:
+            if digest := snapshot["files"].get(OBSERVATION):
+                self.body.write(OBSERVATION, self.body.blob_get(digest, KERNEL), KERNEL)
             wait, flight[1] = prepare(model, messages, tools, paired=self.paired, delegate=snapshot.get("role") == "delegate",
                                       dialogue=relationship.DIALOGUE in snapshot["files"], record=partial(guarded,record),
                                       read=partial(guarded,read) if permitted else None, evolve=partial(guarded,stage) if permitted else None)
@@ -258,13 +264,13 @@ class Kernel:
                 self.body.meter(MIND, "model", model.name, 0, started=steps[-1]["started"] if steps else started, failed=True)
             if self.active is not flight:
                 return None
-            self.active = None
+            self._release()
             raise
         if not steps:
             self.body.meter(MIND, "model", model.name, 0, started=started, **usage(result))
         if self.active is not flight:
             return None
-        self.active = None
+        self._release()
         if permitted:
             actions.extend(call["args"] for call in result.get("tool_calls", []) if call["name"] == BODY)
         return dict(result, steps=steps, actions=actions)
@@ -380,9 +386,7 @@ class Kernel:
         return rel
 
     def set_triggers(self, triggers, actor):
-        for t in triggers:
-            if t.get("kind") != "file_changed":
-                continue
+        for t in (item for item in triggers if item.get("kind") == "file_changed"):
             pattern = Path(t["glob"])
             if (not pattern.parts or pattern.is_absolute() or ".." in pattern.parts
                     or pattern.parts[0] in PROTECTED_DIRS or any(c in pattern.parts[0] for c in "*?[")):
@@ -569,7 +573,7 @@ class Kernel:
         if selection is not None:
             view.selection = selection
             view.files.update({"desk/author/" + k: reason[k] for k in ("program","material","manager")})
-        # Bind inputs to this invocation; no transient shared desk file, even during an interrupted call.
+        # The native reader sees only a live copy. Assembly and replay use this invocation's pin.
         if view.desk:
             view.files[OBSERVATION] = self.body.blob_put(canonical(observation or {}), KERNEL)
         if private or dialogue:

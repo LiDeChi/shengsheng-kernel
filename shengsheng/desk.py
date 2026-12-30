@@ -8,7 +8,7 @@ from bridges import desk_protocol as wire, listener
 from bridges.loopback import listen, write_link
 from bridges.desk_protocol import RelationshipError as DeskError, require, manifest, valid_reading
 from .body import DESIGNER, canonical, sha256
-from .kernel import BODY, CHANNELS, DEFAULT_ASSEMBLY, DEFAULT_PARAMS
+from .kernel import BODY, CHANNELS, DEFAULT_ASSEMBLY, DEFAULT_PARAMS, OBSERVATION
 
 DESK = "desk"
 STATE = "desk/state.json"
@@ -18,7 +18,8 @@ MIND_ID = "meta/mind.json"
 class Desk:
     def __init__(self, kernel):
         self.kernel, self.body, self.lock = kernel, kernel.body, kernel.lock
-        kernel.paired = True
+        kernel.paired, self.schedule = True, kernel.tick
+        self.body.write(OBSERVATION, b"{}", DESK)
         self.receipts, self.recent, self.public = {}, {}, {}
         self.cancelled = deque(maxlen=1024)
         self.decisions, self.body.chat_pauses, self.history = {}, {}, {}
@@ -43,9 +44,6 @@ class Desk:
     def stop(self):
         with self.lock:
             self.kernel.preempt()
-
-    def schedule(self, stopped):
-        self.kernel.tick(stopped)
 
     def dispatch(self, body):
         op, project, owner = wire.envelope(body)
@@ -227,10 +225,9 @@ class Desk:
             reason["relationshipRevision"] = revision
         else:
             sources = observation["sources"]
-            if "history" in sources and wire.enabled(channels["history"]) and (last := self.history.get((project, session))):
-                path = f"desk/history/{last}.json"
-                if self.body.exists(path):
-                    reason["previous"] = path
+            last = self.history.get((project, session)) if "history" in sources and wire.enabled(channels["history"]) else None
+            if last and self.body.exists(path := f"desk/history/{last}.json"):
+                reason["previous"] = path
             if (getattr(self.kernel.model, "supports_continuity", False) and isinstance(user, str)
                     and not user.startswith("【内部任务回报") and "memory" in sources and wire.enabled(channels["memory"])):
                 quiet = relationship.chat_quiet_until(self.body, project)
